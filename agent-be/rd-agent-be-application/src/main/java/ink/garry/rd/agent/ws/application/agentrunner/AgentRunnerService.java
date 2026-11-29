@@ -7,12 +7,14 @@ import cn.hutool.core.util.IdUtil;
 import com.fasterxml.jackson.databind.JsonNode;
 import ink.garry.rd.agent.ws.application.agent.AgentQueryService;
 import ink.garry.rd.agent.ws.application.agent.StructuredOutputRules;
+import ink.garry.rd.agent.ws.application.agentrunner.engine.OpenCodeAgentEngine;
 import ink.garry.rd.agent.ws.application.agentrunner.factory.AgentRunnerFactory;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunEventStore;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunStatus;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
 import ink.garry.rd.agent.ws.client.agentrunner.StructuredInvokeVO;
 import ink.garry.rd.agent.ws.domain.session.valueobject.AssistantSegment;
+import ink.garry.rd.agent.ws.domain.session.valueobject.StepChain;
 import ink.garry.rd.agent.ws.application.agentrunner.harness.HarnessAgentReleaser;
 import ink.garry.rd.agent.ws.application.agentrunner.harness.HarnessUserMemorySync;
 import ink.garry.rd.agent.ws.application.agentrunner.hitl.RequestUserInputTool;
@@ -106,6 +108,15 @@ public class AgentRunnerService {
 
     @Resource
     private AgentRunEventStore eventStore;
+
+    @Resource
+    private OpenCodeAgentEngine openCodeAgentEngine;
+
+    private static boolean isOpenCode(AgentDTO agent) {
+        return agent != null
+                && agent.getConfigSnapshot() != null
+                && "OPENCODE".equalsIgnoreCase(agent.getConfigSnapshot().getEngine());
+    }
 
     /** 结构化输出同步调用的最长等待，与流式 run 超时一致。 */
     @Value("${app.agent-run.run-timeout:16m}")
@@ -313,14 +324,17 @@ public class AgentRunnerService {
             trackedRunId = runId;
         }
         try {
-            //2. 创建 Agent(注入 sessionNum 以绑定会话级沙箱；按 targetVersion 装配目标版本快照；有附件时注册 read_attachment)
-            Agent agent = agentRunnerFactory.build(
-                    agentNum, sessionNum, targetVersion, vars, content.hasAttachments());
-
-            //3. 添加用户消息（MULTIMODAL 存 JSON；纯文本保持 TEXT）
             AgentMsgFactory.PersistPayload persist = agentMsgFactory.toPersistPayload(content);
             sessionCommandService.appendUserMessage(
                     sessionNum, persist.contentText(), persist.inputType(), sessionNum, trackedRunId, operatorId);
+            if (isOpenCode(loadedAgent)) {
+                return rememberAssistant(
+                        openCodeAgentEngine.run(loadedAgent, content, sessionNum, operatorId, workspaceNum,
+                                trackedRunId, schema, sink),
+                        sessionNum, trackedRunId, operatorId);
+            }
+            Agent agent = agentRunnerFactory.build(
+                    agentNum, sessionNum, targetVersion, vars, content.hasAttachments());
             return startAgentFrames(agent, agentNum, sessionNum, operatorId, targetVersion, workspaceNum,
                     content, trackedRunId, schema, sink, trackRun);
         } catch (RuntimeException ex) {
@@ -619,6 +633,88 @@ public class AgentRunnerService {
                                             acc, usageAcc, inThinkTag, assistantPersisted,
                                             null, null));
                         }));
+    }
+
+    /**
+     * OpenCode 正文走 REASONING 增量 + AGENT_RESULT 终帧。调试台历史只认已落库助手消息，
+     * 所以在终帧写出前落库；若终帧正文空则回退到已累积的增量文本。
+     */
+    private Flux<AgentInvokeFrame> rememberAssistant(Flux<AgentInvokeFrame> frames, String sessionNum,
+                                                     String runId, String operatorId) {
+        StringBuilder streamed = new StringBuilder();
+        AtomicBoolean persisted = new AtomicBoolean(false);
+        return frames.concatMap(frame -> {
+            Event event = frame.getAgentEvent();
+            // 只累加增量 chunk；isLast=true 的 PostReasoning 快照与默认引擎一样可能含全文，避免重复拼接
+            if (event != null && EventType.REASONING.equals(event.getType())) {
+                String piece = assistantText(event);
+                if (!event.isLast()) {
+                    streamed.append(piece);
+                } else if (streamed.isEmpty()) {
+                    streamed.append(piece);
+                }
+            }
+            if (!isTerminalAgentResult(event)) {
+                return Flux.just(frame);
+            }
+            String text = StrUtil.blankToDefault(assistantText(event), streamed.toString());
+            TurnTokenUsage usage = TurnTokenUsageMapper.from(
+                    event.getMessage() == null ? null : event.getMessage().getChatUsage());
+            return Mono.fromRunnable(() -> {
+                        persistOpenCodeAssistant(sessionNum, runId, operatorId, text, usage);
+                        persisted.set(true);
+                    })
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .thenMany(Flux.just(frame));
+        }).concatWith(Mono.defer(() -> {
+            if (persisted.get()) {
+                return Mono.empty();
+            }
+            String text = streamed.toString();
+            if (StrUtil.isBlank(text)) {
+                return Mono.empty();
+            }
+            return Mono.fromRunnable(() -> {
+                persistOpenCodeAssistant(sessionNum, runId, operatorId, text, null);
+                persisted.set(true);
+            });
+        }).subscribeOn(Schedulers.boundedElastic()).thenMany(Flux.empty()));
+    }
+
+    private void persistOpenCodeAssistant(String sessionNum, String runId, String operatorId, String text,
+                                          TurnTokenUsage turnTokenUsage) {
+        String body = text == null ? "" : text;
+        try {
+            sessionCommandService.appendAssistantMessage(
+                    sessionNum,
+                    body,
+                    null,
+                    List.of(AssistantSegment.builder().kind("text").text(body).build()),
+                    null,
+                    sessionNum,
+                    runId,
+                    turnTokenUsage,
+                    operatorId);
+            log.info("[opencode] assistant persisted sessionNum={} runId={} chars={}",
+                    sessionNum, runId, body.length());
+        } catch (RuntimeException ex) {
+            log.error("[opencode] assistant persist failed sessionNum={} runId={}: {}",
+                    sessionNum, runId, ex.toString(), ex);
+            throw ex;
+        }
+    }
+
+    static String assistantText(Event event) {
+        if (event == null || event.getMessage() == null || event.getMessage().getContent() == null) {
+            return "";
+        }
+        StringBuilder text = new StringBuilder();
+        for (ContentBlock block : event.getMessage().getContent()) {
+            if (block instanceof TextBlock piece && piece.getText() != null) {
+                text.append(piece.getText());
+            }
+        }
+        return text.toString();
     }
 
     static boolean isTerminalAgentResult(Event event) {

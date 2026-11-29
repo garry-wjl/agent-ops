@@ -54,6 +54,9 @@ public class AgentDTO {
     /** 负责人 userId */
     private String ownerUserId;
 
+    /** 归属工作空间业务编号（前缀 WS-） */
+    private String workspaceNum;
+
     /** 生命周期状态 DRAFT_ONLY / PUBLISHED / OFFLINE / PENDING_SYNC;取自 {@code AgentStatus.name()} */
     private String status;
 
@@ -116,6 +119,9 @@ public class AgentDTO {
 
         /** 行为类型 NORMAL / SUPERVISOR / ROUTER;取自 {@code AgentType.name()} */
         private String agentType;
+
+        /** 执行引擎 DEFAULT / OPENCODE；空值视为 DEFAULT */
+        private String engine;
 
         /** 系统提示词,作用于全部对话 */
         private String systemPrompt;

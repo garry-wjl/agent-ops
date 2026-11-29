@@ -87,6 +87,7 @@ interface AgentDraft {
   name: string;
   description?: string;
   agentType: AgentType;
+  engine?: 'DEFAULT' | 'OPENCODE';
   systemPrompt?: string;
   modelId?: string;
   temperature?: number;
@@ -117,6 +118,7 @@ function emptyDraft(): AgentDraft {
     name: '',
     description: '',
     agentType: 'NORMAL',
+    engine: 'DEFAULT',
     systemPrompt: '',
     modelId: undefined,
     temperature: 0.7,
@@ -253,6 +255,7 @@ export default function AgentEditorPage() {
           name: snap?.name ?? detail.name ?? '',
           description: snap?.description ?? detail.description ?? '',
           agentType: (snap?.agentType ?? detail.agentType ?? 'NORMAL') as AgentType,
+          engine: snap?.engine ?? 'DEFAULT',
           systemPrompt: snap?.systemPrompt ?? '',
           modelId: snap?.modelId,
           temperature: snap?.temperature ?? 0.7,
@@ -371,6 +374,7 @@ export default function AgentEditorPage() {
       description: draft.description?.trim(),
       creationMode: 'CONFIG',
       agentType: draft.agentType,
+      engine: draft.engine ?? 'DEFAULT',
       systemPrompt: draft.systemPrompt,
       modelId: draft.modelId,
       temperature: draft.temperature,
@@ -396,6 +400,7 @@ export default function AgentEditorPage() {
       name: draft.name.trim(),
       description: draft.description?.trim(),
       agentType: draft.agentType,
+      engine: draft.engine ?? 'DEFAULT',
       systemPrompt: draft.systemPrompt,
       modelId: draft.modelId,
       temperature: draft.temperature,
@@ -683,6 +688,21 @@ export default function AgentEditorPage() {
                   />
                 )}
               </Form.Item>
+              <Form.Item label="执行引擎" required>
+                <Radio.Group
+                  value={draft.engine ?? 'DEFAULT'}
+                  onChange={(e) => patch({ engine: e.target.value })}
+                >
+                  <Radio value="DEFAULT">默认引擎</Radio>
+                  <Radio value="OPENCODE">OpenCode</Radio>
+                </Radio.Group>
+                {draft.engine === 'OPENCODE' && draft.enableLongTermMemory ? (
+                  <div style={{ marginTop: 6, fontSize: 12, color: COLOR.textMuted }}>
+                    OpenCode 引擎不读写平台长期记忆，这个开关不会生效。
+                  </div>
+                ) : null}
+              </Form.Item>
+
               {selectedModel && (
                 <ModelMetaCard model={selectedModel} />
               )}

@@ -1,0 +1,234 @@
+package ink.garry.rd.agent.ws.application.agentrunner.engine;
+
+import ink.garry.rd.agent.ws.application.agentrunner.AgentInvokeFrame;
+import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
+import ink.garry.rd.agent.ws.infra.model.gateway.ModelCredential;
+import io.agentscope.core.message.TextBlock;
+import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+import org.redisson.api.RBucket;
+import org.redisson.api.RedissonClient;
+import reactor.core.publisher.Flux;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+/**
+ * OpenCode 对话走沙箱内的 serve，而不是一次性 run。
+ */
+class OpenCodeAgentEngineCommandTest {
+
+    @Test
+    void serveCommand_startsHttpServiceInWorkspace() {
+        String command = OpenCodeAgentEngine.serveScript();
+
+        assertTrue(command.contains("opencode serve --hostname 127.0.0.1 --port 4096"));
+        assertTrue(command.contains("/api/session?limit=1"));
+        assertFalse(command.contains("opencode run"));
+        assertFalse(command.contains("--dir"));
+    }
+
+    @Test
+    void warmupScript_reloadsAndPromptsIndependentSession() {
+        String script = OpenCodeAgentEngine.warmupScript();
+
+        assertTrue(script.contains("/api/location/reload"));
+        assertTrue(script.contains("/api/session"));
+        assertTrue(script.contains("/prompt"));
+        assertTrue(script.contains("\"text\": \"ok\"") || script.contains("\"text\":\"ok\""));
+        assertTrue(script.contains(".agentops-warmed"));
+        assertFalse(script.contains(".agentops-oc-session"));
+        assertTrue(script.contains("providerID"));
+        assertEquals("ok", OpenCodeAgentEngine.WARMUP_PROMPT);
+    }
+
+    @Test
+    void workspaceScriptVersion_bumpedForConfigFill() {
+        assertEquals("v11-config-fill", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
+    }
+
+    @Test
+    void fcMcpScript_listsToolsAndPostsBridge() {
+        String script = OpenCodeAgentEngine.fcMcpScript();
+        assertTrue(script.contains(".agentops-fc-tools.json"));
+        assertTrue(script.contains("/api/v1/internal/agent-engine/tool"));
+        assertTrue(script.contains("X-Agent-Engine-Token"));
+        assertTrue(script.contains("AGENTOPS_BRIDGE_BASE_URL"));
+        assertTrue(script.contains("tools/list"));
+        assertTrue(script.contains("tools/call"));
+    }
+
+    @Test
+    void unpackBundleCommand_writesFilesThenStartsServe() {
+        String cmd = OpenCodeAgentEngine.unpackBundleCommand("/home/user/workspace", true);
+        assertTrue(cmd.contains("cd '/home/user/workspace'"));
+        assertTrue(cmd.contains(".agentops-bundle.json"));
+        // serve 必须挂在 <<'PY' 同行，不能写在 PY 结束符后面
+        assertTrue(cmd.contains("python3 - <<'PY' && bash .agentops-serve.sh"));
+        assertFalse(cmd.contains("PY\n &&"));
+        assertTrue(OpenCodeAgentEngine.unpackBundlePython().contains("os.makedirs"));
+    }
+
+    @Test
+    void workspaceFingerprint_changesWhenModelOrSkillsChange() {
+        ModelCredential cred = new ModelCredential("m1", "https://api.example.com", "k");
+        AgentDTO.ConfigSnapshot snap = new AgentDTO.ConfigSnapshot();
+        snap.setSkillNums(List.of("SK1"));
+        snap.setModelId("m1");
+        String a = OpenCodeAgentEngine.workspaceFingerprint(snap, cred);
+        snap.setSkillNums(List.of("SK1", "SK2"));
+        String b = OpenCodeAgentEngine.workspaceFingerprint(snap, cred);
+        assertNotEquals(a, b);
+        assertEquals(a, OpenCodeAgentEngine.workspaceFingerprint(
+                AgentDTO.ConfigSnapshot.builder()
+                        .skillNums(List.of("SK1"))
+                        .modelId("m1")
+                        .build(),
+                cred));
+    }
+
+    @Test
+    void turnScript_callsSessionPrompt() {
+        String script = OpenCodeAgentEngine.turnScript();
+
+        assertTrue(script.contains("/api/session"));
+        assertTrue(script.contains("/prompt"));
+        assertTrue(script.contains("/api/event"));
+        assertTrue(script.contains("session.text.delta"));
+        assertTrue(script.contains("providerID"));
+        assertTrue(script.contains("live.write"));
+        assertTrue(script.contains("sys.stdout.write"));
+        assertTrue(script.contains("sys.stdout.flush"));
+        assertTrue(script.contains("form.created"));
+        assertTrue(script.contains("permission.asked"));
+        assertTrue(script.contains("/permission/"));
+        assertTrue(script.contains("\"decision\": \"once\""));
+        assertTrue(script.contains("OC_USER_INPUT"));
+        assertTrue(script.contains("/form/"));
+        assertTrue(script.contains("poll_forms"));
+        assertTrue(script.contains("emit(\"Q\\t\""));
+        assertTrue(script.contains("mark(\"prompt_sent\")"));
+        assertFalse(script.contains("time.sleep(0.2)"));
+        assertFalse(script.contains("os.fsync"));
+        assertFalse(script.contains("opencode run"));
+    }
+
+    @Test
+    void openAiCompatibleBase_appendsV1Once() {
+        assertTrue(OpenCodeAgentEngine.openAiCompatibleBase("https://api.deepseek.com").endsWith("/v1"));
+        assertTrue(OpenCodeAgentEngine.openAiCompatibleBase("https://api.deepseek.com/v1/").endsWith("/v1"));
+        assertFalse(OpenCodeAgentEngine.openAiCompatibleBase("https://api.deepseek.com/v1").endsWith("/v1/v1"));
+    }
+
+    @Test
+    void emitOpenCodeTextFrame_oneDeltaOneFrameWithStableMessageId() {
+        OpenCodeAgentEngine.StreamEmitState state = new OpenCodeAgentEngine.StreamEmitState("demo-agent");
+        List<String> pieces = new ArrayList<>();
+        Flux.<AgentInvokeFrame>create(emitter -> {
+                    OpenCodeAgentEngine.emitOpenCodeTextFrame("你好", state, emitter);
+                    OpenCodeAgentEngine.emitOpenCodeTextFrame("世界", state, emitter);
+                    emitter.complete();
+                })
+                .doOnNext(frame -> {
+                    assertEquals(state.messageId, frame.getAgentEvent().getMessage().getId());
+                    TextBlock block = (TextBlock) frame.getAgentEvent().getMessage().getContent().get(0);
+                    pieces.add(block.getText());
+                    assertEquals("demo-agent", frame.getAgentEvent().getMessage().getName());
+                    assertFalse(frame.getAgentEvent().isLast());
+                })
+                .blockLast();
+
+        assertEquals(List.of("你好", "世界"), pieces);
+        assertEquals("你好世界", state.answer.toString());
+    }
+
+    @Test
+    void parseUsage_readsOpenCodeTokenFields() {
+        var usage = OpenCodeAgentEngine.parseUsage("{\"inputTokens\":10,\"outputTokens\":2,\"cachedTokens\":1}");
+        assertEquals(10, usage.getInputTokens());
+        assertEquals(2, usage.getOutputTokens());
+        assertEquals(1, usage.getCachedTokens());
+    }
+
+    @Test
+    void awaitPrefetchWarmup_waitsUntilWarmMarkerAppears() throws Exception {
+        OpenCodeAgentEngine engine = new OpenCodeAgentEngine();
+        RedissonClient redisson = mock(RedissonClient.class);
+        @SuppressWarnings("unchecked")
+        RBucket<String> warmed = mock(RBucket.class);
+        @SuppressWarnings("unchecked")
+        RBucket<String> prepared = mock(RBucket.class);
+        @SuppressWarnings("unchecked")
+        RBucket<String> prefetching = mock(RBucket.class);
+        setField(engine, "redissonClient", redisson);
+
+        AtomicInteger polls = new AtomicInteger();
+        when(redisson.getBucket(anyString())).thenAnswer(invocation -> {
+            String key = invocation.getArgument(0, String.class);
+            if (key.contains("prefetching:")) {
+                return prefetching;
+            }
+            if (key.contains("prepared:")) {
+                return prepared;
+            }
+            return warmed;
+        });
+        when(prefetching.get()).thenReturn("1");
+        when(prepared.get()).thenReturn(null);
+        when(warmed.get()).thenAnswer(invocation -> polls.incrementAndGet() >= 3 ? "instance-1" : null);
+
+        long start = System.currentTimeMillis();
+        engine.awaitPrefetchWarmup("SES-1", new OpenCodeAgentEngine.TimingCtx("SES-1", "RUN-1"));
+
+        assertTrue(System.currentTimeMillis() - start >= 180);
+        assertTrue(polls.get() >= 3);
+    }
+
+    @Test
+    void awaitPrefetchWarmup_returnsOnceWorkspacePrepared() throws Exception {
+        OpenCodeAgentEngine engine = new OpenCodeAgentEngine();
+        RedissonClient redisson = mock(RedissonClient.class);
+        @SuppressWarnings("unchecked")
+        RBucket<String> warmed = mock(RBucket.class);
+        @SuppressWarnings("unchecked")
+        RBucket<String> prepared = mock(RBucket.class);
+        @SuppressWarnings("unchecked")
+        RBucket<String> prefetching = mock(RBucket.class);
+        setField(engine, "redissonClient", redisson);
+
+        AtomicInteger polls = new AtomicInteger();
+        when(redisson.getBucket(anyString())).thenAnswer(invocation -> {
+            String key = invocation.getArgument(0, String.class);
+            if (key.contains("prefetching:")) {
+                return prefetching;
+            }
+            if (key.contains("prepared:")) {
+                return prepared;
+            }
+            return warmed;
+        });
+        when(prefetching.get()).thenReturn("1");
+        when(warmed.get()).thenReturn(null);
+        when(prepared.get()).thenAnswer(invocation -> polls.incrementAndGet() >= 3 ? "instance-1|fp" : null);
+
+        long start = System.currentTimeMillis();
+        engine.awaitPrefetchWarmup("SES-2", new OpenCodeAgentEngine.TimingCtx("SES-2", "RUN-2"));
+
+        assertTrue(System.currentTimeMillis() - start >= 180);
+        assertTrue(polls.get() >= 3);
+    }
+
+    private static void setField(Object target, String name, Object value) throws Exception {
+        Field field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        field.set(target, value);
+    }
+}
