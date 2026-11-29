@@ -128,6 +128,8 @@ public class SessionCommandService {
         final String wsNum = workspaceNum;
         // 请求线程抓取入站头，供异步 prefetch / 工具桥 / headerEnv 使用
         openCodeAgentEngine.rememberInboundHeaders(sessionNum, agent.getConfigSnapshot());
+        // 同步打 prefetching 标，避免 afterCommit 前立刻 invoke 误判 idle 抢跑
+        openCodeAgentEngine.markPrefetching(sessionNum);
         Runnable job = () -> {
             try {
                 if (workspaceContext != null) {

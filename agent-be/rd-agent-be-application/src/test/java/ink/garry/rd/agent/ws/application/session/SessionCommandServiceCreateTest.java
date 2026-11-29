@@ -76,6 +76,7 @@ class SessionCommandServiceCreateTest {
 
         sessionCommandService.createSession("AGT1", null, "t", "u1", "DEBUG_CONSOLE");
 
+        verify(openCodeAgentEngine).markPrefetching("SES-OC");
         verify(openCodeAgentEngine, timeout(2000))
                 .prefetchWarmup(eq(agent), eq("SES-OC"), eq("u1"), eq("WS-1"));
         verify(sandboxPoolService, never()).ensureBound(any(), any(), any());

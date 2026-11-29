@@ -159,11 +159,9 @@ class OpenCodeAgentEngineCommandTest {
     }
 
     @Test
-    void awaitPrefetchWarmup_waitsUntilWarmMarkerAppears() throws Exception {
+    void awaitPrefetchWarmup_ignoresWarmedAndWaitsForPrepared() throws Exception {
         OpenCodeAgentEngine engine = new OpenCodeAgentEngine();
         RedissonClient redisson = mock(RedissonClient.class);
-        @SuppressWarnings("unchecked")
-        RBucket<String> warmed = mock(RBucket.class);
         @SuppressWarnings("unchecked")
         RBucket<String> prepared = mock(RBucket.class);
         @SuppressWarnings("unchecked")
@@ -176,14 +174,11 @@ class OpenCodeAgentEngineCommandTest {
             if (key.contains("prefetching:")) {
                 return prefetching;
             }
-            if (key.contains("prepared:")) {
-                return prepared;
-            }
-            return warmed;
+            return prepared;
         });
+        // 温池领取曾误写 warmed；await 不得因此提前放行
         when(prefetching.get()).thenReturn("1");
-        when(prepared.get()).thenReturn(null);
-        when(warmed.get()).thenAnswer(invocation -> polls.incrementAndGet() >= 3 ? "instance-1" : null);
+        when(prepared.get()).thenAnswer(invocation -> polls.incrementAndGet() >= 3 ? "instance-1|fp" : null);
 
         long start = System.currentTimeMillis();
         engine.awaitPrefetchWarmup("SES-1", new OpenCodeAgentEngine.TimingCtx("SES-1", "RUN-1"));
@@ -197,8 +192,6 @@ class OpenCodeAgentEngineCommandTest {
         OpenCodeAgentEngine engine = new OpenCodeAgentEngine();
         RedissonClient redisson = mock(RedissonClient.class);
         @SuppressWarnings("unchecked")
-        RBucket<String> warmed = mock(RBucket.class);
-        @SuppressWarnings("unchecked")
         RBucket<String> prepared = mock(RBucket.class);
         @SuppressWarnings("unchecked")
         RBucket<String> prefetching = mock(RBucket.class);
@@ -210,13 +203,9 @@ class OpenCodeAgentEngineCommandTest {
             if (key.contains("prefetching:")) {
                 return prefetching;
             }
-            if (key.contains("prepared:")) {
-                return prepared;
-            }
-            return warmed;
+            return prepared;
         });
         when(prefetching.get()).thenReturn("1");
-        when(warmed.get()).thenReturn(null);
         when(prepared.get()).thenAnswer(invocation -> polls.incrementAndGet() >= 3 ? "instance-1|fp" : null);
 
         long start = System.currentTimeMillis();
@@ -224,6 +213,21 @@ class OpenCodeAgentEngineCommandTest {
 
         assertTrue(System.currentTimeMillis() - start >= 180);
         assertTrue(polls.get() >= 3);
+    }
+
+    @Test
+    void awaitPrefetchWarmup_skipsWhenAlreadyPrepared() throws Exception {
+        OpenCodeAgentEngine engine = new OpenCodeAgentEngine();
+        RedissonClient redisson = mock(RedissonClient.class);
+        @SuppressWarnings("unchecked")
+        RBucket<String> prepared = mock(RBucket.class);
+        setField(engine, "redissonClient", redisson);
+        when(redisson.getBucket(anyString())).thenAnswer(invocation -> prepared);
+        when(prepared.get()).thenReturn("inst|fp");
+
+        long start = System.currentTimeMillis();
+        engine.awaitPrefetchWarmup("SES-3", new OpenCodeAgentEngine.TimingCtx("SES-3", "RUN-3"));
+        assertTrue(System.currentTimeMillis() - start < 100);
     }
 
     private static void setField(Object target, String name, Object value) throws Exception {
