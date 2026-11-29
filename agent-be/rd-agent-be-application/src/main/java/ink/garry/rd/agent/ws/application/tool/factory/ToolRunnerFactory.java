@@ -559,6 +559,35 @@ public class ToolRunnerFactory {
     }
 
     /**
+     * 解析 REMOTE MCP 的 url 与合并后请求头，供 OpenCode {@code opencode.json} 直连写入。
+     *
+     * @param tool           MCP REMOTE 工具
+     * @param inboundHeaders 入站头（可空）
+     * @return url + headers；非 REMOTE MCP 返回 null
+     */
+    public RemoteMcpEndpoint resolveRemoteMcpEndpoint(ToolDTO tool, Map<String, String> inboundHeaders) {
+        if (tool == null
+                || !ToolType.MCP.name().equals(tool.getType())
+                || !CreationMode.REMOTE.name().equals(tool.getCreationMode())
+                || StrUtil.isBlank(tool.getMcpConfig())) {
+            return null;
+        }
+        if (McpConfigType.LOCAL.name().equals(tool.getMcpConfigType())) {
+            return null;
+        }
+        JSONObject config = parseServerConfig(tool.getMcpConfig());
+        String url = config.getString("url");
+        if (StrUtil.isBlank(url)) {
+            return null;
+        }
+        return new RemoteMcpEndpoint(url, buildMcpHeaders(config, tool, inboundHeaders));
+    }
+
+    /** OpenCode / 配置侧使用的远程 MCP 端点快照。 */
+    public record RemoteMcpEndpoint(String url, Map<String, String> headers) {
+    }
+
+    /**
      * 装配 MCP 远程连接请求头，优先级由低到高（后者覆盖前者）：
      * 入站透传头（黑名单过滤）→ mcpConfig.headers → 用户配置透传头 proxyHeaders（proxyEnabled 时）。
      */

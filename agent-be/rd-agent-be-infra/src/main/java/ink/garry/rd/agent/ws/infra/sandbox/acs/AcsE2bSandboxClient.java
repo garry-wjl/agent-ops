@@ -11,6 +11,7 @@ import org.springframework.stereotype.Component;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -26,6 +27,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 /**
  * ACS Agent Sandbox（ack-sandbox-manager / E2B 协议）HTTP 客户端。
@@ -65,14 +67,33 @@ public class AcsE2bSandboxClient {
     }
 
     public String create(BigDecimal cpu, int memoryMb, int aliveMinutes, Map<String, String> env) {
+        return create(cpu, memoryMb, aliveMinutes, env, null, null);
+    }
+
+    /**
+     * 创建沙箱。只有 OpenCode 模板且目录前缀非空时才挂对象存储。
+     *
+     * @param template         模板名，空则用默认模板
+     * @param workspaceSubPath 会话目录前缀，可空
+     * @return 沙箱编号
+     */
+    public String create(BigDecimal cpu, int memoryMb, int aliveMinutes, Map<String, String> env,
+                         String template, String workspaceSubPath) {
         int timeoutSec = aliveMinutes > 0 ? aliveMinutes * 60 : (int) (properties.getTtlMinutes() * 60);
+        String templateId = template == null || template.isBlank() ? properties.getTemplate() : template.trim();
         try {
-            // E2B NewSandbox：templateID / timeout / envVars（静态环境变量在创建时注入）
             var bodyNode = objectMapper.createObjectNode()
-                    .put("templateID", properties.getTemplate())
+                    .put("templateID", templateId)
                     .put("timeout", timeoutSec);
             if (env != null && !env.isEmpty()) {
                 bodyNode.set("envVars", objectMapper.valueToTree(env));
+            }
+            if (shouldMountSession(templateId, workspaceSubPath)) {
+                var metadata = objectMapper.createObjectNode();
+                metadata.put("e2b.agents.kruise.io/csi-volume-config",
+                        mountConfig(properties.getOss().getPvcClaimName(),
+                                properties.resolveWorkspaceRoot(), workspaceSubPath));
+                bodyNode.set("metadata", metadata);
             }
             String body = bodyNode.toString();
             HttpRequest request = baseManager(HttpRequest.newBuilder(URI.create(managerUrl("/sandboxes"))))
@@ -103,6 +124,25 @@ public class AcsE2bSandboxClient {
         } catch (IOException e) {
             throw new IllegalStateException("ACS create sandbox IO failed: " + e.getMessage(), e);
         }
+    }
+
+    private boolean shouldMountSession(String templateId, String workspaceSubPath) {
+        return workspaceSubPath != null
+                && !workspaceSubPath.isBlank()
+                && templateId != null
+                && templateId.equals(properties.getOpencodeTemplate());
+    }
+
+    private String mountConfig(String pvName, String mountPath, String subPath) throws IOException {
+        if (pvName == null || pvName.isBlank()) {
+            throw new IllegalStateException("OpenCode 会话目录需要配置 sandbox.oss.pvc-claim-name");
+        }
+        var volume = objectMapper.createObjectNode();
+        volume.put("pvName", pvName);
+        volume.put("mountPath", mountPath);
+        volume.put("subPath", subPath);
+        volume.put("readOnly", false);
+        return objectMapper.writeValueAsString(objectMapper.createArrayNode().add(volume));
     }
 
     public void kill(String sandboxId) {
@@ -216,6 +256,84 @@ public class AcsE2bSandboxClient {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("ACS exec interrupted", e);
+        }
+    }
+
+    /**
+     * 执行命令，并在标准输出到达时回调。用于订阅沙箱内的长连接输出。
+     *
+     * @param sandboxId 沙箱编号
+     * @param command   shell 命令
+     * @param onStdout  每段标准输出
+     */
+    public void execStreaming(String sandboxId, String command, Consumer<String> onStdout) throws IOException {
+        Objects.requireNonNull(command, "command");
+        String token = requireToken(sandboxId);
+        String payload = objectMapper.createObjectNode()
+                .set("process", objectMapper.createObjectNode()
+                        .put("cmd", "/bin/bash")
+                        .set("args", objectMapper.createArrayNode().add("-l").add("-c").add(command)))
+                .toString();
+        byte[] envelope = connectEnvelope(payload.getBytes(StandardCharsets.UTF_8));
+        try {
+            HttpRequest request = baseEnvd(HttpRequest.newBuilder(
+                            URI.create(envdUrl(sandboxId, "/process.Process/Start"))), sandboxId, token)
+                    // 流式跟 OpenCode 事件：冷启动 + 长思考可能超过普通 request timeout
+                    .timeout(Duration.ofSeconds(Math.max(300, properties.getRequestTimeoutSeconds())))
+                    .header("Content-Type", "application/connect+json")
+                    .header("Connect-Protocol-Version", "1")
+                    .header("Authorization", basicUserHeader())
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(envelope))
+                    .build();
+            HttpResponse<InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            if (response.statusCode() / 100 != 2) {
+                throw new IOException("ACS exec HTTP " + response.statusCode());
+            }
+            try (InputStream in = response.body()) {
+                ByteArrayOutputStream pending = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    pending.write(buf, 0, n);
+                    drainStdout(pending, onStdout);
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("ACS exec interrupted", e);
+        }
+    }
+
+    private void drainStdout(ByteArrayOutputStream pending, Consumer<String> onStdout) throws IOException {
+        byte[] raw = pending.toByteArray();
+        int offset = 0;
+        while (offset + 5 <= raw.length) {
+            int flags = raw[offset] & 0xff;
+            int len = ByteBuffer.wrap(raw, offset + 1, 4).order(ByteOrder.BIG_ENDIAN).getInt();
+            if (len < 0 || offset + 5 + len > raw.length) {
+                break;
+            }
+            int next = offset + 5 + len;
+            if (flags != 2 || len > 2) {
+                byte[] slice = new byte[len];
+                System.arraycopy(raw, offset + 5, slice, 0, len);
+                JsonNode node = objectMapper.readTree(slice);
+                if (node.has("error")) {
+                    throw new IOException("ACS exec error: " + node.get("error"));
+                }
+                JsonNode data = node.path("event").path("data");
+                if (data.has("stdout")) {
+                    String text = decodeMaybeBase64(data.get("stdout").asText(""));
+                    if (!text.isEmpty()) {
+                        onStdout.accept(text);
+                    }
+                }
+            }
+            offset = next;
+        }
+        pending.reset();
+        if (offset < raw.length) {
+            pending.write(raw, offset, raw.length - offset);
         }
     }
 

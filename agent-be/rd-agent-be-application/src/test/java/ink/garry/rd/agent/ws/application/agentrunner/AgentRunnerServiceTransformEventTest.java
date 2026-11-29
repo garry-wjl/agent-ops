@@ -5,6 +5,7 @@ import io.agentscope.core.agent.Event;
 import io.agentscope.core.agent.EventType;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import org.junit.jupiter.api.Test;
@@ -170,5 +171,13 @@ class AgentRunnerServiceTransformEventTest {
         assertInstanceOf(TextBlock.class, blocks.get(0));
         assertInstanceOf(TextBlock.class, blocks.get(1));
         assertFalse(flag.get());
+    }
+
+    @Test
+    void assistantText_readsTextBlocksFromFinalResult() {
+        Msg msg = Msg.builder().role(MsgRole.ASSISTANT).textContent("你好").build();
+        Event event = new Event(EventType.AGENT_RESULT, msg, true);
+
+        assertEquals("你好", AgentRunnerService.assistantText(event));
     }
 }

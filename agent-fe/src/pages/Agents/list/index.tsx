@@ -275,6 +275,12 @@ export default function AgentListPage() {
         },
       },
       {
+        title: '引擎',
+        dataIndex: 'engine',
+        width: 110,
+        render: (engine: AgentVO['engine']) => (engine === 'OPENCODE' ? 'OpenCode' : '默认引擎'),
+      },
+      {
         title: '状态',
         dataIndex: 'status',
         key: 'status',

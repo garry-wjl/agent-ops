@@ -29,6 +29,9 @@ public class AgentListItemDTO {
     private String agentSource;
     /** 创建方式 CONFIG / A2A */
     private String creationMode;
+
+    /** 执行引擎 DEFAULT / OPENCODE */
+    private String engine;
     /** 创建时间 */
     private LocalDateTime createTime;
     /** 最后更新时间 */

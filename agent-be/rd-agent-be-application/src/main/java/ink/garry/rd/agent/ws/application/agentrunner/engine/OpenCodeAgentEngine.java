@@ -1,0 +1,1603 @@
+package ink.garry.rd.agent.ws.application.agentrunner.engine;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import cn.hutool.core.util.StrUtil;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import ink.garry.rd.agent.ws.application.agent.StructuredOutputRules;
+import ink.garry.rd.agent.ws.application.agentrunner.AgentInvokeFrame;
+import ink.garry.rd.agent.ws.application.agentrunner.NormalizedInvokeContent;
+import ink.garry.rd.agent.ws.application.agentrunner.hitl.RequestUserInputTool;
+import ink.garry.rd.agent.ws.application.agentrunner.hitl.UserInputHitlService;
+import ink.garry.rd.agent.ws.application.agentrunner.sandbox.HeaderEnvInjector;
+import ink.garry.rd.agent.ws.application.skill.SkillQueryService;
+import ink.garry.rd.agent.ws.application.tool.ToolQueryService;
+import ink.garry.rd.agent.ws.application.tool.factory.ToolRunnerFactory;
+import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
+import ink.garry.rd.agent.ws.client.agentrunner.StructuredInvokeVO;
+import ink.garry.rd.agent.ws.client.agentrunner.UserInputRequiredEvent;
+import ink.garry.rd.agent.ws.client.common.BizCode;
+import ink.garry.rd.agent.ws.client.tool.dto.ToolDTO;
+import ink.garry.rd.agent.ws.domain.sandbox.gateway.SandboxContainerGateway;
+import ink.garry.rd.agent.ws.facade.exception.BusinessException;
+import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxCommandResult;
+import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxExecBridge;
+import ink.garry.rd.agent.ws.infra.common.client.sandbox.SandboxProperties;
+import ink.garry.rd.agent.ws.infra.common.util.HttpHeaderUtil;
+import ink.garry.rd.agent.ws.infra.model.gateway.ModelCredential;
+import ink.garry.rd.agent.ws.infra.model.gateway.ModelCredentialResolver;
+import ink.garry.rd.agent.ws.infra.skill.agentscope.AgentScopeSkillRepositoryAdapter;
+import io.agentscope.core.agent.Event;
+import io.agentscope.core.agent.EventType;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.ChatUsage;
+import io.agentscope.core.skill.AgentSkill;
+import io.agentscope.core.tool.AgentTool;
+import jakarta.annotation.Resource;
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
+import lombok.extern.slf4j.Slf4j;
+import org.redisson.api.RBucket;
+import org.redisson.api.RedissonClient;
+import org.springframework.stereotype.Component;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.FluxSink;
+
+/**
+ * 在 Agent Sandbox 的 OpenCode 模板里跑一轮，并把输出翻译成现有事件。
+ */
+@Slf4j
+@Component
+public class OpenCodeAgentEngine {
+
+    private static final String SANDBOX_KEY = "opencode:sandbox:";
+    /** 会话已落盘的静态资产指纹：instanceId|hash，命中则首问后只更新 prompt。 */
+    private static final String PREPARED_KEY = "opencode:prepared:";
+    /** 会话实例已完成 provider 短预热：值为 instanceId。 */
+    private static final String WARMED_KEY = "opencode:warmed:";
+    /** 会话异步预热进行中：值固定为 1，供首问短暂等待。 */
+    private static final String PREFETCHING_KEY = "opencode:prefetching:";
+    /** 会话已有真实用户调用在跑：dummy warmup 应避让，避免抢占首问。 */
+    private static final String INVOKING_KEY = "opencode:invoking:";
+    /** 打包脚本版本；改 turn/serve/warmup 脚本时递增，迫使重新落盘。 */
+    static final String WORKSPACE_SCRIPT_VERSION = "v11-config-fill";
+    static final String BUNDLE_FILE = ".agentops-bundle.json";
+    /** OpenCode 读取的模型密钥文件，不出现在执行命令里。 */
+    static final String MODEL_KEY_FILE = ".agentops-model-key";
+    static final String SERVER_PASSWORD_FILE = ".agentops-server-password";
+    static final String FC_TOOLS_FILE = ".agentops-fc-tools.json";
+    static final String FC_MCP_SCRIPT = ".agentops-fc-mcp.py";
+    static final String PROVIDER_ID = "agentops";
+    static final String FC_MCP_NAME = "agentops_fc";
+    /** 预热用短 prompt：单独 OpenCode session，不写进用户 `.agentops-oc-session`。 */
+    static final String WARMUP_PROMPT = "ok";
+    private static final int SERVE_PORT = 4096;
+    private static final Duration HITL_TIMEOUT = Duration.ofMinutes(30);
+    private static final long PREFETCH_WAIT_MAX_MS = 12000;
+    private static final long PREFETCH_WAIT_INTERVAL_MS = 200;
+    private static final long WARMUP_QUIET_WINDOW_MS = 1500;
+
+    @Resource
+    private SandboxContainerGateway sandboxContainerGateway;
+    @Resource
+    private OpenSandboxExecBridge execBridge;
+    @Resource
+    private SandboxProperties sandboxProperties;
+    @Resource
+    private RedissonClient redissonClient;
+    @Resource
+    private SkillQueryService skillQueryService;
+    @Resource
+    private ObjectMapper objectMapper;
+    @Resource
+    private ModelCredentialResolver modelCredentialResolver;
+    @Resource
+    private UserInputHitlService userInputHitlService;
+    @Resource
+    private OpenCodePoolWarmupService poolWarmupService;
+    @Resource
+    private OpenCodeToolBridgeService toolBridgeService;
+    @Resource
+    private AgentScopeSkillRepositoryAdapter agentScopeSkillRepositoryAdapter;
+    @Resource
+    private ToolQueryService toolQueryService;
+    @Resource
+    private ToolRunnerFactory toolRunnerFactory;
+    @Resource
+    private AgentEngineProperties agentEngineProperties;
+
+    /**
+     * 在请求线程抓取入站头并落 Redis（异步 prefetch / 工具桥复用）。
+     *
+     * @param sessionNum 会话编号
+     * @param snapshot   配置快照（可空）
+     */
+    public void rememberInboundHeaders(String sessionNum, AgentDTO.ConfigSnapshot snapshot) {
+        Map<String, String> headers = HttpHeaderUtil.getHeaderMap();
+        toolBridgeService.storeInboundHeaders(sessionNum, headers);
+        // snapshot 参数预留：未来可按开关裁剪存储字段
+    }
+
+    /**
+     * 会话创建后异步预热：领沙箱、落真配置、reload + dummy prompt。
+     * <p>
+     * 须在用户首问前尽量跑完；已预热则立刻返回。失败只打日志。
+     *
+     * @param agent        已发布配置（含模型）
+     * @param sessionNum   会话编号
+     * @param operatorId   操作人
+     * @param workspaceNum 工作空间
+     */
+    public void prefetchWarmup(AgentDTO agent, String sessionNum, String operatorId, String workspaceNum) {
+        if (agent == null || agent.getConfigSnapshot() == null
+                || agent.getConfigSnapshot().getModelId() == null
+                || agent.getConfigSnapshot().getModelId().isBlank()) {
+            return;
+        }
+        RBucket<String> warmed = redissonClient.getBucket(WARMED_KEY + sessionNum);
+        RBucket<String> prefetching = redissonClient.getBucket(PREFETCHING_KEY + sessionNum);
+        if (warmed.get() != null && !warmed.get().isBlank()) {
+            log.info("[opencode] prefetch skip already warmed sessionNum={}", sessionNum);
+            return;
+        }
+        prefetching.set("1", Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
+        TimingCtx timing = new TimingCtx(sessionNum, "prefetch");
+        timing.phase("prefetch_start");
+        try {
+            ModelCredential credential = modelCredentialResolver.resolve(agent.getConfigSnapshot().getModelId());
+            Map<String, String> env = new LinkedHashMap<>();
+            env.put("OPENCODE_THINKING", "off");
+            mergeRuntimeEnv(sessionNum, agent.getConfigSnapshot(), env);
+            String instanceId = ensureSandbox(sessionNum, env, credential, timing);
+            String root = sandboxProperties.resolveWorkspaceRoot();
+            // 空 prompt 占位；真正预热由 maybeWarmProvider 独立 session 完成
+            prepareWorkspace(instanceId, sessionNum, root, workspaceNum, agent.getConfigSnapshot(),
+                    credential, "", env, timing);
+            timing.phase("prefetch_done");
+        } catch (Exception ex) {
+            timing.phase("prefetch_error msg=" + ex.getMessage());
+            log.warn("[opencode] prefetch warmup failed sessionNum={}: {}", sessionNum, ex.getMessage());
+        } finally {
+            prefetching.delete();
+        }
+    }
+
+    /**
+     * @param agent       已按版本装好的 Agent
+     * @param content     本轮输入
+     * @param sessionNum  会话编号
+     * @param operatorId  操作人
+     * @param workspaceNum 工作空间
+     * @param runId       运行编号，可空
+     * @param schema      结构化输出的 Schema，可空
+     * @param sink        同步结构化结果，可空
+     * @return 现有帧
+     */
+    public Flux<AgentInvokeFrame> run(AgentDTO agent, NormalizedInvokeContent content, String sessionNum,
+                                      String operatorId, String workspaceNum, String runId,
+                                      JsonNode schema, AtomicReference<StructuredInvokeVO> sink) {
+        // 请求线程抓头，再进异步 Flux
+        rememberInboundHeaders(sessionNum, agent == null ? null : agent.getConfigSnapshot());
+        return Flux.create(emitter -> {
+            try {
+                TurnStream turn = invoke(agent, content, sessionNum, operatorId, workspaceNum, runId, schema,
+                        emitter);
+                if (sink != null) {
+                    sink.set(StructuredInvokeVO.builder()
+                            .sessionNum(sessionNum)
+                            .runId(runId)
+                            .json(parseJson(turn.text()))
+                            .build());
+                }
+                // 与默认引擎一致：AGENT_RESULT 与本轮 REASONING 共用 message.id，并尽量带回 usage
+                Msg.Builder result = Msg.builder()
+                        .id(turn.messageId())
+                        .role(MsgRole.ASSISTANT)
+                        .textContent(turn.text());
+                if (turn.agentName() != null && !turn.agentName().isBlank()) {
+                    result.name(turn.agentName());
+                }
+                if (turn.usage() != null) {
+                    result.usage(turn.usage());
+                }
+                emitter.next(AgentInvokeFrame.agent(new Event(EventType.AGENT_RESULT, result.build(), true)));
+                emitter.complete();
+            } catch (BusinessException ex) {
+                emitter.error(ex);
+            } catch (Exception ex) {
+                emitter.error(new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                        "OpenCode 执行失败: " + ex.getMessage()));
+            }
+        });
+    }
+
+    private TurnStream invoke(AgentDTO agent, NormalizedInvokeContent content, String sessionNum,
+                              String operatorId, String workspaceNum, String runId, JsonNode schema,
+                              FluxSink<AgentInvokeFrame> emitter) {
+        AgentDTO.ConfigSnapshot snapshot = agent.getConfigSnapshot();
+        if (snapshot == null || snapshot.getModelId() == null || snapshot.getModelId().isBlank()) {
+            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "OpenCode 需要选择已启用的模型");
+        }
+        ModelCredential credential = modelCredentialResolver.resolve(snapshot.getModelId());
+        boolean thinkingOn = snapshot.getEnableThinking() == null
+                || Boolean.TRUE.equals(snapshot.getEnableThinking());
+        boolean userInputOn = Boolean.TRUE.equals(snapshot.getEnableUserFormInput());
+        Map<String, String> env = new LinkedHashMap<>();
+        env.put("OPENCODE_THINKING", thinkingOn ? "on" : "off");
+        mergeRuntimeEnv(sessionNum, snapshot, env);
+        TimingCtx timing = new TimingCtx(sessionNum, runId);
+        RBucket<String> invoking = redissonClient.getBucket(INVOKING_KEY + sessionNum);
+        invoking.set("1", Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
+        timing.phase("invoke_start");
+        TurnStream turn;
+        String instanceId = null;
+        try {
+            awaitPrefetchWarmup(sessionNum, timing);
+            instanceId = ensureSandbox(sessionNum, env, credential, timing);
+            String root = sandboxProperties.resolveWorkspaceRoot();
+            String prompt = buildPrompt(snapshot, content, schema, thinkingOn);
+            prepareWorkspace(instanceId, sessionNum, root, workspaceNum, snapshot, credential, prompt, env,
+                    timing);
+            Map<String, String> turnEnv = new LinkedHashMap<>(env);
+            turnEnv.put("OC_MODEL_ID", credential.modelId());
+            turnEnv.put("OC_THINKING", thinkingOn ? "on" : "off");
+            turnEnv.put("OC_USER_INPUT", userInputOn ? "on" : "off");
+            turnEnv.put("PYTHONUNBUFFERED", "1");
+            turnEnv.put("AGENTOPS_SESSION_NUM", sessionNum);
+            if (runId != null && !runId.isBlank()) {
+                turnEnv.put("AGENTOPS_RUN_ID", runId);
+            }
+            putBridgeEnv(turnEnv);
+            String agentName = agent.getName() != null ? agent.getName()
+                    : (snapshot.getName() != null ? snapshot.getName() : null);
+            turn = readEventStream(instanceId, sessionNum, runId, turnEnv, root, agentName, thinkingOn,
+                    userInputOn, emitter, timing);
+            timing.phase("turn_done chars=" + (turn.text() == null ? 0 : turn.text().length()));
+            // 首问成功即标记实例+模型已热，供同实例后续会话跳过 dummy
+            poolWarmupService.markInstanceWarmed(instanceId, credential);
+        } catch (BusinessException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                    "OpenCode 执行失败: " + ex.getMessage());
+        } finally {
+            invoking.delete();
+        }
+        if (schema != null && parseJsonOrNull(turn.text()) == null) {
+            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), StructuredOutputRules.SCHEMA_INVALID);
+        }
+        return turn;
+    }
+
+    /**
+     * 前台跑 turn：OpenCode SSE 每出一帧 → 脚本 {@code stdout.write+flush} 一行 →
+     * ACS {@code execStreaming} 回调 → 调试台/开放立刻打一帧（1:1，不再二次拆字、不再远程整文件 poll）。
+     */
+    private TurnStream readEventStream(String instanceId, String sessionNum, String runId,
+                                       Map<String, String> env, String root, String agentName,
+                                       boolean thinkingOn, boolean userInputOn,
+                                       FluxSink<AgentInvokeFrame> emitter, TimingCtx timing)
+            throws Exception {
+        String quoted = shellQuote(root);
+        StringBuilder pending = new StringBuilder();
+        StringBuilder failure = new StringBuilder();
+        StreamEmitState state = new StreamEmitState(agentName, thinkingOn);
+        HitlStreamContext hitl = new HitlStreamContext(instanceId, sessionNum, runId, env, root, userInputOn);
+        boolean[] finished = {false};
+        // 清旧日志与跑 turn 合并为一次远程调用，少一次 envd 往返
+        String runTurn = "cd " + quoted
+                + " && rm -f .agentops-live.log .agentops-turn.err"
+                + " && PYTHONUNBUFFERED=1 python3 -u .agentops-turn.py";
+        timing.phase("exec_streaming_start");
+        execBridge.execStreaming(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(),
+                runTurn,
+                chunk -> {
+                    if (chunk == null || chunk.isEmpty() || finished[0]) {
+                        return;
+                    }
+                    pending.append(chunk);
+                    int nl;
+                    while ((nl = pending.indexOf("\n")) >= 0) {
+                        String line = pending.substring(0, nl).trim();
+                        pending.delete(0, nl + 1);
+                        if ("Z".equals(line)) {
+                            finished[0] = true;
+                            return;
+                        }
+                        applyStreamLine(line, state, failure, hitl, emitter, timing);
+                    }
+                });
+        if (!failure.isEmpty()) {
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                    "OpenCode 执行失败: " + failure);
+        }
+        if (!finished[0]) {
+            if (state.answer.isEmpty() && !state.emittedTextChunk) {
+                throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "OpenCode 执行超时");
+            }
+            log.warn("[opencode] stream ended without Z sessionNum={} chars={}",
+                    sessionNum, state.answer.length());
+        }
+        // 对齐默认引擎 PostReasoning：同 id 的 isLast=true 终帧（前端会去重内容，只取 usage）
+        String text = state.answer.toString().trim();
+        if (!text.isEmpty() || state.emittedTextChunk) {
+            emitter.next(reasoningFrame(text.isEmpty() ? state.answer.toString() : text,
+                    true, state, false));
+        }
+        return new TurnStream(text, state.messageId, state.agentName, state.usage);
+    }
+
+    private void applyStreamLine(String line, StreamEmitState state, StringBuilder failure,
+                                 HitlStreamContext hitl, FluxSink<AgentInvokeFrame> emitter,
+                                 TimingCtx timing) {
+        if (line.startsWith("M\t")) {
+            if (timing != null) {
+                timing.phase("turn:" + unquote(line.substring(2)));
+            }
+            return;
+        }
+        if (line.startsWith("T\t")) {
+            String delta = unquote(line.substring(2));
+            if (timing != null && !delta.isEmpty()) {
+                timing.markFirstToken("text");
+            }
+            emitOpenCodeTextFrame(delta, state, emitter);
+        } else if (line.startsWith("R\t")) {
+            // 关闭思考时丢弃 reasoning.delta，与默认引擎「不输出 thinking」一致
+            if (!state.thinkingOn) {
+                return;
+            }
+            String delta = unquote(line.substring(2));
+            if (!delta.isEmpty()) {
+                if (timing != null) {
+                    timing.markFirstToken("thinking");
+                }
+                emitter.next(reasoningFrame(delta, false, state, true));
+            }
+        } else if (line.startsWith("U\t")) {
+            state.usage = parseUsage(unquote(line.substring(2)));
+        } else if (line.startsWith("Q\t")) {
+            if (timing != null) {
+                timing.markFirstToken("form");
+            }
+            handleFormCreated(line.substring(2), state, hitl, failure, emitter);
+        } else if (line.startsWith("F\t")) {
+            failure.append(unquote(line.substring(2)));
+        }
+    }
+
+    /**
+     * OpenCode {@code form.created} → 平台 {@code user_input.*}，应答后回写沙箱内 form reply。
+     */
+    @SuppressWarnings("unchecked")
+    private void handleFormCreated(String rawJson, StreamEmitState state, HitlStreamContext hitl,
+                                   StringBuilder failure, FluxSink<AgentInvokeFrame> emitter) {
+        try {
+            Map<String, Object> payload = objectMapper.readValue(rawJson, Map.class);
+            Map<String, Object> ocForm = payload;
+            if (payload.get("form") instanceof Map<?, ?>) {
+                ocForm = (Map<String, Object>) payload.get("form");
+            }
+            Map<String, Object> form = OpenCodeQuestionForms.toForm(ocForm);
+            String formId = OpenCodeQuestionForms.formIdOf(form);
+            String ocSessionId = OpenCodeQuestionForms.sessionIdOf(form);
+            if (formId.isBlank()) {
+                failure.append("OpenCode form 缺少 id");
+                return;
+            }
+            if (!hitl.userInputOn) {
+                replyOpenCodeForm(hitl, ocSessionId, formId, null, true);
+                return;
+            }
+            String toolCallId = "oc-form-" + formId;
+            ToolUseBlock toolCall = ToolUseBlock.builder()
+                    .id(toolCallId)
+                    .name(RequestUserInputTool.NAME)
+                    .input(form)
+                    .build();
+            UserInputHitlService.Pending pending = userInputHitlService.register(
+                    hitl.sessionNum, hitl.runId, state.messageId, toolCall, form);
+            UserInputRequiredEvent required = UserInputRequiredEvent.builder()
+                    .runId(hitl.runId)
+                    .sessionId(hitl.sessionNum)
+                    .replyId(state.messageId)
+                    .requestId(pending.getRequestId())
+                    .toolCallId(toolCallId)
+                    .toolName(RequestUserInputTool.NAME)
+                    .form(form)
+                    .build();
+            emitter.next(AgentInvokeFrame.userInputRequired(required));
+            UserInputHitlService.Answer answer = userInputHitlService.awaitAnswer(pending.getRequestId())
+                    .block(HITL_TIMEOUT);
+            if (answer == null) {
+                replyOpenCodeForm(hitl, ocSessionId, formId, null, true);
+                failure.append("用户表单等待超时");
+                return;
+            }
+            boolean cancel = "cancel".equals(answer.getAction());
+            if (cancel) {
+                replyOpenCodeForm(hitl, ocSessionId, formId, null, true);
+            } else {
+                Map<String, Object> ocAnswer = OpenCodeQuestionForms.toAnswer(form, answer.getValues());
+                replyOpenCodeForm(hitl, ocSessionId, formId, ocAnswer, false);
+            }
+            emitter.next(AgentInvokeFrame.userInputAccepted(Map.of(
+                    "runId", hitl.runId == null ? "" : hitl.runId,
+                    "requestId", pending.getRequestId(),
+                    "status", cancel ? "cancelled" : "submitted")));
+        } catch (BusinessException ex) {
+            failure.append(ex.getMessage() == null ? "HITL 失败" : ex.getMessage());
+        } catch (Exception ex) {
+            log.warn("[opencode] form hitl failed: {}", ex.toString());
+            failure.append("OpenCode 人机协同失败: " + ex.getMessage());
+        }
+    }
+
+    private void replyOpenCodeForm(HitlStreamContext hitl, String ocSessionId, String formId,
+                                   Map<String, Object> answer, boolean cancel) throws Exception {
+        String sid = ocSessionId == null ? "" : ocSessionId.trim();
+        if (sid.isBlank()) {
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "OpenCode form 缺少 sessionID");
+        }
+        String path = "/api/session/" + sid + "/form/" + formId + (cancel ? "" : "/reply");
+        String method = cancel ? "DELETE" : "POST";
+        String bodyJson = cancel ? "" : objectMapper.writeValueAsString(Map.of(
+                "answer", answer == null ? Map.of() : answer));
+        String cmd = "cd " + shellQuote(hitl.root) + " && python3 - <<'PY'\n"
+                + "import json, urllib.request, base64\n"
+                + "password = open('.agentops-server-password', encoding='utf-8').read().strip()\n"
+                + "auth = base64.b64encode(('opencode:' + password).encode()).decode()\n"
+                + "body = " + pythonRepr(bodyJson) + "\n"
+                + "data = None if not body else body.encode()\n"
+                + "req = urllib.request.Request(\n"
+                + "    'http://127.0.0.1:4096" + path + "',\n"
+                + "    data=data,\n"
+                + "    method='" + method + "',\n"
+                + "    headers={'Authorization': 'Basic ' + auth, 'Content-Type': 'application/json'},\n"
+                + ")\n"
+                + "urllib.request.urlopen(req, timeout=30).read()\n"
+                + "PY\n";
+        OpenSandboxCommandResult result = execBridge.exec(hitl.instanceId, hitl.sessionNum, hitl.env,
+                sandboxProperties.getTtlMinutes(), cmd);
+        if (result.exitCode() == null || result.exitCode() != 0) {
+            String err = result.stderr() == null ? "" : result.stderr();
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                    "回写 OpenCode form 失败: " + err);
+        }
+    }
+
+    /** 把 JSON 文本安全塞进 Python 字符串字面量。 */
+    static String pythonRepr(String value) {
+        if (value == null) {
+            return "''";
+        }
+        return "'''" + value.replace("\\", "\\\\").replace("'''", "\\'\\'\\'") + "'''";
+    }
+
+    private static String str(Object value) {
+        return value == null ? "" : String.valueOf(value).trim();
+    }
+
+    private static String firstNonBlank(String a, String b) {
+        if (a != null && !a.isBlank()) {
+            return a;
+        }
+        return b == null ? "" : b;
+    }
+
+    private record HitlStreamContext(String instanceId, String sessionNum, String runId,
+                                     Map<String, String> env, String root, boolean userInputOn) {
+    }
+
+    /** 首轮耗时打点：elapsed 相对 invoke 起点。 */
+    static final class TimingCtx {
+        final long t0 = System.currentTimeMillis();
+        final String sessionNum;
+        final String runId;
+        volatile boolean firstTokenLogged;
+
+        TimingCtx(String sessionNum, String runId) {
+            this.sessionNum = sessionNum;
+            this.runId = runId;
+        }
+
+        void phase(String name) {
+            log.info("[opencode][timing] sessionNum={} runId={} phase={} elapsedMs={}",
+                    sessionNum, runId, name, System.currentTimeMillis() - t0);
+        }
+
+        void markFirstToken(String kind) {
+            if (firstTokenLogged) {
+                return;
+            }
+            firstTokenLogged = true;
+            phase("first_token kind=" + kind);
+        }
+    }
+
+    /**
+     * OpenCode 一帧对应调试台一帧：不做二次拆字，节奏跟 {@code session.*.delta} 一致。
+     */
+    static void emitOpenCodeTextFrame(String delta, StreamEmitState state, FluxSink<AgentInvokeFrame> emitter) {
+        if (delta == null || delta.isEmpty()) {
+            return;
+        }
+        state.answer.append(delta);
+        emitter.next(reasoningFrame(delta, false, state, false));
+        state.emittedTextChunk = true;
+    }
+
+    private static AgentInvokeFrame reasoningFrame(String piece, boolean last, StreamEmitState state,
+                                                   boolean thinking) {
+        Msg.Builder builder = Msg.builder()
+                .id(state.messageId)
+                .role(MsgRole.ASSISTANT)
+                .content(List.of(thinking
+                        ? ThinkingBlock.builder().thinking(piece).build()
+                        : TextBlock.builder().text(piece).build()));
+        if (state.agentName != null && !state.agentName.isBlank()) {
+            builder.name(state.agentName);
+        }
+        if (last && state.usage != null) {
+            builder.usage(state.usage);
+        }
+        return AgentInvokeFrame.agent(new Event(EventType.REASONING, builder.build(), last));
+    }
+
+    static ChatUsage parseUsage(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode node = new ObjectMapper().readTree(raw);
+            int input = node.path("inputTokens").asInt(node.path("input").asInt(0));
+            int output = node.path("outputTokens").asInt(node.path("output").asInt(0));
+            int cached = node.path("cachedTokens").asInt(node.path("cache_read").asInt(0));
+            double time = node.path("time").asDouble(0);
+            if (input <= 0 && output <= 0) {
+                return null;
+            }
+            return ChatUsage.builder()
+                    .inputTokens(input)
+                    .outputTokens(output)
+                    .cachedTokens(cached)
+                    .time(time)
+                    .build();
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    /** 一轮 OpenCode 流式状态：稳定 messageId，对齐默认引擎 Event 协议。 */
+    static final class StreamEmitState {
+        final String messageId = UUID.randomUUID().toString();
+        final String agentName;
+        final boolean thinkingOn;
+        final StringBuilder answer = new StringBuilder();
+        boolean emittedTextChunk;
+        ChatUsage usage;
+
+        StreamEmitState(String agentName) {
+            this(agentName, true);
+        }
+
+        StreamEmitState(String agentName, boolean thinkingOn) {
+            this.agentName = agentName;
+            this.thinkingOn = thinkingOn;
+        }
+    }
+
+    record TurnStream(String text, String messageId, String agentName, ChatUsage usage) {
+    }
+
+    private static String unquote(String jsonString) {
+        try {
+            return new com.fasterxml.jackson.databind.ObjectMapper().readValue(jsonString, String.class);
+        } catch (Exception ex) {
+            return jsonString;
+        }
+    }
+
+    private String ensureSandbox(String sessionNum, Map<String, String> env,
+                                 ModelCredential credential, TimingCtx timing) {
+        RBucket<String> bucket = redissonClient.getBucket(SANDBOX_KEY + sessionNum);
+        String existing = bucket.get();
+        if (existing != null && sandboxContainerGateway.isAlive(existing)) {
+            timing.phase("sandbox_reused id=" + existing);
+            return existing;
+        }
+        // 优先取按模型预热好的池实例，首问可跳过 provider 冷启动
+        String pooled = poolWarmupService.tryAcquire(credential);
+        if (pooled != null) {
+            bucket.set(pooled, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
+            // 会话级 warmed 标记：awaitPrefetch 可立刻放行
+            redissonClient.getBucket(WARMED_KEY + sessionNum)
+                    .set(pooled, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
+            timing.phase("sandbox_from_warm_pool id=" + pooled);
+            return pooled;
+        }
+        try {
+            long t = System.currentTimeMillis();
+            String created = sandboxContainerGateway.createWithTemplate(
+                    new BigDecimal("0.5"), 1024, (int) sandboxProperties.getTtlMinutes(),
+                    null, env, sandboxProperties.getOpencodeTemplate());
+            bucket.set(created, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
+            timing.phase("sandbox_created id=" + created + " costMs=" + (System.currentTimeMillis() - t));
+            return created;
+        } catch (RuntimeException ex) {
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "会话工作目录不可用");
+        }
+    }
+
+    /**
+     * 准备会话工作区：静态资产打包一次写入；同实例同配置复用时只更新 prompt。
+     * <p>
+     * 原先 Skill / opencode.json / prompt / key / 脚本各自 {@code writeTextFile}，再单独起 serve，
+     * 首问可达 8+ 次远程往返。这里收成「1 次写 bundle + 1 次 unpack&amp;serve」。
+     */
+    private void prepareWorkspace(String instanceId, String sessionNum, String root, String workspaceNum,
+                                  AgentDTO.ConfigSnapshot snapshot, ModelCredential credential,
+                                  String prompt, Map<String, String> env, TimingCtx timing)
+            throws Exception {
+        String fingerprint = workspaceFingerprint(snapshot, credential);
+        RBucket<String> prepared = redissonClient.getBucket(PREPARED_KEY + sessionNum);
+        String marker = instanceId + "|" + fingerprint;
+        boolean reuseStatic = marker.equals(prepared.get());
+        Map<String, String> files = new LinkedHashMap<>();
+        files.put(".agentops-prompt.txt", prompt == null ? "" : prompt);
+        if (!reuseStatic) {
+            files.putAll(buildStaticWorkspaceFiles(workspaceNum, snapshot, credential, sessionNum));
+        }
+        applyWorkspaceFiles(instanceId, sessionNum, env, root, files, !reuseStatic, timing);
+        if (!reuseStatic) {
+            // 先建用户 OC session，再放 prepared 标记，首问可直接 oc_session_reused
+            ensureUserOcSession(instanceId, sessionNum, env, root, credential.modelId(), timing);
+            prepared.set(marker, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
+            // 真配置落盘后：reload；若该实例该模型尚未池级预热，再补 dummy prompt
+            maybeWarmProvider(instanceId, sessionNum, env, root, credential, timing);
+        }
+        timing.phase("workspace_prepared reuseStatic=" + reuseStatic + " files=" + files.size());
+        log.info("[opencode] workspace prepared sessionNum={} instanceId={} reuseStatic={} files={}",
+                sessionNum, instanceId, reuseStatic, files.size());
+    }
+
+    /**
+     * 组装 Skill、opencode.json、密钥与固定脚本（不含每轮 prompt）。
+     *
+     * @return 相对 workspace root 的路径 → 内容
+     */
+    Map<String, String> buildStaticWorkspaceFiles(String workspaceNum, AgentDTO.ConfigSnapshot snapshot,
+                                                  ModelCredential credential, String sessionNum)
+            throws Exception {
+        Map<String, String> files = new LinkedHashMap<>();
+        files.put(MODEL_KEY_FILE, credential.apiKey() == null ? "" : credential.apiKey());
+        files.put(SERVER_PASSWORD_FILE, serverPassword());
+        files.put(".agentops-turn.py", turnScript());
+        files.put(".agentops-serve.sh", serveScript());
+        files.put(".agentops-warmup.py", warmupScript());
+        Map<String, String> inbound = toolBridgeService.loadInboundHeaders(sessionNum);
+        files.putAll(buildSkillFiles(snapshot, workspaceNum));
+        List<AgentTool> fcTools = toolBridgeService.buildBoundFunctionTools(snapshot, inbound);
+        if (!fcTools.isEmpty()) {
+            files.put(FC_TOOLS_FILE, objectMapper.writerWithDefaultPrettyPrinter()
+                    .writeValueAsString(fcToolSchemas(fcTools)));
+            files.put(FC_MCP_SCRIPT, fcMcpScript());
+        }
+        files.put("opencode.json", openCodeConfig(snapshot, credential, inbound, !fcTools.isEmpty()));
+        return files;
+    }
+
+    /**
+     * 优先 skillRefs 钉版本；否则 skillNums 当前版。
+     */
+    private Map<String, String> buildSkillFiles(AgentDTO.ConfigSnapshot snapshot, String workspaceNum) {
+        Map<String, String> files = new LinkedHashMap<>();
+        if (snapshot == null) {
+            return files;
+        }
+        if (snapshot.getSkillRefs() != null && !snapshot.getSkillRefs().isEmpty()) {
+            for (AgentDTO.ConfigSnapshot.SkillRef ref : snapshot.getSkillRefs()) {
+                if (ref == null || StrUtil.isBlank(ref.getSkillNum()) || StrUtil.isBlank(ref.getVersionNum())) {
+                    continue;
+                }
+                AgentSkill skill = agentScopeSkillRepositoryAdapter.getSkillByVersion(
+                        ref.getSkillNum(), ref.getVersionNum());
+                String body = skill == null ? "" : StrUtil.nullToEmpty(skill.getSkillContent());
+                if (body.isBlank()) {
+                    throw new BusinessException(BizCode.INVALID_PARAM.getCode(),
+                            "Skill " + ref.getSkillNum() + "@" + ref.getVersionNum() + " 加载失败");
+                }
+                files.put(".opencode/skill/" + ref.getSkillNum() + "/SKILL.md", body);
+            }
+            return files;
+        }
+        List<String> skills = snapshot.getSkillNums() == null ? List.of() : snapshot.getSkillNums();
+        for (String skillNum : skills) {
+            if (skillNum == null || skillNum.isBlank()) {
+                continue;
+            }
+            AgentSkill skill = agentScopeSkillRepositoryAdapter.getSkill(skillNum);
+            String body = skill == null ? "" : StrUtil.nullToEmpty(skill.getSkillContent());
+            if (body.isBlank()) {
+                // 兼容旧路径：查询服务 detail
+                var detail = skillQueryService.detail(skillNum, workspaceNum);
+                body = detail == null || detail.getSkillMdContent() == null
+                        ? "" : detail.getSkillMdContent();
+            }
+            if (body.isBlank()) {
+                throw new BusinessException(BizCode.INVALID_PARAM.getCode(),
+                        "Skill " + skillNum + " 加载失败");
+            }
+            files.put(".opencode/skill/" + skillNum + "/SKILL.md", body);
+        }
+        return files;
+    }
+
+    /**
+     * 写 bundle JSON，再一次 exec 解包并拉起 serve。
+     *
+     * @param startServe 是否在解包后执行 {@code .agentops-serve.sh}
+     */
+    private void applyWorkspaceFiles(String instanceId, String sessionNum, Map<String, String> env,
+                                     String root, Map<String, String> files, boolean startServe,
+                                     TimingCtx timing) throws Exception {
+        if (files == null || files.isEmpty()) {
+            return;
+        }
+        // 仅 prompt 时走单文件写入，避免「写 bundle + unpack」两次往返
+        if (files.size() == 1 && files.containsKey(".agentops-prompt.txt")) {
+            long tw = System.currentTimeMillis();
+            execBridge.writeTextFile(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(),
+                    root + "/.agentops-prompt.txt", files.get(".agentops-prompt.txt"));
+            timing.phase("prompt_write costMs=" + (System.currentTimeMillis() - tw));
+            // reuseStatic 路径：prefetch/首包已确认 SERVE_REUSED，跳过再 exec serve 探测
+            if (startServe) {
+                ensureServeReady(instanceId, sessionNum, env, root, timing);
+            } else {
+                timing.phase("serve_ready skipped reuseStatic");
+            }
+            return;
+        }
+        String bundleJson = objectMapper.writeValueAsString(files);
+        long tw = System.currentTimeMillis();
+        execBridge.writeTextFile(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(),
+                root + "/" + BUNDLE_FILE, bundleJson);
+        timing.phase("bundle_write costMs=" + (System.currentTimeMillis() - tw)
+                + " bytes=" + bundleJson.length());
+        String unpack = unpackBundleCommand(root, startServe);
+        long tu = System.currentTimeMillis();
+        OpenSandboxCommandResult applied = execBridge.exec(instanceId, sessionNum, env,
+                sandboxProperties.getTtlMinutes(), unpack);
+        String serveOut = applied.stdout() == null ? "" : applied.stdout().trim();
+        timing.phase("unpack" + (startServe ? "+serve" : "") + " costMs="
+                + (System.currentTimeMillis() - tu)
+                + (serveOut.isEmpty() ? "" : " out=" + compactServeOut(serveOut)));
+        if (applied.exitCode() == null || applied.exitCode() != 0) {
+            String err = applied.stderr() == null ? "" : applied.stderr();
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                    startServe ? ("OpenCode 服务未就绪: " + err) : ("工作区写入失败: " + err));
+        }
+        if (!startServe) {
+            ensureServeReady(instanceId, sessionNum, env, root, timing);
+        }
+    }
+
+    private void ensureServeReady(String instanceId, String sessionNum, Map<String, String> env, String root,
+                                  TimingCtx timing) throws Exception {
+        long ts = System.currentTimeMillis();
+        OpenSandboxCommandResult started = execBridge.exec(instanceId, sessionNum, env,
+                sandboxProperties.getTtlMinutes(),
+                "cd " + shellQuote(root) + " && bash .agentops-serve.sh");
+        String out = started.stdout() == null ? "" : started.stdout().trim();
+        timing.phase("serve_ready costMs=" + (System.currentTimeMillis() - ts)
+                + (out.isEmpty() ? "" : " out=" + compactServeOut(out)));
+        if (started.exitCode() == null || started.exitCode() != 0) {
+            String err = started.stderr() == null ? "" : started.stderr();
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "OpenCode 服务未就绪: " + err);
+        }
+    }
+
+    /**
+     * 静态资产落盘后预建用户 OpenCode session，写入 {@code .agentops-oc-session}。
+     * <p>
+     * 不发 dummy prompt，避免与首问抢 provider；只把「建 session」从首问关键路径挪走。
+     */
+    private void ensureUserOcSession(String instanceId, String sessionNum, Map<String, String> env,
+                                    String root, String modelId, TimingCtx timing) {
+        long ts = System.currentTimeMillis();
+        try {
+            String cmd = "cd " + shellQuote(root)
+                    + " && OC_MODEL_ID=" + shellQuote(modelId == null ? "" : modelId)
+                    + " python3 - <<'PY'\n"
+                    + "import json, urllib.request, base64, os\n"
+                    + "root = os.getcwd()\n"
+                    + "session_file = os.path.join(root, '.agentops-oc-session')\n"
+                    + "if os.path.exists(session_file) and open(session_file, encoding='utf-8').read().strip():\n"
+                    + "    print('OC_SESSION_EXISTS')\n"
+                    + "    raise SystemExit(0)\n"
+                    + "password = open(os.path.join(root, '.agentops-server-password'), encoding='utf-8').read().strip()\n"
+                    + "auth = base64.b64encode(('opencode:' + password).encode()).decode()\n"
+                    + "model_id = os.environ.get('OC_MODEL_ID') or ''\n"
+                    + "body = json.dumps({'model': {'id': model_id, 'providerID': 'agentops'}}).encode()\n"
+                    + "req = urllib.request.Request(\n"
+                    + "    'http://127.0.0.1:4096/api/session',\n"
+                    + "    data=body,\n"
+                    + "    method='POST',\n"
+                    + "    headers={'Authorization': 'Basic ' + auth, 'Content-Type': 'application/json'},\n"
+                    + ")\n"
+                    + "with urllib.request.urlopen(req, timeout=30) as resp:\n"
+                    + "    created = json.loads(resp.read() or b'{}')\n"
+                    + "session_id = (created.get('data') or created).get('id')\n"
+                    + "if not session_id:\n"
+                    + "    print('OC_SESSION_FAIL')\n"
+                    + "    raise SystemExit(2)\n"
+                    + "open(session_file, 'w', encoding='utf-8').write(session_id)\n"
+                    + "print('OC_SESSION_CREATED', session_id)\n"
+                    + "PY\n";
+            OpenSandboxCommandResult result = execBridge.exec(instanceId, sessionNum, env,
+                    sandboxProperties.getTtlMinutes(), cmd);
+            String out = result.stdout() == null ? "" : result.stdout().trim();
+            boolean ok = result.exitCode() != null && result.exitCode() == 0;
+            timing.phase("oc_session_prefetch " + (ok ? "ok" : "fail")
+                    + " costMs=" + (System.currentTimeMillis() - ts)
+                    + (out.isEmpty() ? "" : " out=" + compactServeOut(out)));
+            if (!ok) {
+                String err = result.stderr() == null ? "" : result.stderr();
+                log.warn("[opencode] precreate oc session failed sessionNum={} err={}", sessionNum, err);
+            }
+        } catch (Exception ex) {
+            timing.phase("oc_session_prefetch error costMs=" + (System.currentTimeMillis() - ts)
+                    + " msg=" + ex.getMessage());
+            log.warn("[opencode] precreate oc session error sessionNum={}: {}", sessionNum, ex.getMessage());
+        }
+    }
+
+    /**
+     * 真配置写入后：{@code /api/location/reload} + 按需 dummy {@code /prompt}。
+     * <p>
+     * 池级已按该模型预热的实例：跳过 reload 与 dummy，避免打掉进程内 provider 热状态；
+     * Skill/MCP 文件已落盘，OpenCode 按会话读工作区。失败只记日志，不阻断首问。
+     */
+    private void maybeWarmProvider(String instanceId, String sessionNum, Map<String, String> env,
+                                   String root, ModelCredential credential, TimingCtx timing) {
+        String modelId = credential == null ? "" : credential.modelId();
+        RBucket<String> warmed = redissonClient.getBucket(WARMED_KEY + sessionNum);
+        RBucket<String> invoking = redissonClient.getBucket(INVOKING_KEY + sessionNum);
+
+        String existing = warmed.get();
+        if (instanceId != null && instanceId.equals(existing)) {
+            timing.phase("provider_warmup skipped already=" + instanceId);
+            return;
+        }
+        if (poolWarmupService.isInstanceWarmed(instanceId, credential)) {
+            warmed.set(instanceId, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
+            timing.phase("provider_warmup skipped pool_warmed model=" + modelId);
+            return;
+        }
+        // 冷实例：reload 载入本会话 opencode.json，再视情况 dummy
+        reloadOpenCodeLocation(instanceId, sessionNum, env, root, timing);
+        if (invoking.get() != null) {
+            timing.phase("provider_warmup skipped active_invoke");
+            return;
+        }
+        try {
+            Thread.sleep(WARMUP_QUIET_WINDOW_MS);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            timing.phase("provider_warmup skipped interrupted");
+            return;
+        }
+        if (invoking.get() != null) {
+            timing.phase("provider_warmup skipped active_invoke");
+            return;
+        }
+        long tw = System.currentTimeMillis();
+        try {
+            String cmd = "cd " + shellQuote(root)
+                    + " && OC_MODEL_ID=" + shellQuote(modelId == null ? "" : modelId)
+                    + " PYTHONUNBUFFERED=1 python3 -u .agentops-warmup.py";
+            OpenSandboxCommandResult result = execBridge.exec(instanceId, sessionNum, env,
+                    sandboxProperties.getTtlMinutes(), cmd);
+            String out = result.stdout() == null ? "" : result.stdout().trim();
+            boolean ok = result.exitCode() != null && result.exitCode() == 0;
+            timing.phase("provider_warmup " + (ok ? "ok" : "fail")
+                    + " costMs=" + (System.currentTimeMillis() - tw)
+                    + (out.isEmpty() ? "" : " out=" + compactServeOut(out)));
+            if (ok) {
+                warmed.set(instanceId, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
+                poolWarmupService.markInstanceWarmed(instanceId, credential);
+            } else {
+                String err = result.stderr() == null ? "" : result.stderr();
+                log.warn("[opencode] provider warmup failed sessionNum={} instanceId={} err={}",
+                        sessionNum, instanceId, err);
+            }
+        } catch (Exception ex) {
+            timing.phase("provider_warmup error costMs=" + (System.currentTimeMillis() - tw)
+                    + " msg=" + ex.getMessage());
+            log.warn("[opencode] provider warmup error sessionNum={} instanceId={}: {}",
+                    sessionNum, instanceId, ex.getMessage());
+        }
+    }
+
+    /** 仅 reload 配置，不发 dummy prompt。 */
+    private void reloadOpenCodeLocation(String instanceId, String sessionNum, Map<String, String> env,
+                                        String root, TimingCtx timing) {
+        long tr = System.currentTimeMillis();
+        try {
+            String cmd = "cd " + shellQuote(root) + " && python3 - <<'PY'\n"
+                    + "import json, urllib.request, base64, os\n"
+                    + "root = os.getcwd()\n"
+                    + "password = open(os.path.join(root, '.agentops-server-password'), encoding='utf-8').read().strip()\n"
+                    + "auth = base64.b64encode(('opencode:' + password).encode()).decode()\n"
+                    + "req = urllib.request.Request(\n"
+                    + "    'http://127.0.0.1:4096/api/location/reload',\n"
+                    + "    data=b'{}',\n"
+                    + "    method='POST',\n"
+                    + "    headers={'Authorization': 'Basic ' + auth, 'Content-Type': 'application/json'},\n"
+                    + ")\n"
+                    + "with urllib.request.urlopen(req, timeout=30) as resp:\n"
+                    + "    print('RELOAD', resp.status)\n"
+                    + "PY\n";
+            OpenSandboxCommandResult result = execBridge.exec(instanceId, sessionNum, env,
+                    sandboxProperties.getTtlMinutes(), cmd);
+            String out = result.stdout() == null ? "" : result.stdout().trim();
+            boolean ok = result.exitCode() != null && result.exitCode() == 0;
+            timing.phase("config_reload " + (ok ? "ok" : "fail")
+                    + " costMs=" + (System.currentTimeMillis() - tr)
+                    + (out.isEmpty() ? "" : " out=" + compactServeOut(out)));
+        } catch (Exception ex) {
+            timing.phase("config_reload error costMs=" + (System.currentTimeMillis() - tr)
+                    + " msg=" + ex.getMessage());
+            log.warn("[opencode] config reload error sessionNum={} instanceId={}: {}",
+                    sessionNum, instanceId, ex.getMessage());
+        }
+    }
+
+    private static String compactServeOut(String out) {
+        return out.replace('\n', ' ').replaceAll("\\s+", " ").trim();
+    }
+
+    /**
+     * 首问若抢在异步 prefetch 结束前到达，短暂等待 warm 标记，优先命中热路径。
+     * <p>
+     * 仅在确实观测到 prefetch 进行中且尚未 warmed 时等待；其他请求立即返回。
+     */
+    void awaitPrefetchWarmup(String sessionNum, TimingCtx timing) {
+        RBucket<String> warmed = redissonClient.getBucket(WARMED_KEY + sessionNum);
+        if (warmed.get() != null && !warmed.get().isBlank()) {
+            timing.phase("prefetch_wait skip already_warmed");
+            return;
+        }
+        RBucket<String> prepared = redissonClient.getBucket(PREPARED_KEY + sessionNum);
+        if (prepared.get() != null && !prepared.get().isBlank()) {
+            timing.phase("prefetch_wait skip already_prepared");
+            return;
+        }
+        RBucket<String> prefetching = redissonClient.getBucket(PREFETCHING_KEY + sessionNum);
+        if (prefetching.get() == null) {
+            timing.phase("prefetch_wait skip idle");
+            return;
+        }
+        long start = System.currentTimeMillis();
+        while (System.currentTimeMillis() - start < PREFETCH_WAIT_MAX_MS) {
+            String ready = warmed.get();
+            if (ready != null && !ready.isBlank()) {
+                timing.phase("prefetch_wait hit costMs=" + (System.currentTimeMillis() - start));
+                return;
+            }
+            String prep = prepared.get();
+            if (prep != null && !prep.isBlank()) {
+                timing.phase("prefetch_wait prepared costMs=" + (System.currentTimeMillis() - start));
+                return;
+            }
+            if (prefetching.get() == null) {
+                timing.phase("prefetch_wait miss costMs=" + (System.currentTimeMillis() - start));
+                return;
+            }
+            try {
+                Thread.sleep(PREFETCH_WAIT_INTERVAL_MS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                timing.phase("prefetch_wait interrupted costMs=" + (System.currentTimeMillis() - start));
+                return;
+            }
+        }
+        timing.phase("prefetch_wait timeout costMs=" + (System.currentTimeMillis() - start));
+    }
+
+    /**
+     * 在沙箱内把 {@link #BUNDLE_FILE} 拆成多文件；可选接着起 serve。
+     *
+     * @param root       工作区根
+     * @param startServe 解包后是否起服务
+     * @return shell 命令
+     */
+    static String unpackBundleCommand(String root, boolean startServe) {
+        StringBuilder cmd = new StringBuilder();
+        // && 必须跟在 <<'PY' 同一行；heredoc 结束符后再写 && 会触发 bash syntax error
+        cmd.append("cd ").append(shellQuote(root)).append(" && python3 - <<'PY'");
+        if (startServe) {
+            cmd.append(" && bash .agentops-serve.sh");
+        }
+        cmd.append('\n');
+        cmd.append(unpackBundlePython());
+        cmd.append("PY\n");
+        return cmd.toString();
+    }
+
+    /** 解包 bundle 的 Python 片段（供单测断言）。 */
+    static String unpackBundlePython() {
+        return """
+                import json, os
+                root = os.getcwd()
+                with open(".agentops-bundle.json", encoding="utf-8") as f:
+                    files = json.load(f)
+                for rel, content in files.items():
+                    path = os.path.join(root, rel)
+                    parent = os.path.dirname(path)
+                    if parent:
+                        os.makedirs(parent, exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as out:
+                        out.write(content if content is not None else "")
+                    if rel.endswith(".sh"):
+                        os.chmod(path, 0o755)
+                os.remove(".agentops-bundle.json")
+                """;
+    }
+
+    /**
+     * 静态工作区指纹：配置 / 模型 / 脚本版本变了才重写 Skill 与脚本。
+     *
+     * @return 短指纹
+     */
+    static String workspaceFingerprint(AgentDTO.ConfigSnapshot snapshot, ModelCredential credential) {
+        StringBuilder raw = new StringBuilder(WORKSPACE_SCRIPT_VERSION);
+        raw.append('|').append(credential == null ? "" : nullToEmpty(credential.modelId()));
+        raw.append('|').append(credential == null ? "" : nullToEmpty(credential.baseUrl()));
+        if (snapshot != null) {
+            raw.append('|').append(snapshot.getSkillNums());
+            raw.append('|').append(snapshot.getSkillRefs());
+            raw.append('|').append(snapshot.getToolNums());
+            raw.append('|').append(snapshot.getToolRefs());
+            raw.append('|').append(snapshot.getEnableUserFormInput());
+            raw.append('|').append(snapshot.getEnableThinking());
+            raw.append('|').append(snapshot.getTemperature());
+            raw.append('|').append(nullToEmpty(snapshot.getSystemPrompt()));
+            raw.append('|').append(snapshot.getHeaderEnvInjectEnabled());
+            raw.append('|').append(snapshot.getHeaderEnvMappings());
+        }
+        return Integer.toHexString(raw.toString().hashCode());
+    }
+
+    private static String nullToEmpty(String value) {
+        return value == null ? "" : value;
+    }
+
+    /**
+     * 组装 opencode.json：模型 + 远程 MCP 直连 + 可选 local FC MCP。
+     */
+    String openCodeConfig(AgentDTO.ConfigSnapshot snapshot, ModelCredential credential,
+                          Map<String, String> inboundHeaders, boolean includeFcMcp) throws Exception {
+        ObjectNode root = objectMapper.createObjectNode();
+        String modelRef = modelRef(credential.modelId());
+        root.put("model", modelRef);
+        ObjectNode providers = objectMapper.createObjectNode();
+        ObjectNode provider = objectMapper.createObjectNode();
+        provider.put("name", "AgentOps");
+        provider.putArray("env").add("AGENTOPS_MODEL_API_KEY");
+        provider.put("package", "@opencode/ai/providers/openai-compatible");
+        ObjectNode settings = objectMapper.createObjectNode();
+        settings.put("baseURL", openAiCompatibleBase(credential.baseUrl()));
+        settings.put("apiKey", "{file:" + MODEL_KEY_FILE + "}");
+        provider.set("settings", settings);
+        ObjectNode models = objectMapper.createObjectNode();
+        ObjectNode model = objectMapper.createObjectNode();
+        model.put("name", credential.modelId());
+        model.put("modelID", credential.modelId());
+        if (snapshot != null && snapshot.getTemperature() != null) {
+            model.put("temperature", snapshot.getTemperature());
+        }
+        models.set(credential.modelId(), model);
+        provider.set("models", models);
+        providers.set(PROVIDER_ID, provider);
+        root.set("providers", providers);
+        ObjectNode mcp = objectMapper.createObjectNode();
+        for (AgentDTO.ConfigSnapshot.ToolRef ref : OpenCodeToolBridgeService.resolveToolRefs(snapshot)) {
+            ToolDTO tool = toolQueryService.findByNum(ref.getToolNum());
+            if (tool == null) {
+                throw new BusinessException(BizCode.INVALID_PARAM.getCode(),
+                        "工具 " + ref.getToolNum() + " 加载失败");
+            }
+            if (!OpenCodeToolBridgeService.isRemoteMcp(tool)) {
+                continue;
+            }
+            ToolRunnerFactory.RemoteMcpEndpoint endpoint =
+                    toolRunnerFactory.resolveRemoteMcpEndpoint(tool, inboundHeaders);
+            if (endpoint == null || StrUtil.isBlank(endpoint.url())) {
+                throw new BusinessException(BizCode.INVALID_PARAM.getCode(),
+                        "工具 " + ref.getToolNum() + " 缺少远程 MCP url");
+            }
+            ObjectNode one = objectMapper.createObjectNode();
+            one.put("type", "remote");
+            one.put("url", endpoint.url());
+            if (endpoint.headers() != null && !endpoint.headers().isEmpty()) {
+                ObjectNode headers = objectMapper.createObjectNode();
+                endpoint.headers().forEach(headers::put);
+                one.set("headers", headers);
+            }
+            mcp.set(ref.getToolNum(), one);
+        }
+        if (includeFcMcp) {
+            ObjectNode local = objectMapper.createObjectNode();
+            local.put("type", "local");
+            local.put("command", "python3");
+            local.putArray("args").add(FC_MCP_SCRIPT);
+            mcp.set(FC_MCP_NAME, local);
+        }
+        root.set("mcp", mcp);
+        return objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(root);
+    }
+
+    private void mergeRuntimeEnv(String sessionNum, AgentDTO.ConfigSnapshot snapshot, Map<String, String> env) {
+        Map<String, String> inbound = toolBridgeService.loadInboundHeaders(sessionNum);
+        Map<String, String> fromHeaders = HeaderEnvInjector.resolve(snapshot, inbound);
+        if (fromHeaders != null && !fromHeaders.isEmpty()) {
+            env.putAll(fromHeaders);
+        }
+        putBridgeEnv(env);
+    }
+
+    private void putBridgeEnv(Map<String, String> env) {
+        String base = agentEngineProperties.getBridgeBaseUrl();
+        String token = agentEngineProperties.getBridgeToken();
+        if (base != null && !base.isBlank()) {
+            env.put("AGENTOPS_BRIDGE_BASE_URL", base.trim().replaceAll("/+$", ""));
+        }
+        if (token != null && !token.isBlank()) {
+            env.put("AGENTOPS_BRIDGE_TOKEN", token.trim());
+        }
+    }
+
+    private List<Map<String, Object>> fcToolSchemas(List<AgentTool> tools) {
+        List<Map<String, Object>> schemas = new ArrayList<>();
+        for (AgentTool tool : tools) {
+            Map<String, Object> one = new LinkedHashMap<>();
+            one.put("name", tool.getName());
+            one.put("description", tool.getDescription() == null ? "" : tool.getDescription());
+            one.put("parameters", tool.getParameters() == null ? Map.of() : tool.getParameters());
+            schemas.add(one);
+        }
+        return schemas;
+    }
+
+    /** 沙箱内 local MCP：list_tools / call_tool → agent-be 工具桥。 */
+    static String fcMcpScript() {
+        return """
+                import json, os, sys, urllib.request
+
+                tools_path = os.path.join(os.getcwd(), ".agentops-fc-tools.json")
+                tools = json.load(open(tools_path, encoding="utf-8")) if os.path.exists(tools_path) else []
+                base = (os.environ.get("AGENTOPS_BRIDGE_BASE_URL") or "").rstrip("/")
+                token = os.environ.get("AGENTOPS_BRIDGE_TOKEN") or ""
+                session_num = os.environ.get("AGENTOPS_SESSION_NUM") or ""
+                run_id = os.environ.get("AGENTOPS_RUN_ID") or ""
+
+                def reply(msg):
+                    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\\n")
+                    sys.stdout.flush()
+
+                def call_bridge(name, arguments):
+                    if not base or not token:
+                        raise RuntimeError("AGENTOPS_BRIDGE_BASE_URL/TOKEN missing")
+                    body = json.dumps({
+                        "sessionNum": session_num,
+                        "runId": run_id,
+                        "toolName": name,
+                        "arguments": arguments or {},
+                    }).encode()
+                    req = urllib.request.Request(
+                        base + "/api/v1/internal/agent-engine/tool",
+                        data=body,
+                        method="POST",
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Agent-Engine-Token": token,
+                        },
+                    )
+                    with urllib.request.urlopen(req, timeout=120) as resp:
+                        payload = json.loads(resp.read().decode() or "{}")
+                    data = payload.get("data") or {}
+                    return data.get("content") or payload.get("message") or ""
+
+                for raw in sys.stdin:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except Exception:
+                        continue
+                    mid = msg.get("id")
+                    method = msg.get("method")
+                    if method == "initialize":
+                        reply({"jsonrpc": "2.0", "id": mid, "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "agentops-fc", "version": "1.0.0"},
+                        }})
+                    elif method == "notifications/initialized":
+                        continue
+                    elif method == "tools/list":
+                        listed = []
+                        for t in tools:
+                            listed.append({
+                                "name": t.get("name"),
+                                "description": t.get("description") or "",
+                                "inputSchema": t.get("parameters") or {"type": "object", "properties": {}},
+                            })
+                        reply({"jsonrpc": "2.0", "id": mid, "result": {"tools": listed}})
+                    elif method == "tools/call":
+                        params = msg.get("params") or {}
+                        name = params.get("name") or ""
+                        arguments = params.get("arguments") or {}
+                        try:
+                            text = call_bridge(name, arguments)
+                            reply({"jsonrpc": "2.0", "id": mid, "result": {
+                                "content": [{"type": "text", "text": text}],
+                            }})
+                        except Exception as exc:
+                            reply({"jsonrpc": "2.0", "id": mid, "result": {
+                                "content": [{"type": "text", "text": "tool error: " + str(exc)}],
+                                "isError": True,
+                            }})
+                    elif method == "ping":
+                        reply({"jsonrpc": "2.0", "id": mid, "result": {}})
+                    else:
+                        if mid is not None:
+                            reply({"jsonrpc": "2.0", "id": mid, "error": {
+                                "code": -32601, "message": "Method not found: " + str(method),
+                            }})
+                """;
+    }
+
+    /**
+     * 会话目录里若没有可认证的 OpenCode 服务，就拉起 {@code opencode serve}。
+     * 密码从文件读取，不写进命令文本。
+     *
+     * @return shell 脚本
+     */
+    static String serveScript() {
+        return """
+                #!/bin/bash
+                pass=$(cat .agentops-server-password)
+                echo SERVE_BEGIN
+                if curl -sf -m 1 -u "opencode:${pass}" http://127.0.0.1:4096/api/session?limit=1 >/dev/null; then
+                  echo SERVE_REUSED
+                  exit 0
+                fi
+                echo SERVE_SPAWN
+                if [ -f .opencode-serve.pid ]; then
+                  kill "$(cat .opencode-serve.pid)" >/dev/null 2>&1 || true
+                fi
+                OPENCODE_SERVER_PASSWORD="${pass}" nohup opencode serve --hostname 127.0.0.1 --port 4096 > .opencode-serve.log 2>&1 &
+                echo $! > .opencode-serve.pid
+                for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+                  if curl -sf -m 1 -u "opencode:${pass}" http://127.0.0.1:4096/api/session?limit=1 >/dev/null; then
+                    echo SERVE_READY attempt=$i
+                    exit 0
+                  fi
+                  sleep 0.3
+                done
+                echo "OpenCode 服务未就绪" >&2
+                exit 1
+                """;
+    }
+
+    /**
+     * 真配置落盘后的短预热：reload 配置，再在独立 session 上打一条 dummy prompt。
+     * <p>
+     * 不写入 {@code .agentops-oc-session}，避免污染用户会话。
+     *
+     * @return Python 脚本
+     */
+    static String warmupScript() {
+        // WARMUP_PROMPT 内联进脚本；独立 OC session，不写用户 .agentops-oc-session
+        return """
+                import json, urllib.request, base64, os, sys, time
+                root = os.getcwd()
+                t0 = time.time()
+                def mark(phase):
+                    print("WARMUP", phase, "ms=" + str(int((time.time() - t0) * 1000)), flush=True)
+                password = open(os.path.join(root, ".agentops-server-password"), encoding="utf-8").read().strip()
+                model_id = os.environ.get("OC_MODEL_ID") or ""
+                auth = base64.b64encode(("opencode:" + password).encode()).decode()
+
+                def call(method, path, body=None, timeout=90):
+                    data = None if body is None else json.dumps(body).encode()
+                    request = urllib.request.Request(
+                        "http://127.0.0.1:4096" + path,
+                        data=data,
+                        method=method,
+                        headers={"Authorization": "Basic " + auth, "Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(request, timeout=timeout) as response:
+                        raw = response.read()
+                        return response.status, json.loads(raw) if raw else {}
+
+                mark("start")
+                try:
+                    code, _ = call("POST", "/api/location/reload", {})
+                    mark("reload status=" + str(code))
+                except Exception as exc:
+                    mark("reload_err " + str(exc))
+                time.sleep(0.4)
+                created = call("POST", "/api/session", {
+                    "model": {"id": model_id, "providerID": "agentops"},
+                })[1]
+                session_id = (created.get("data") or created).get("id")
+                if not session_id:
+                    print("WARMUP fail no_session", flush=True)
+                    sys.exit(2)
+                mark("session " + session_id)
+                try:
+                    call("POST", "/api/session/" + session_id + "/prompt", {"text": "ok"}, timeout=90)
+                    mark("prompt_done")
+                except Exception as exc:
+                    mark("prompt_err " + str(exc))
+                    sys.exit(3)
+                open(os.path.join(root, ".agentops-warmed"), "w", encoding="utf-8").write("1")
+                mark("ok")
+                """;
+    }
+
+    private String serverPassword() {
+        String configured = sandboxProperties.getOpencodeServerPassword();
+        if (configured != null && !configured.isBlank()) {
+            return configured.trim();
+        }
+        return "agentops-opencode";
+    }
+
+    /** 在沙箱里订阅 OpenCode SSE，每帧立刻打到 stdout（一行一帧，给 ACS execStreaming）。 */
+    static String turnScript() {
+        return """
+                import json, urllib.request, base64, os, sys, threading, time
+                root = os.getcwd()
+                t0 = time.time()
+                password = open(os.path.join(root, ".agentops-server-password"), encoding="utf-8").read().strip()
+                prompt = open(os.path.join(root, ".agentops-prompt.txt"), encoding="utf-8").read()
+                model_id = os.environ["OC_MODEL_ID"]
+                user_input_on = os.environ.get("OC_USER_INPUT") == "on"
+                auth = base64.b64encode(("opencode:" + password).encode()).decode()
+                live = open(os.path.join(root, ".agentops-live.log"), "a", encoding="utf-8")
+
+                def emit(line):
+                    # 文件留底；stdout 给 ACS execStreaming —— OpenCode 一帧立刻出一帧
+                    live.write(line + chr(10))
+                    live.flush()
+                    sys.stdout.write(line + chr(10))
+                    sys.stdout.flush()
+
+                def mark(phase):
+                    emit("M\\t" + json.dumps({"phase": phase, "ms": int((time.time() - t0) * 1000)}))
+
+                def call(method, path, body=None):
+                    data = None if body is None else json.dumps(body).encode()
+                    request = urllib.request.Request(
+                        "http://127.0.0.1:4096" + path,
+                        data=data,
+                        method=method,
+                        headers={"Authorization": "Basic " + auth, "Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(request, timeout=110) as response:
+                        raw = response.read()
+                        return json.loads(raw) if raw else {}
+
+                def event_body(event):
+                    props = event.get("properties")
+                    if isinstance(props, dict):
+                        return props
+                    data = event.get("data")
+                    return data if isinstance(data, dict) else {}
+
+                mark("turn_script_start")
+                session_file = os.path.join(root, ".agentops-oc-session")
+                session_id = ""
+                if os.path.exists(session_file):
+                    session_id = open(session_file, encoding="utf-8").read().strip()
+                if not session_id:
+                    created = call("POST", "/api/session", {
+                        "model": {"id": model_id, "providerID": "agentops"},
+                    })
+                    session_id = (created.get("data") or created).get("id")
+                    if not session_id:
+                        raise SystemExit("OpenCode 没有返回会话")
+                    open(session_file, "w", encoding="utf-8").write(session_id)
+                    mark("oc_session_created")
+                else:
+                    mark("oc_session_reused")
+                seen_forms = set()
+                first_delta_marked = False
+
+                def emit_form(form_obj):
+                    if not isinstance(form_obj, dict):
+                        return
+                    owner = form_obj.get("sessionID") or form_obj.get("sessionId")
+                    if owner and owner != session_id:
+                        return
+                    fid = form_obj.get("id") or ""
+                    if fid and fid in seen_forms:
+                        return
+                    if fid:
+                        seen_forms.add(fid)
+                    if not user_input_on:
+                        if fid:
+                            try:
+                                call("DELETE", "/api/session/" + session_id + "/form/" + fid)
+                            except Exception as exc:
+                                emit("F\\t" + json.dumps("form cancel: " + str(exc)))
+                        return
+                    emit("Q\\t" + json.dumps(form_obj, ensure_ascii=False))
+
+                def poll_forms():
+                    try:
+                        pending = call("GET", "/api/session/" + session_id + "/form")
+                        for form_obj in (pending.get("data") or []):
+                            emit_form(form_obj)
+                    except Exception:
+                        pass
+
+                # 先订阅事件，再发 prompt，避免错过 form.created
+                event_req = urllib.request.Request(
+                    "http://127.0.0.1:4096/api/event",
+                    headers={"Authorization": "Basic " + auth},
+                )
+                def send():
+                    try:
+                        data = json.dumps({"text": prompt}).encode()
+                        request = urllib.request.Request(
+                            "http://127.0.0.1:4096/api/session/" + session_id + "/prompt",
+                            data=data,
+                            method="POST",
+                            headers={"Authorization": "Basic " + auth, "Content-Type": "application/json"},
+                        )
+                        # urlopen 返回即拿到响应头；先打点，再 drain body，避免冷启动时把首事件统计拖后
+                        with urllib.request.urlopen(request, timeout=110) as response:
+                            mark("prompt_sent")
+                            response.read()
+                    except Exception as exc:
+                        emit("F\\t" + json.dumps(str(exc)))
+                with urllib.request.urlopen(event_req, timeout=110) as stream:
+                    mark("event_subscribed")
+                    threading.Thread(target=send, daemon=True).start()
+                    last_poll = time.time()
+                    for raw in stream:
+                        line = raw.decode().strip()
+                        if not line.startswith("data:"):
+                            continue
+                        event = json.loads(line[5:].strip())
+                        kind = event.get("type") or ""
+                        data = event_body(event)
+                        if not first_delta_marked and kind in (
+                            "session.text.delta", "message.part.updated", "session.reasoning.delta",
+                            "form.created",
+                        ):
+                            first_delta_marked = True
+                            mark("first_oc_event:" + kind)
+                        owner = data.get("sessionID") or data.get("sessionId")
+                        if not owner and isinstance(data.get("form"), dict):
+                            owner = data.get("form", {}).get("sessionID") or data.get("form", {}).get("sessionId")
+                        if owner and owner != session_id:
+                            continue
+                        if kind == "permission.asked":
+                            pid = data.get("id") or data.get("requestID") or ""
+                            if pid:
+                                try:
+                                    call("POST", "/api/session/" + session_id + "/permission/" + pid + "/reply",
+                                         {"decision": "once"})
+                                except Exception as exc:
+                                    emit("F\\t" + json.dumps("permission: " + str(exc)))
+                            continue
+                        if kind == "form.created":
+                            emit_form(data.get("form") if isinstance(data.get("form"), dict) else data)
+                            continue
+                        if kind == "question.asked":
+                            emit("Q\\t" + json.dumps(data, ensure_ascii=False))
+                            continue
+                        if kind == "session.reasoning.delta" and os.environ.get("OC_THINKING") != "on":
+                            continue
+                        if kind in ("session.text.delta", "session.reasoning.delta"):
+                            piece = data.get("text") or data.get("delta") or ""
+                            if piece:
+                                prefix = "T" if kind == "session.text.delta" else "R"
+                                emit(prefix + "\\t" + json.dumps(piece))
+                        usage = data.get("usage") or data.get("tokens")
+                        if isinstance(usage, dict) and (usage.get("inputTokens") or usage.get("outputTokens")
+                                or usage.get("input") or usage.get("output")):
+                            emit("U\\t" + json.dumps(usage))
+                        if time.time() - last_poll >= 2.0:
+                            poll_forms()
+                            last_poll = time.time()
+                        if kind in ("session.execution.succeeded", "session.execution.failed", "session.idle"):
+                            if kind != "session.execution.succeeded":
+                                emit("F\\t" + json.dumps(kind))
+                            break
+                emit("Z")
+                """;
+    }
+
+    static String modelRef(String modelId) {
+        return PROVIDER_ID + "/" + modelId;
+    }
+
+    /** OpenAI 兼容地址补上 {@code /v1}，已有则保持。 */
+    static String openAiCompatibleBase(String baseUrl) {
+        String trimmed = baseUrl == null ? "" : baseUrl.trim();
+        while (trimmed.endsWith("/")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        if (trimmed.endsWith("/v1")) {
+            return trimmed;
+        }
+        return trimmed + "/v1";
+    }
+
+    private static String shellQuote(String value) {
+        return "'" + (value == null ? "" : value.replace("'", "'\\''")) + "'";
+    }
+
+    private static String buildPrompt(AgentDTO.ConfigSnapshot snapshot, NormalizedInvokeContent content,
+                                      JsonNode schema, boolean thinkingOn) {
+        String system = snapshot == null || snapshot.getSystemPrompt() == null ? "" : snapshot.getSystemPrompt();
+        String user = content.getText() == null ? "" : content.getText();
+        StringBuilder prompt = new StringBuilder();
+        if (!system.isBlank()) {
+            prompt.append(system).append("\n\n");
+        }
+        if (!thinkingOn) {
+            prompt.append("本次不要输出思考过程。\n");
+        }
+        if (schema != null) {
+            prompt.append("只输出符合这个 JSON Schema 的对象，不要输出其它文字：\n")
+                    .append(schema)
+                    .append("\n");
+        }
+        prompt.append(user);
+        return prompt.toString();
+    }
+
+    private Map<String, Object> parseJson(String text) {
+        Map<String, Object> json = parseJsonOrNull(text);
+        if (json == null) {
+            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), StructuredOutputRules.SCHEMA_INVALID);
+        }
+        return json;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> parseJsonOrNull(String text) {
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        int start = text.indexOf('{');
+        int end = text.lastIndexOf('}');
+        if (start < 0 || end <= start) {
+            return null;
+        }
+        try {
+            return objectMapper.readValue(text.substring(start, end + 1), Map.class);
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+}

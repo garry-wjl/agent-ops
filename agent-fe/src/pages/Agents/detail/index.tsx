@@ -764,6 +764,10 @@ function BasicTab(props: { detail: AgentDetailVO }) {
         value={cfg?.enableLongTermMemory ? '已开启' : '关闭'}
       />
       <Field
+        label="执行引擎"
+        value={cfg?.engine === 'OPENCODE' ? 'OpenCode' : '默认引擎'}
+      />
+      <Field
         label="深度思考"
         value={cfg?.enableThinking === false ? '关闭' : '已开启'}
       />

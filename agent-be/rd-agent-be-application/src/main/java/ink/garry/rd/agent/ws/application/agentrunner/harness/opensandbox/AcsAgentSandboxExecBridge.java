@@ -13,6 +13,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * ACS Agent Sandbox 执行桥：exec / 写文件走 E2B envd，会话复用走 {@link SandboxPoolService}。
@@ -60,6 +61,20 @@ public class AcsAgentSandboxExecBridge implements OpenSandboxExecBridge {
         } catch (Exception e) {
             return retryOnceAfterRebind(instanceId, sessionNum, env, effective, null, null, e, true);
         }
+    }
+
+    @Override
+    public void execStreaming(
+            String instanceId,
+            String sessionNum,
+            Map<String, String> env,
+            long ttlMinutes,
+            String command,
+            Consumer<String> onStdout)
+            throws Exception {
+        String effective = HeaderEnvInjector.prefixExports(env, command);
+        acsE2bSandboxClient.execStreaming(instanceId, effective, onStdout);
+        sandboxPoolService.markSessionActive(sessionNum);
     }
 
     @Override

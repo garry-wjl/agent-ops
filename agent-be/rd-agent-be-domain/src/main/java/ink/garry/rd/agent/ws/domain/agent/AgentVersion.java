@@ -164,6 +164,18 @@ public class AgentVersion extends DomainEntity implements ink.garry.rd.agent.ws.
         domainEventPublisher.send(buildEvent(eventType, operatorId));
     }
 
+    /**
+     * 校验当前快照里的引擎组合。
+     *
+     * @param operatorId 操作人
+     */
+    public void ensureEngineCompatible(String operatorId) {
+        Assert.notBlank(operatorId, "operatorId 不能为空");
+        if (configSnapshot != null) {
+            configSnapshot.ensureEngineCompatible();
+        }
+    }
+
     /** 构建版本领域事件载荷（携带 agentNum / versionNum） */
     private DomainEventDTO buildEvent(String type, String operatorId) {
         AgentDomainEventDTO payload = AgentDomainEventDTO.builder()

@@ -68,6 +68,8 @@ export interface ConfigSnapshot {
   description?: string;
   creationMode: CreationMode;
   agentType: AgentType;
+  /** 执行引擎。空值视为默认引擎 */
+  engine?: 'DEFAULT' | 'OPENCODE';
   systemPrompt?: string;
   userPrompt?: string;
   /**
@@ -199,6 +201,8 @@ export interface AgentVO {
   /** v2.2 新增：MANUAL = 人工创建（CONFIG）；NACOS = Nacos 注册同步（A2A） */
   agentSource: 'MANUAL' | 'NACOS';
   creationMode: CreationMode;
+  /** 执行引擎。空值视为默认引擎 */
+  engine?: 'DEFAULT' | 'OPENCODE';
   /** v2.6 新增：CONFIG 模式当前在线版本号；A2A 恒为 undefined。详情页基本信息卡片需展示 */
   currentVersionNum?: string;
   createTime: string;
@@ -325,6 +329,8 @@ export interface AgentDebugVersionVO {
   remark?: string;
   /** 该版本是否开启结构化输出 */
   enableStructuredOutput?: boolean;
+  /** 执行引擎。空值视为默认引擎 */
+  engine?: 'DEFAULT' | 'OPENCODE';
 }
 
 /**
@@ -378,6 +384,8 @@ export interface SandboxSpecParam {
  * - 2026-06-17：新增 enablePlan（仅持久化/展示）；skillRefs/toolRefs 钉住资源版本
  */
 export interface AgentCreateParam {
+  /** 执行引擎。空值视为默认引擎 */
+  engine?: 'DEFAULT' | 'OPENCODE';
   name: string;
   description?: string;
   /** 业务标签（可空，CONFIG / A2A 共用） */

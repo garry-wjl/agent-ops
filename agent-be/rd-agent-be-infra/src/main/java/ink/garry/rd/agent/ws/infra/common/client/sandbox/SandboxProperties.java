@@ -1,5 +1,7 @@
 package ink.garry.rd.agent.ws.infra.common.client.sandbox;
 
+import java.util.ArrayList;
+import java.util.List;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
@@ -55,6 +57,35 @@ public class SandboxProperties {
 
     /** ACS SandboxSet / E2B template 名，默认 {@code code-interpreter}。 */
     private String template = "code-interpreter";
+
+    /** OpenCode 使用的沙箱模板，不替换默认 code-interpreter 池。 */
+    private String opencodeTemplate = "opencode";
+
+    /**
+     * OpenCode HTTP serve 认证密码。
+     * <p>
+     * 需要与池内 Ready 实例的预启动配置保持一致，才能在领取后直接复用已启动的 server。
+     */
+    private String opencodeServerPassword = "agentops-opencode";
+
+    /**
+     * 是否启用 OpenCode 池级 provider 预热（按模型维度预领取并 dummy prompt）。
+     * <p>
+     * 开启后 BE 会按 {@link #opencodePoolWarmupModelNums} 维持温池；会话优先取已热实例，
+     * 首问可跳过 provider 冷启动。功能语义不变。
+     */
+    private boolean opencodePoolWarmupEnabled = false;
+
+    /**
+     * 池级预热的模型资产编号列表（如 {@code MDL...}），按模型维度各维持若干温实例。
+     */
+    private List<String> opencodePoolWarmupModelNums = new ArrayList<>();
+
+    /** 每个模型在温池中保留的实例数，默认 1。 */
+    private int opencodePoolWarmupSizePerModel = 1;
+
+    /** 温池补给调度间隔（毫秒），默认 20s。 */
+    private long opencodePoolWarmupIntervalMs = 20_000L;
 
     /**
      * 容器内 workspace 根路径。空则按 {@link #provider} 自动选择：

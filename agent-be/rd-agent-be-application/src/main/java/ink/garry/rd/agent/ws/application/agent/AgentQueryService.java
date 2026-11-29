@@ -711,7 +711,21 @@ public class AgentQueryService {
                 .publishedTime(v.getPublishedAt())
                 .remark(v.getRemark())
                 .enableStructuredOutput(snapshotStructured(v.getConfigSnapshot()))
+                .engine(snapshotEngine(v.getConfigSnapshot()))
                 .build();
+    }
+
+    /** 版本快照上的引擎。解析失败或未填按 DEFAULT。 */
+    private static String snapshotEngine(String configSnapshot) {
+        if (StrUtil.isBlank(configSnapshot)) {
+            return "DEFAULT";
+        }
+        try {
+            ConfigSnapshot snapshot = JSON.parseObject(configSnapshot, ConfigSnapshot.class);
+            return snapshot == null || snapshot.getEngine() == null ? "DEFAULT" : snapshot.getEngine().name();
+        } catch (RuntimeException ex) {
+            return "DEFAULT";
+        }
     }
 
     /** 版本快照是否开启结构化输出。解析失败按未开启。 */
@@ -773,6 +787,7 @@ public class AgentQueryService {
                 .creationMode(e.getCreationMode())
                 .agentType(e.getAgentType())
                 .ownerUserId(e.getOwnerUserId())
+                .workspaceNum(e.getWorkspaceNum())
                 .status(e.getStatus())
                 .currentVersionNum(e.getCurrentVersionNum())
                 .configSnapshot(parseClientConfigSnapshot(e.getConfigSnapshot()))
@@ -890,6 +905,8 @@ public class AgentQueryService {
         vo.setDescription(a.getDescription());
         vo.setStatus(a.getStatus());
         vo.setCreationMode(a.getCreationMode());
+        vo.setEngine(snapshot == null || snapshot.getEngine() == null
+                ? "DEFAULT" : snapshot.getEngine().name());
         CreationMode mode = CreationMode.valueOf(a.getCreationMode());
         vo.setAgentSource(deriveAgentSource(mode));
         vo.setCreateTime(a.getCreateTime());

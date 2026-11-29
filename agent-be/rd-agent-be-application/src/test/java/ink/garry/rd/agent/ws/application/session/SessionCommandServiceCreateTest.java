@@ -1,6 +1,7 @@
 package ink.garry.rd.agent.ws.application.session;
 
 import ink.garry.rd.agent.ws.application.agent.AgentQueryService;
+import ink.garry.rd.agent.ws.application.agentrunner.engine.OpenCodeAgentEngine;
 import ink.garry.rd.agent.ws.application.sandbox.pool.SandboxPoolService;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
 import ink.garry.rd.agent.ws.client.session.dto.SessionDTO;
@@ -17,13 +18,15 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * 创建会话不得领取沙箱；容器留给首次真实 exec。
+ * 创建会话：默认引擎不领沙箱；OpenCode 在提交后异步 prefetch 预热。
  */
 @ExtendWith(MockitoExtension.class)
 class SessionCommandServiceCreateTest {
@@ -35,18 +38,16 @@ class SessionCommandServiceCreateTest {
     @Mock
     private SandboxPoolService sandboxPoolService;
     @Mock
+    private OpenCodeAgentEngine openCodeAgentEngine;
+    @Mock
     private Session session;
 
     @InjectMocks
     private SessionCommandService sessionCommandService;
 
     @Test
-    void createSession_doesNotBindSandbox() {
-        AgentDTO agent = new AgentDTO();
-        agent.setNum("AGT1");
-        agent.setStatus(AgentStatus.PUBLISHED.name());
-        agent.setCreationMode(CreationMode.CONFIG.name());
-        agent.setCurrentVersionNum("v1.0.0");
+    void createSession_defaultEngine_doesNotBindSandboxOrPrefetch() {
+        AgentDTO agent = publishedAgent("DEFAULT");
         when(agentQueryService.findAgentByNum("AGT1")).thenReturn(agent);
         when(sessionFactory.createSession(
                 anyString(), anyString(), nullable(String.class), anyString(), anyString(), anyString(), nullable(String.class)))
@@ -60,5 +61,37 @@ class SessionCommandServiceCreateTest {
         verify(session).save("u1");
         verify(sandboxPoolService, never()).ensureBound(any(), any(), any());
         verify(sandboxPoolService, never()).ensureBound(any(), any(), any(), any());
+        verify(openCodeAgentEngine, never()).prefetchWarmup(any(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void createSession_openCode_schedulesPrefetchWarmup() {
+        AgentDTO agent = publishedAgent("OPENCODE");
+        when(agentQueryService.findAgentByNum("AGT1")).thenReturn(agent);
+        when(sessionFactory.createSession(
+                anyString(), anyString(), nullable(String.class), anyString(), anyString(), anyString(), nullable(String.class)))
+                .thenReturn(session);
+        when(session.getNum()).thenReturn("SES-OC");
+        when(session.getAgentNum()).thenReturn("AGT1");
+
+        sessionCommandService.createSession("AGT1", null, "t", "u1", "DEBUG_CONSOLE");
+
+        verify(openCodeAgentEngine, timeout(2000))
+                .prefetchWarmup(eq(agent), eq("SES-OC"), eq("u1"), eq("WS-1"));
+        verify(sandboxPoolService, never()).ensureBound(any(), any(), any());
+    }
+
+    private static AgentDTO publishedAgent(String engine) {
+        AgentDTO agent = new AgentDTO();
+        agent.setNum("AGT1");
+        agent.setWorkspaceNum("WS-1");
+        agent.setStatus(AgentStatus.PUBLISHED.name());
+        agent.setCreationMode(CreationMode.CONFIG.name());
+        agent.setCurrentVersionNum("v1.0.0");
+        AgentDTO.ConfigSnapshot snap = new AgentDTO.ConfigSnapshot();
+        snap.setEngine(engine);
+        snap.setModelId("m1");
+        agent.setConfigSnapshot(snap);
+        return agent;
     }
 }

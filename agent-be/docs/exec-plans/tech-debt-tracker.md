@@ -31,6 +31,7 @@
 | D-010 | `ModelCredentialResolver` 零测试 | P1 | 运行时密钥解析 | 补按 num 解密、跨 scope 不串用单测 | 2026-06-17 | TBD | ✅ 偿还(2026-06-17,ModelCredentialResolverTest 5 case) |
 | D-011 | `ModelDomainEventDTO` 缺 scope 字段 | P2 | 事件下游消费 | 事件载荷补 scope | 2026-06-17 | TBD | ✅ 偿还(2026-06-17,DTO + from() 补 scope + ModelDomainTest) |
 | D-012 | `MODEL_ENABLE` 冗余权限码常量(方案要求 enable/disable 走 model:update) | P2 | 权限契约 | 移除常量或修正路由权限注解 | 2026-06-17 | TBD | ✅ 偿还(2026-06-17,移除常量 + 清理 V28/V29 seed + V29 补收敛 SQL + RouteRoleMapping 走 model:update) |
+| D-013 | OpenCode 路径未接「请求头→环境变量」（headerEnvInject）；配置可存但不生效 | P1 | OpenCode 运行时 / 工具桥 | 在 OpenCode claim/exec 接入 `HeaderEnvInjector`，与工具桥一并验收；见 [补齐计划](active/2026-11-29_OpenCode配置补齐.md) | 2026-11-29 | 2026-11-29 | ✅ 偿还（mergeRuntimeEnv + Redis inbound headers + 工具桥复用；OpenCodeConfigFillTest） |
 
 ---
 

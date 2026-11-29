@@ -25,8 +25,14 @@ public class AcsAgentSandboxContainerGateway implements SandboxContainerGateway 
     @Override
     public String create(BigDecimal cpu, int memoryMb, int aliveMinutes,
                          String workspaceSubPath, Map<String, String> env) {
-        // workspaceSubPath 忽略：会话 OSS 隔离已下线
+        // 默认引擎不挂会话目录。OpenCode 走 createWithTemplate。
         return acsE2bSandboxClient.create(cpu, memoryMb, aliveMinutes, env);
+    }
+
+    @Override
+    public String createWithTemplate(BigDecimal cpu, int memoryMb, int aliveMinutes,
+                                     String workspaceSubPath, Map<String, String> env, String template) {
+        return acsE2bSandboxClient.create(cpu, memoryMb, aliveMinutes, env, template, workspaceSubPath);
     }
 
     @Override

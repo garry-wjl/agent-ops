@@ -41,8 +41,8 @@ public class AgentRunCoordinator {
     private final SessionCommandService sessionCommandService;
     private final ObjectMapper objectMapper;
 
-    @Value("${app.agent-run.poll-interval:200ms}")
-    private Duration pollInterval = Duration.ofMillis(200);
+    @Value("${app.agent-run.poll-interval:50ms}")
+    private Duration pollInterval = Duration.ofMillis(50);
 
     /** 盖住模型单次 5 分钟、最多 3 次重试，避免一轮永远停在 RUNNING。 */
     @Value("${app.agent-run.run-timeout:16m}")

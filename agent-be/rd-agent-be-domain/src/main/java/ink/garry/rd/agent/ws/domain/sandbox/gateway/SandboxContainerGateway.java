@@ -67,6 +67,18 @@ public interface SandboxContainerGateway {
     }
 
     /**
+     * 按模板创建。模板为空时与 {@link #create(BigDecimal, int, int, String, Map)} 相同。
+     * OpenCode 传入 opencode 模板和会话目录前缀。
+     *
+     * @param template 沙箱模板名，可空
+     * @return 远程 instanceId
+     */
+    default String createWithTemplate(BigDecimal cpu, int memoryMb, int aliveMinutes,
+                                      String workspaceSubPath, Map<String, String> env, String template) {
+        return create(cpu, memoryMb, aliveMinutes, workspaceSubPath, env);
+    }
+
+    /**
      * 销毁远程容器。
      *
      * @param instanceId 远程 id

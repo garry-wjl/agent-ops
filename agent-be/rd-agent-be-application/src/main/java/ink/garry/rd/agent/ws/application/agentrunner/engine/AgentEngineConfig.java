@@ -1,0 +1,12 @@
+package ink.garry.rd.agent.ws.application.agentrunner.engine;
+
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Configuration;
+
+/**
+ * 注册 {@link AgentEngineProperties}。
+ */
+@Configuration
+@EnableConfigurationProperties(AgentEngineProperties.class)
+public class AgentEngineConfig {
+}

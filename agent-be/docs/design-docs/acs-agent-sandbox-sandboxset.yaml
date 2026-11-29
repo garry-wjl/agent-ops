@@ -30,3 +30,52 @@ spec:
             memory: 1Gi
             ephemeral-storage: 30Gi
       terminationGracePeriodSeconds: 30
+---
+apiVersion: agents.kruise.io/v1alpha1
+kind: SandboxSet
+metadata:
+  name: opencode
+  namespace: agent-sandbox
+spec:
+  replicas: 3
+  runtimes:
+  - name: csi
+  - name: agent-runtime
+  template:
+    metadata:
+      labels:
+        alibabacloud.com/acs: "true"
+        alibabacloud.com/compute-class: agent-sandbox
+        alibabacloud.com/compute-qos: default
+      annotations:
+        scaling.alibabacloud.com/enable-inplace-resource-resize: "true"
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets:
+      - name: acr-yldfuture
+      - name: acr-yldfuture-public
+      containers:
+      - name: sandbox
+        image: registry-vpc.cn-shenzhen.aliyuncs.com/yldfuture-qijian-pro/agentsandbox-opencode:20261128
+        imagePullPolicy: IfNotPresent
+        env:
+        - name: OPENCODE_SERVER_PASSWORD
+          value: agentops-opencode
+        command:
+        - /bin/bash
+        - -lc
+        args:
+        - |
+          mkdir -p /home/user/workspace
+          chmod 0777 /home/user/workspace
+          cd /home/user/workspace
+          exec opencode serve --hostname 127.0.0.1 --port 4096
+        resources:
+          limits:
+            cpu: 500m
+            memory: 1Gi
+          requests:
+            cpu: 500m
+            memory: 1Gi
+            ephemeral-storage: 30Gi
+      terminationGracePeriodSeconds: 30

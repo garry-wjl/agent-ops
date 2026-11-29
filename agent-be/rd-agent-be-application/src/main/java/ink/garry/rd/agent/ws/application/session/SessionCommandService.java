@@ -3,6 +3,7 @@ package ink.garry.rd.agent.ws.application.session;
 import cn.hutool.core.util.StrUtil;
 import com.alibaba.fastjson2.JSON;
 import ink.garry.rd.agent.ws.application.agent.AgentQueryService;
+import ink.garry.rd.agent.ws.application.agentrunner.engine.OpenCodeAgentEngine;
 import ink.garry.rd.agent.ws.application.common.prompt.SysPromptVariableSubstitutor;
 import ink.garry.rd.agent.ws.application.sandbox.pool.SandboxPoolService;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
@@ -19,10 +20,16 @@ import ink.garry.rd.agent.ws.domain.session.valueobject.AssistantSegment;
 import ink.garry.rd.agent.ws.domain.session.valueobject.StepChain;
 import ink.garry.rd.agent.ws.domain.session.valueobject.TurnTokenUsage;
 import ink.garry.rd.agent.ws.facade.exception.BusinessException;
+import ink.garry.rd.agent.ws.infra.common.util.WorkspaceContext;
+import ink.garry.rd.agent.ws.infra.common.util.WorkspaceContextHolder;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import java.util.Collections;
 import java.util.List;
@@ -57,6 +64,7 @@ public class SessionCommandService {
     private final SessionFactory sessionFactory;
     private final AgentQueryService agentQueryService;
     private final SandboxPoolService sandboxPoolService;
+    private final OpenCodeAgentEngine openCodeAgentEngine;
 
     /**
      * 创建会话：校验 Agent 状态后落库，不领取沙箱。
@@ -97,7 +105,56 @@ public class SessionCommandService {
                 agentNum, sessionVersionNum, skillHint, operatorId, title, origin,
                 SysPromptVariableSubstitutor.toJson(context));
         session.save(operatorId);
+        scheduleOpenCodePrefetch(agent, session.getNum(), operatorId);
         return toDTO(session);
+    }
+
+    /**
+     * OpenCode 引擎：事务提交后异步预热沙箱 / serve / provider，尽量赶在用户首问前完成。
+     */
+    private void scheduleOpenCodePrefetch(AgentDTO agent, String sessionNum, String operatorId) {
+        if (agent == null || agent.getConfigSnapshot() == null
+                || !"OPENCODE".equalsIgnoreCase(agent.getConfigSnapshot().getEngine())) {
+            return;
+        }
+        WorkspaceContext workspaceContext = WorkspaceContextHolder.get();
+        // session 创建路径原先未挂 Workspace 拦截器时 Holder 为空；用 Agent 归属空间兜底
+        String workspaceNum = StrUtil.blankToDefault(
+                WorkspaceContextHolder.currentWorkspaceNum(), agent.getWorkspaceNum());
+        if (StrUtil.isBlank(workspaceNum)) {
+            log.warn("[session] OpenCode prefetch skipped: workspaceNum empty sessionNum={}", sessionNum);
+            return;
+        }
+        final String wsNum = workspaceNum;
+        // 请求线程抓取入站头，供异步 prefetch / 工具桥 / headerEnv 使用
+        openCodeAgentEngine.rememberInboundHeaders(sessionNum, agent.getConfigSnapshot());
+        Runnable job = () -> {
+            try {
+                if (workspaceContext != null) {
+                    WorkspaceContextHolder.set(workspaceContext);
+                } else {
+                    WorkspaceContextHolder.set(WorkspaceContext.builder()
+                            .workspaceNum(wsNum)
+                            .member(true)
+                            .build());
+                }
+                openCodeAgentEngine.prefetchWarmup(agent, sessionNum, operatorId, wsNum);
+            } catch (Exception ex) {
+                log.warn("[session] OpenCode prefetch failed sessionNum={}: {}", sessionNum, ex.getMessage());
+            } finally {
+                WorkspaceContextHolder.clear();
+            }
+        };
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    Mono.fromRunnable(job).subscribeOn(Schedulers.boundedElastic()).subscribe();
+                }
+            });
+        } else {
+            Mono.fromRunnable(job).subscribeOn(Schedulers.boundedElastic()).subscribe();
+        }
     }
 
     /**

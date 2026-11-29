@@ -1,6 +1,7 @@
 package ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox;
 
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * OpenSandbox 会话执行桥：把 Harness 沙箱的 exec / 写文件能力接到平台既有会话复用链路。
@@ -45,6 +46,25 @@ public interface OpenSandboxExecBridge {
             long ttlMinutes,
             String command)
             throws Exception;
+
+    /**
+     * 执行命令，并在标准输出到达时回调。默认等命令结束后一次交出全部输出。
+     *
+     * @param onStdout 每段标准输出
+     */
+    default void execStreaming(
+            String instanceId,
+            String sessionNum,
+            Map<String, String> env,
+            long ttlMinutes,
+            String command,
+            Consumer<String> onStdout)
+            throws Exception {
+        OpenSandboxCommandResult result = exec(instanceId, sessionNum, env, ttlMinutes, command);
+        if (result.stdout() != null && !result.stdout().isEmpty()) {
+            onStdout.accept(result.stdout());
+        }
+    }
 
     /**
      * 向容器写入 UTF-8 文本文件（不存在则创建，存在则覆盖）。

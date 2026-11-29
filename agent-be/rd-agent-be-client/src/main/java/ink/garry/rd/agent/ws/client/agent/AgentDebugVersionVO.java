@@ -41,4 +41,7 @@ public class AgentDebugVersionVO {
 
     /** 该版本是否开启结构化输出。开启后调试台走同步 JSON。 */
     private boolean enableStructuredOutput;
+
+    /** 执行引擎 DEFAULT / OPENCODE；空值视为 DEFAULT */
+    private String engine;
 }

@@ -1014,6 +1014,14 @@ export default function ConsolePage() {
             }))}
           />
         )}
+        {debugVersions?.some(
+          (version) =>
+            debugVersionValue(version) === selectedVersion && version.engine === 'OPENCODE',
+        ) ? (
+          <span style={{ fontSize: 12, color: COLOR.textSecondary }}>
+            工作文件保存在本会话中，换会话不会带过去。
+          </span>
+        ) : null}
 
         {/* 📂 session capsule */}
         <Dropdown

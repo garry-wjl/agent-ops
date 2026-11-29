@@ -51,6 +51,11 @@ public class ConfigSnapshot {
     /** 行为类型。新建只接受 NORMAL，历史数据里可能仍有 SUPERVISOR / ROUTER */
     private AgentType agentType;
 
+    /**
+     * 执行引擎。空值视为 {@link AgentEngine#DEFAULT}。
+     */
+    private AgentEngine engine;
+
     /** 系统提示词，作用于全部对话 */
     private String systemPrompt;
     /** 用户提示词模板，可含占位符 */
@@ -133,4 +138,23 @@ public class ConfigSnapshot {
     private Integer qps;
     /** 每日预算（次数 / token，按运营协议口径） */
     private Integer dailyBudget;
+
+    /**
+     * @return 配置中的引擎；未填写时为默认引擎
+     */
+    public AgentEngine engineOrDefault() {
+        return engine == null ? AgentEngine.DEFAULT : engine;
+    }
+
+    /**
+     * OpenCode 不能同时开启结构化输出和表单追问。
+     */
+    public void ensureEngineCompatible() {
+        if (engineOrDefault() != AgentEngine.OPENCODE) {
+            return;
+        }
+        if (Boolean.TRUE.equals(enableStructuredOutput) && Boolean.TRUE.equals(enableUserFormInput)) {
+            throw new IllegalArgumentException("OpenCode 引擎不能同时开启结构化输出和表单追问");
+        }
+    }
 }

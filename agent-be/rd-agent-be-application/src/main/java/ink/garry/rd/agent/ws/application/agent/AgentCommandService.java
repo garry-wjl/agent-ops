@@ -623,6 +623,7 @@ public class AgentCommandService {
                 .name(p.getName())
                 .description(p.getDescription())
                 .agentType(type)
+                .engine(ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.fromNullable(p.getEngine()))
                 .systemPrompt(p.getSystemPrompt())
                 .userPrompt(p.getUserPrompt())
                 .modelId(p.getModelId())
@@ -666,6 +667,14 @@ public class AgentCommandService {
         }
         if (snapshot.getEnablePlan() == null) {
             snapshot.setEnablePlan(false);
+        }
+        if (snapshot.getEngine() == null) {
+            snapshot.setEngine(ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.DEFAULT);
+        }
+        try {
+            snapshot.ensureEngineCompatible();
+        } catch (IllegalArgumentException ex) {
+            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), ex.getMessage());
         }
         if (snapshot.getAgentType() != null && snapshot.getAgentType() != AgentType.NORMAL) {
             throw new BusinessException(BizCode.INVALID_PARAM.getCode(),

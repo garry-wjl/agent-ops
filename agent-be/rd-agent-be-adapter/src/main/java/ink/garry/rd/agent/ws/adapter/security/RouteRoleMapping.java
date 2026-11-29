@@ -40,6 +40,7 @@ public class RouteRoleMapping {
             "/api/v1/auth/captcha/**",
             "/api/v1/debug-console/test",
             "/api/v1/open/**",
+            "/api/v1/internal/agent-engine/**",
             "/actuator/**",
             "/error",
             "/favicon.ico"
