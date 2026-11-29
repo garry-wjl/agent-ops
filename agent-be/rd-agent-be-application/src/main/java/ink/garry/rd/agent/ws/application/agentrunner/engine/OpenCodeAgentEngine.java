@@ -45,9 +45,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RBucket;
+import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
@@ -69,8 +71,12 @@ public class OpenCodeAgentEngine {
     private static final String PREFETCHING_KEY = "opencode:prefetching:";
     /** 会话已有真实用户调用在跑：dummy warmup 应避让，避免抢占首问。 */
     private static final String INVOKING_KEY = "opencode:invoking:";
+    /** 会话工作区落盘互斥：prefetch / invoke 不得并发写 bundle。 */
+    private static final String PREPARE_LOCK_KEY = "opencode:prepare-lock:";
     /** 打包脚本版本；改 turn/serve/warmup 脚本时递增，迫使重新落盘。 */
     static final String WORKSPACE_SCRIPT_VERSION = "v11-config-fill";
+    private static final long PREPARE_LOCK_WAIT_SECONDS = 60L;
+    private static final long PREPARE_LOCK_LEASE_SECONDS = 180L;
     static final String BUNDLE_FILE = ".agentops-bundle.json";
     /** OpenCode 读取的模型密钥文件，不出现在执行命令里。 */
     static final String MODEL_KEY_FILE = ".agentops-model-key";
@@ -129,6 +135,19 @@ public class OpenCodeAgentEngine {
     }
 
     /**
+     * 在请求线程同步标记「预热进行中」，避免 createSession 后立刻 invoke 误判 idle 抢跑。
+     *
+     * @param sessionNum 会话编号
+     */
+    public void markPrefetching(String sessionNum) {
+        if (sessionNum == null || sessionNum.isBlank()) {
+            return;
+        }
+        redissonClient.getBucket(PREFETCHING_KEY + sessionNum)
+                .set("1", Duration.ofMinutes(Math.max(1L, sandboxProperties.getTtlMinutes())));
+    }
+
+    /**
      * 会话创建后异步预热：领沙箱、落真配置、reload + dummy prompt。
      * <p>
      * 须在用户首问前尽量跑完；已预热则立刻返回。失败只打日志。
@@ -144,13 +163,15 @@ public class OpenCodeAgentEngine {
                 || agent.getConfigSnapshot().getModelId().isBlank()) {
             return;
         }
-        RBucket<String> warmed = redissonClient.getBucket(WARMED_KEY + sessionNum);
+        RBucket<String> prepared = redissonClient.getBucket(PREPARED_KEY + sessionNum);
         RBucket<String> prefetching = redissonClient.getBucket(PREFETCHING_KEY + sessionNum);
-        if (warmed.get() != null && !warmed.get().isBlank()) {
-            log.info("[opencode] prefetch skip already warmed sessionNum={}", sessionNum);
+        // 工作区已落盘则跳过；勿用 WARMED_KEY（温池领取也会误设）
+        if (prepared.get() != null && !prepared.get().isBlank()) {
+            log.info("[opencode] prefetch skip already prepared sessionNum={}", sessionNum);
+            prefetching.delete();
             return;
         }
-        prefetching.set("1", Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
+        prefetching.set("1", Duration.ofMinutes(Math.max(1L, sandboxProperties.getTtlMinutes())));
         TimingCtx timing = new TimingCtx(sessionNum, "prefetch");
         timing.phase("prefetch_start");
         try {
@@ -616,13 +637,11 @@ public class OpenCodeAgentEngine {
             timing.phase("sandbox_reused id=" + existing);
             return existing;
         }
-        // 优先取按模型预热好的池实例，首问可跳过 provider 冷启动
+        // 优先取按模型预热好的池实例，首问可跳过 provider 冷启动。
+        // 勿在此写 WARMED_KEY：池热 ≠ 本会话工作区已 prepared，否则 awaitPrefetch 会误放行。
         String pooled = poolWarmupService.tryAcquire(credential);
         if (pooled != null) {
             bucket.set(pooled, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
-            // 会话级 warmed 标记：awaitPrefetch 可立刻放行
-            redissonClient.getBucket(WARMED_KEY + sessionNum)
-                    .set(pooled, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
             timing.phase("sandbox_from_warm_pool id=" + pooled);
             return pooled;
         }
@@ -649,9 +668,33 @@ public class OpenCodeAgentEngine {
                                   AgentDTO.ConfigSnapshot snapshot, ModelCredential credential,
                                   String prompt, Map<String, String> env, TimingCtx timing)
             throws Exception {
+        RLock lock = redissonClient.getLock(PREPARE_LOCK_KEY + sessionNum);
+        boolean acquired = false;
+        try {
+            acquired = lock.tryLock(PREPARE_LOCK_WAIT_SECONDS, PREPARE_LOCK_LEASE_SECONDS, TimeUnit.SECONDS);
+            if (!acquired) {
+                throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "OpenCode 工作区准备繁忙，请重试");
+            }
+            prepareWorkspaceLocked(instanceId, sessionNum, root, workspaceNum, snapshot, credential,
+                    prompt, env, timing);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "OpenCode 工作区准备被中断");
+        } finally {
+            if (acquired && lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    private void prepareWorkspaceLocked(String instanceId, String sessionNum, String root, String workspaceNum,
+                                        AgentDTO.ConfigSnapshot snapshot, ModelCredential credential,
+                                        String prompt, Map<String, String> env, TimingCtx timing)
+            throws Exception {
         String fingerprint = workspaceFingerprint(snapshot, credential);
         RBucket<String> prepared = redissonClient.getBucket(PREPARED_KEY + sessionNum);
         String marker = instanceId + "|" + fingerprint;
+        // 锁内再读：并发方可能已落盘完成
         boolean reuseStatic = marker.equals(prepared.get());
         Map<String, String> files = new LinkedHashMap<>();
         files.put(".agentops-prompt.txt", prompt == null ? "" : prompt);
@@ -968,16 +1011,12 @@ public class OpenCodeAgentEngine {
     }
 
     /**
-     * 首问若抢在异步 prefetch 结束前到达，短暂等待 warm 标记，优先命中热路径。
+     * 首问若抢在异步 prefetch 结束前到达，短暂等待工作区 {@code prepared}，优先命中热路径。
      * <p>
-     * 仅在确实观测到 prefetch 进行中且尚未 warmed 时等待；其他请求立即返回。
+     * 仅以 {@code prepared} / {@code prefetching} 为准；勿用 {@code WARMED_KEY}
+     *（温池领取或 provider 热状态 ≠ 静态资产已落盘）。
      */
     void awaitPrefetchWarmup(String sessionNum, TimingCtx timing) {
-        RBucket<String> warmed = redissonClient.getBucket(WARMED_KEY + sessionNum);
-        if (warmed.get() != null && !warmed.get().isBlank()) {
-            timing.phase("prefetch_wait skip already_warmed");
-            return;
-        }
         RBucket<String> prepared = redissonClient.getBucket(PREPARED_KEY + sessionNum);
         if (prepared.get() != null && !prepared.get().isBlank()) {
             timing.phase("prefetch_wait skip already_prepared");
@@ -990,11 +1029,6 @@ public class OpenCodeAgentEngine {
         }
         long start = System.currentTimeMillis();
         while (System.currentTimeMillis() - start < PREFETCH_WAIT_MAX_MS) {
-            String ready = warmed.get();
-            if (ready != null && !ready.isBlank()) {
-                timing.phase("prefetch_wait hit costMs=" + (System.currentTimeMillis() - start));
-                return;
-            }
             String prep = prepared.get();
             if (prep != null && !prep.isBlank()) {
                 timing.phase("prefetch_wait prepared costMs=" + (System.currentTimeMillis() - start));
