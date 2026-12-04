@@ -21,8 +21,8 @@
     </modules>
 
     <properties>
-        <maven.compiler.source>17</maven.compiler.source>
-        <maven.compiler.target>17</maven.compiler.target>
+        <maven.compiler.source>21</maven.compiler.source>
+        <maven.compiler.target>21</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 
         <spring-boot.version>3.5.14</spring-boot.version>
@@ -47,7 +47,7 @@
              - docker.image：构建产物镜像名（可用 -Ddocker.image=registry/repo:tag 覆盖）
              - dockerfile.skip：默认 true 跳过 jib；-Pdocker 时设 false
              ============================================================ -->
-        <docker.from.image>registry.cn-shenzhen.aliyuncs.com/ys-common/eclipse-temurin-17-jre-jammy:17-jre-jammy</docker.from.image>
+        <docker.from.image>registry.cn-shenzhen.aliyuncs.com/ys-common/eclipse-temurin-21-jre-jammy:21-jre-jammy</docker.from.image>
         <docker.image>rd-agent-be:latest</docker.image>
         <dockerfile.skip>true</dockerfile.skip>
         <jib.version>3.5.1</jib.version>

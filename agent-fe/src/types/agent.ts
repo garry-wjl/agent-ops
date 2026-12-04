@@ -292,6 +292,8 @@ export interface AgentVersionVO {
   remark?: string;
   publishedBy?: string;
   publishedAt?: string;
+  /** 创建时间；DRAFT 行也有值，用于列表排序与展示 */
+  createTime?: string;
   /** 是否在线 — 仅对 PUBLISHED 行有意义 */
   current?: boolean;
   /** DRAFT 行：当前编辑者 user id */

@@ -38,6 +38,7 @@ import type {
   AgentVersionVO,
 } from '@/types';
 import { formatTime, prettyJson } from '@/utils/format';
+import { sortAgentVersions } from './versionSort';
 
 const COLOR = {
   border: '#E2E8F0',
@@ -130,19 +131,11 @@ export default function CfgVersionHistoryTab({
 
   const handleRollback = () => message.info('版本回滚功能将在 M3 上线');
 
-  /** 排序：DRAFT 永远置顶；其后 current=true（在线）；再后按 publishedAt 倒序 */
-  const rows: AgentVersionVO[] = useMemo(() => {
-    const list = [...(versions ?? [])];
-    return list.sort((a, b) => {
-      if (a.status === 'DRAFT' && b.status !== 'DRAFT') return -1;
-      if (b.status === 'DRAFT' && a.status !== 'DRAFT') return 1;
-      if (a.current && !b.current) return -1;
-      if (b.current && !a.current) return 1;
-      const ta = a.publishedAt ? new Date(a.publishedAt).getTime() : 0;
-      const tb = b.publishedAt ? new Date(b.publishedAt).getTime() : 0;
-      return tb - ta;
-    });
-  }, [versions]);
+  /** 默认排序：DRAFT 置顶；其后在线版本；再按 createTime 倒序（DRAFT 的 publishedAt 为空，不能作为主排序键） */
+  const rows: AgentVersionVO[] = useMemo(
+    () => sortAgentVersions(versions ?? []),
+    [versions],
+  );
 
   const columns: TableColumnsType<AgentVersionVO> = [
     {
@@ -197,10 +190,31 @@ export default function CfgVersionHistoryTab({
       ),
     },
     {
+      title: '创建时间',
+      dataIndex: 'createTime',
+      key: 'createTime',
+      width: 170,
+      sorter: (a, b) =>
+        (a.createTime ? new Date(a.createTime).getTime() : 0) -
+        (b.createTime ? new Date(b.createTime).getTime() : 0),
+      render: (t?: string) => (
+        <span style={{ color: COLOR.textSecondary, fontSize: 13 }}>
+          {t ? (
+            formatTime(t)
+          ) : (
+            <span style={{ color: COLOR.textMuted }}>-</span>
+          )}
+        </span>
+      ),
+    },
+    {
       title: '发布时间',
       dataIndex: 'publishedAt',
       key: 'publishedAt',
       width: 170,
+      sorter: (a, b) =>
+        (a.publishedAt ? new Date(a.publishedAt).getTime() : 0) -
+        (b.publishedAt ? new Date(b.publishedAt).getTime() : 0),
       render: (t?: string) => (
         <span style={{ color: COLOR.textSecondary, fontSize: 13 }}>
           {t ? (
@@ -289,7 +303,12 @@ export default function CfgVersionHistoryTab({
             loading={isLoading}
             columns={columns}
             dataSource={rows}
-            pagination={false}
+            pagination={{
+              defaultPageSize: 10,
+              pageSizeOptions: [10, 20, 50],
+              showSizeChanger: true,
+              showTotal: (total) => `共 ${total} 条`,
+            }}
             size="middle"
           />
         </div>

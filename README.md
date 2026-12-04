@@ -38,7 +38,7 @@
 
 ```bash
 cd agent-be
-# 需 JDK 17；配置见 application.yml / application-dev.yml（无 Apollo）
+# 需 JDK 21；配置见 application.yml / application-dev.yml（无 Apollo）
 mvn -pl rd-agent-be-adapter spring-boot:run
 # → http://localhost:8081
 ```

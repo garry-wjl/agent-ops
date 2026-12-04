@@ -147,6 +147,7 @@ public class AgentVoAssembler {
         vo.setRemark(d.getRemark());
         vo.setPublishedBy(d.getPublishedBy());
         vo.setPublishedAt(d.getPublishedAt());
+        vo.setCreateTime(d.getCreateTime());
         vo.setCurrent(d.getCurrent());
         vo.setEditorUserId(d.getEditorUserId());
         vo.setLockUntil(d.getLockUntil());
