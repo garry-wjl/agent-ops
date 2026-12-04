@@ -56,6 +56,11 @@ class OpenCodeAgentEngineCommandTest {
         assertTrue(script.contains("seen_tool_ends"), script);
         assertTrue(script.contains("chr(9)"), script);
         assertTrue(script.contains("\"callID\""), script);
+        assertTrue(script.contains("session.tool.input.started"), script);
+        assertTrue(script.contains("session.tool.input.ended"), script);
+        assertTrue(script.contains("session.tool.called"), script);
+        assertTrue(script.contains("session.tool.success"), script);
+        assertTrue(script.contains("session.tool.failed"), script);
     }
 
     @Test
@@ -74,7 +79,7 @@ class OpenCodeAgentEngineCommandTest {
 
     @Test
     void workspaceScriptVersion_bumpedForConfigFill() {
-        assertEquals("v13-opencode-events", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
+        assertEquals("v14-session-tool-events", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
     }
 
     @Test
