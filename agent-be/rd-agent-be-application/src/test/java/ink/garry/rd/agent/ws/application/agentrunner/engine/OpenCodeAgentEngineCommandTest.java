@@ -48,6 +48,17 @@ class OpenCodeAgentEngineCommandTest {
     }
 
     @Test
+    void turnScript_forwardsToolPartsAsCallAndResult() {
+        String script = OpenCodeAgentEngine.turnScript();
+        assertTrue(script.contains("message.part.updated"), script);
+        assertTrue(script.contains("part.get(\"type\") == \"tool\""), script);
+        assertTrue(script.contains("seen_tool_starts"), script);
+        assertTrue(script.contains("seen_tool_ends"), script);
+        assertTrue(script.contains("chr(9)"), script);
+        assertTrue(script.contains("\"callID\""), script);
+    }
+
+    @Test
     void warmupScript_reloadsAndPromptsIndependentSession() {
         String script = OpenCodeAgentEngine.warmupScript();
 
@@ -63,7 +74,7 @@ class OpenCodeAgentEngineCommandTest {
 
     @Test
     void workspaceScriptVersion_bumpedForConfigFill() {
-        assertEquals("v12-sandbox-env", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
+        assertEquals("v13-opencode-events", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
     }
 
     @Test

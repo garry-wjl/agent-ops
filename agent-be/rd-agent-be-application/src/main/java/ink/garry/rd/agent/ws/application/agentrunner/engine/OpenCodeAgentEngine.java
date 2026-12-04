@@ -31,10 +31,13 @@ import ink.garry.rd.agent.ws.infra.model.gateway.ModelCredentialResolver;
 import ink.garry.rd.agent.ws.infra.skill.agentscope.AgentScopeSkillRepositoryAdapter;
 import io.agentscope.core.agent.Event;
 import io.agentscope.core.agent.EventType;
+import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.skill.AgentSkill;
@@ -43,9 +46,11 @@ import jakarta.annotation.Resource;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -76,7 +81,7 @@ public class OpenCodeAgentEngine {
     /** 会话工作区落盘互斥：prefetch / invoke 不得并发写 bundle。 */
     private static final String PREPARE_LOCK_KEY = "opencode:prepare-lock:";
     /** 打包脚本版本；改 turn/serve/warmup 脚本时递增，迫使重新落盘。 */
-    static final String WORKSPACE_SCRIPT_VERSION = "v12-sandbox-env";
+    static final String WORKSPACE_SCRIPT_VERSION = "v13-opencode-events";
     private static final long PREPARE_LOCK_WAIT_SECONDS = 60L;
     private static final long PREPARE_LOCK_LEASE_SECONDS = 180L;
     static final String BUNDLE_FILE = ".agentops-bundle.json";
@@ -88,6 +93,9 @@ public class OpenCodeAgentEngine {
     static final String FC_TOOLS_FILE = ".agentops-fc-tools.json";
     static final String FC_MCP_SCRIPT = ".agentops-fc-mcp.py";
     static final String PROVIDER_ID = "agentops";
+    /** 内部标记：标识 OpenCode 流式帧，供 SegmentAccumulator 按增量累积（不改变对外事件结构）。 */
+    static final String ENGINE_META_KEY = "agentops.engine";
+    static final String ENGINE_OPENCODE = "opencode";
     static final String FC_MCP_NAME = "agentops_fc";
     /** 预热用短 prompt：单独 OpenCode session，不写进用户 `.agentops-oc-session`。 */
     static final String WARMUP_PROMPT = "ok";
@@ -357,10 +365,7 @@ public class OpenCodeAgentEngine {
         }
         // 对齐默认引擎 PostReasoning：同 id 的 isLast=true 终帧（前端会去重内容，只取 usage）
         String text = state.answer.toString().trim();
-        if (!text.isEmpty() || state.emittedTextChunk) {
-            emitter.next(reasoningFrame(text.isEmpty() ? state.answer.toString() : text,
-                    true, state, false));
-        }
+        emitStepSnapshot(state, emitter, true);
         return new TurnStream(text, state.messageId, state.agentName, state.usage);
     }
 
@@ -389,6 +394,7 @@ public class OpenCodeAgentEngine {
                 if (timing != null) {
                     timing.markFirstToken("thinking");
                 }
+                appendStepText(state, delta, true);
                 emitter.next(reasoningFrame(delta, false, state, true));
             }
         } else if (line.startsWith("U\t")) {
@@ -398,6 +404,10 @@ public class OpenCodeAgentEngine {
                 timing.markFirstToken("form");
             }
             handleFormCreated(line.substring(2), state, hitl, failure, emitter);
+        } else if (line.startsWith("C\t")) {
+            handleToolCallStart(line.substring(2), state, emitter);
+        } else if (line.startsWith("X\t")) {
+            handleToolResult(line.substring(2), state, emitter);
         } else if (line.startsWith("F\t")) {
             failure.append(unquote(line.substring(2)));
         }
@@ -560,6 +570,7 @@ public class OpenCodeAgentEngine {
             return;
         }
         state.answer.append(delta);
+        appendStepText(state, delta, false);
         emitter.next(reasoningFrame(delta, false, state, false));
         state.emittedTextChunk = true;
     }
@@ -572,6 +583,7 @@ public class OpenCodeAgentEngine {
                 .content(List.of(thinking
                         ? ThinkingBlock.builder().thinking(piece).build()
                         : TextBlock.builder().text(piece).build()));
+        builder.metadata(Map.of(ENGINE_META_KEY, ENGINE_OPENCODE));
         if (state.agentName != null && !state.agentName.isBlank()) {
             builder.name(state.agentName);
         }
@@ -579,6 +591,148 @@ public class OpenCodeAgentEngine {
             builder.usage(state.usage);
         }
         return AgentInvokeFrame.agent(new Event(EventType.REASONING, builder.build(), last));
+    }
+
+    /** 把 text/thinking 增量合并进当前 step 的有序块，避免产生大量碎片块。 */
+    private static void appendStepText(StreamEmitState state, String delta, boolean thinking) {
+        if (delta == null || delta.isEmpty()) {
+            return;
+        }
+        List<ContentBlock> blocks = state.stepBlocks;
+        if (!blocks.isEmpty()) {
+            ContentBlock last = blocks.get(blocks.size() - 1);
+            if (thinking && last instanceof ThinkingBlock tb) {
+                blocks.set(blocks.size() - 1,
+                        ThinkingBlock.builder().thinking(tb.getThinking() + delta).build());
+                return;
+            }
+            if (!thinking && last instanceof TextBlock tx) {
+                blocks.set(blocks.size() - 1,
+                        TextBlock.builder().text(tx.getText() + delta).build());
+                return;
+            }
+        }
+        blocks.add(thinking
+                ? ThinkingBlock.builder().thinking(delta).build()
+                : TextBlock.builder().text(delta).build());
+    }
+
+    /**
+     * 发出当前 step 的 isLast 聚合快照（与 AgentScope PostReasoning 同形）。
+     * <p>调试台 {@code SegmentAccumulator} 只消费 isLast=true 帧，因此必须用聚合视图落库。
+     */
+    private static void emitStepSnapshot(StreamEmitState state, FluxSink<AgentInvokeFrame> emitter,
+                                         boolean withUsage) {
+        if (state.stepBlocks.isEmpty()) {
+            return;
+        }
+        Msg.Builder builder = Msg.builder()
+                .id(state.messageId)
+                .role(MsgRole.ASSISTANT)
+                .content(new ArrayList<>(state.stepBlocks));
+        builder.metadata(Map.of(ENGINE_META_KEY, ENGINE_OPENCODE));
+        if (state.agentName != null && !state.agentName.isBlank()) {
+            builder.name(state.agentName);
+        }
+        if (withUsage && state.usage != null) {
+            builder.usage(state.usage);
+        }
+        emitter.next(AgentInvokeFrame.agent(new Event(EventType.REASONING, builder.build(), true)));
+    }
+
+    /**
+     * 工具调用开始：先发增量 ToolUseBlock 供前端实时展示，再发 isLast 聚合快照，
+     * 保证持久化在 tool_result 之前已持有 tool_use。
+     */
+    @SuppressWarnings("unchecked")
+    private void handleToolCallStart(String raw, StreamEmitState state, FluxSink<AgentInvokeFrame> emitter) {
+        Map<String, Object> payload = readMap(raw);
+        String callId = str(payload.get("callID"));
+        if (callId.isEmpty() || !state.toolSeen.add(callId)) {
+            return;
+        }
+        String toolName = str(payload.get("tool"));
+        Map<String, Object> input = payload.get("input") instanceof Map<?, ?>
+                ? (Map<String, Object>) payload.get("input") : Map.of();
+        ToolUseBlock block = ToolUseBlock.builder()
+                .id(callId)
+                .name(toolName.isEmpty() ? "tool" : toolName)
+                .input(input)
+                .build();
+        state.stepBlocks.add(block);
+
+        Msg.Builder live = Msg.builder()
+                .id(state.messageId)
+                .role(MsgRole.ASSISTANT)
+                .content(List.<ContentBlock>of(block))
+                .metadata(Map.of(ENGINE_META_KEY, ENGINE_OPENCODE));
+        if (state.agentName != null && !state.agentName.isBlank()) {
+            live.name(state.agentName);
+        }
+        emitter.next(AgentInvokeFrame.agent(new Event(EventType.REASONING, live.build(), false)));
+    }
+
+    /** 工具结果：按 callID 回填 ToolResultBlock（EventType.TOOL_RESULT）。 */
+    private void handleToolResult(String raw, StreamEmitState state, FluxSink<AgentInvokeFrame> emitter) {
+        Map<String, Object> payload = readMap(raw);
+        String callId = str(payload.get("callID"));
+        if (callId.isEmpty() || !state.toolResultSeen.add(callId)) {
+            return;
+        }
+        String toolName = str(payload.get("tool"));
+        String error = str(payload.get("error"));
+        String status = str(payload.get("status"));
+        boolean isError = !error.isEmpty()
+                || "error".equalsIgnoreCase(status)
+                || "cancelled".equalsIgnoreCase(status)
+                || "canceled".equalsIgnoreCase(status);
+        String outputText = outputToText(payload.get("output"));
+        if (outputText.isEmpty() && isError) {
+            outputText = error;
+        }
+        List<ContentBlock> output;
+        if (outputText.isEmpty()) {
+            output = List.of();
+        } else {
+            output = List.of(TextBlock.builder().text(outputText).build());
+        }
+        ToolResultBlock block = ToolResultBlock.builder()
+                .id(callId)
+                .name(toolName.isEmpty() ? "tool" : toolName)
+                .output(output)
+                .state(isError ? ToolResultState.ERROR : ToolResultState.SUCCESS)
+                .build();
+        String msgId = state.messageId;
+        Msg msg = Msg.builder()
+                .id(msgId)
+                .role(MsgRole.TOOL)
+                .content(List.<ContentBlock>of(block))
+                .metadata(Map.of(ENGINE_META_KEY, ENGINE_OPENCODE))
+                .build();
+        emitter.next(AgentInvokeFrame.agent(new Event(EventType.TOOL_RESULT, msg, true)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> readMap(String raw) {
+        try {
+            return objectMapper.readValue(raw, Map.class);
+        } catch (Exception ex) {
+            return Map.of();
+        }
+    }
+
+    private String outputToText(Object output) {
+        if (output == null) {
+            return "";
+        }
+        if (output instanceof String s) {
+            return s;
+        }
+        try {
+            return objectMapper.writeValueAsString(output);
+        } catch (Exception ex) {
+            return String.valueOf(output);
+        }
     }
 
     static ChatUsage parseUsage(String raw) {
@@ -611,6 +765,11 @@ public class OpenCodeAgentEngine {
         final String agentName;
         final boolean thinkingOn;
         final StringBuilder answer = new StringBuilder();
+        /** 当前 step 的有序内容块（thinking / text / tool_use），用于 isLast 聚合快照。 */
+        final List<ContentBlock> stepBlocks = new ArrayList<>();
+        /** 已发出的工具调用/结果，避免 OpenCode 多次状态更新导致重复帧。 */
+        final Set<String> toolSeen = new HashSet<>();
+        final Set<String> toolResultSeen = new HashSet<>();
         boolean emittedTextChunk;
         ChatUsage usage;
 
@@ -1558,6 +1717,8 @@ public class OpenCodeAgentEngine {
                 else:
                     mark("oc_session_reused")
                 seen_forms = set()
+                seen_tool_starts = set()
+                seen_tool_ends = set()
                 first_delta_marked = False
 
                 def emit_form(form_obj):
@@ -1630,6 +1791,26 @@ public class OpenCodeAgentEngine {
                             owner = data.get("form", {}).get("sessionID") or data.get("form", {}).get("sessionId")
                         if owner and owner != session_id:
                             continue
+                        if kind == "message.part.updated":
+                            part = data.get("part") if isinstance(data.get("part"), dict) else data
+                            if isinstance(part, dict) and part.get("type") == "tool":
+                                st = part.get("state") if isinstance(part.get("state"), dict) else {}
+                                call_id = part.get("callID") or part.get("id") or ""
+                                tool_name = part.get("tool") or part.get("name") or ""
+                                status = st.get("status") or ""
+                                if call_id:
+                                    payload = {
+                                        "callID": call_id, "tool": tool_name, "status": status,
+                                        "input": st.get("input"), "output": st.get("output"),
+                                        "error": st.get("error"), "time": st.get("time"),
+                                    }
+                                    if call_id not in seen_tool_starts and (st.get("input") is not None or status in ("running", "completed", "error")):
+                                        seen_tool_starts.add(call_id)
+                                        emit("C" + chr(9) + json.dumps(payload, ensure_ascii=False))
+                                    if status and status not in ("pending", "running") and call_id not in seen_tool_ends:
+                                        seen_tool_ends.add(call_id)
+                                        emit("X" + chr(9) + json.dumps(payload, ensure_ascii=False))
+                                continue
                         if kind == "permission.asked":
                             pid = data.get("id") or data.get("requestID") or ""
                             if pid:
