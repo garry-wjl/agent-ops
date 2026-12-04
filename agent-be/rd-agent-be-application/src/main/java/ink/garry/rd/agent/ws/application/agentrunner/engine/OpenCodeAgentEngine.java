@@ -81,7 +81,7 @@ public class OpenCodeAgentEngine {
     /** 会话工作区落盘互斥：prefetch / invoke 不得并发写 bundle。 */
     private static final String PREPARE_LOCK_KEY = "opencode:prepare-lock:";
     /** 打包脚本版本；改 turn/serve/warmup 脚本时递增，迫使重新落盘。 */
-    static final String WORKSPACE_SCRIPT_VERSION = "v13-opencode-events";
+    static final String WORKSPACE_SCRIPT_VERSION = "v14-session-tool-events";
     private static final long PREPARE_LOCK_WAIT_SECONDS = 60L;
     private static final long PREPARE_LOCK_LEASE_SECONDS = 180L;
     static final String BUNDLE_FILE = ".agentops-bundle.json";
@@ -1719,6 +1719,8 @@ public class OpenCodeAgentEngine {
                 seen_forms = set()
                 seen_tool_starts = set()
                 seen_tool_ends = set()
+                tool_names = {}
+                tool_inputs = {}
                 first_delta_marked = False
 
                 def emit_form(form_obj):
@@ -1748,6 +1750,16 @@ public class OpenCodeAgentEngine {
                             emit_form(form_obj)
                     except Exception:
                         pass
+
+                def flatten_content(content):
+                    if isinstance(content, list):
+                        parts = []
+                        for b in content:
+                            if isinstance(b, dict) and b.get("type") == "text":
+                                parts.append(b.get("text") or "")
+                        if parts:
+                            return chr(10).join(parts)
+                    return content
 
                 # 先订阅事件，再发 prompt，避免错过 form.created
                 event_req = urllib.request.Request(
@@ -1790,6 +1802,56 @@ public class OpenCodeAgentEngine {
                         if not owner and isinstance(data.get("form"), dict):
                             owner = data.get("form", {}).get("sessionID") or data.get("form", {}).get("sessionId")
                         if owner and owner != session_id:
+                            continue
+                        if kind == "session.tool.input.started":
+                            tid = data.get("id") or ""
+                            if tid:
+                                tool_names[tid] = data.get("name") or ""
+                            continue
+                        if kind == "session.tool.input.ended":
+                            tid = data.get("id") or ""
+                            if tid:
+                                try:
+                                    tool_inputs[tid] = json.loads(data.get("text") or "{}")
+                                except Exception:
+                                    tool_inputs[tid] = {}
+                            continue
+                        if kind == "session.tool.called":
+                            tid = data.get("id") or ""
+                            if tid:
+                                if isinstance(data.get("input"), dict):
+                                    tool_inputs[tid] = data.get("input")
+                                if tid not in seen_tool_starts:
+                                    seen_tool_starts.add(tid)
+                                    emit("C" + chr(9) + json.dumps({
+                                        "callID": tid, "tool": tool_names.get(tid) or "",
+                                        "status": "running", "input": tool_inputs.get(tid),
+                                        "output": None, "error": None, "time": None,
+                                    }, ensure_ascii=False))
+                            continue
+                        if kind in ("session.tool.success", "session.tool.failed"):
+                            tid = data.get("id") or ""
+                            if tid and tid not in seen_tool_ends:
+                                seen_tool_ends.add(tid)
+                                if tid not in seen_tool_starts:
+                                    seen_tool_starts.add(tid)
+                                    emit("C" + chr(9) + json.dumps({
+                                        "callID": tid, "tool": tool_names.get(tid) or "",
+                                        "status": "running", "input": tool_inputs.get(tid),
+                                        "output": None, "error": None, "time": None,
+                                    }, ensure_ascii=False))
+                                failed = kind == "session.tool.failed"
+                                err = data.get("error") if failed else None
+                                err_msg = ""
+                                if isinstance(err, dict):
+                                    err_msg = err.get("message") or err.get("type") or ""
+                                output = None if failed else flatten_content(data.get("content"))
+                                emit("X" + chr(9) + json.dumps({
+                                    "callID": tid, "tool": tool_names.get(tid) or "",
+                                    "status": "error" if failed else "completed",
+                                    "input": tool_inputs.get(tid), "output": output, "error": err_msg,
+                                    "time": data.get("time"),
+                                }, ensure_ascii=False))
                             continue
                         if kind == "message.part.updated":
                             part = data.get("part") if isinstance(data.get("part"), dict) else data
