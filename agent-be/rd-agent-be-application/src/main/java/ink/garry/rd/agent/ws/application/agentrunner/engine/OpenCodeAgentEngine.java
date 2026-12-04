@@ -81,10 +81,14 @@ public class OpenCodeAgentEngine {
     /** 会话工作区落盘互斥：prefetch / invoke 不得并发写 bundle。 */
     private static final String PREPARE_LOCK_KEY = "opencode:prepare-lock:";
     /** 打包脚本版本；改 turn/serve/warmup 脚本时递增，迫使重新落盘。 */
-    static final String WORKSPACE_SCRIPT_VERSION = "v14-session-tool-events";
+    static final String WORKSPACE_SCRIPT_VERSION = "v15-native-structured-output";
     private static final long PREPARE_LOCK_WAIT_SECONDS = 60L;
     private static final long PREPARE_LOCK_LEASE_SECONDS = 180L;
     static final String BUNDLE_FILE = ".agentops-bundle.json";
+    /** 每轮写入的结构化输出 Schema；空内容表示本轮不要求结构化。 */
+    static final String SCHEMA_FILE = ".agentops-schema.json";
+    /** 每轮都会变的文件：只含这些时走单文件写入，不重打包 bundle。 */
+    private static final Set<String> PER_TURN_FILES = Set.of(".agentops-prompt.txt", SCHEMA_FILE);
     /** OpenCode 读取的模型密钥文件，不出现在执行命令里。 */
     static final String MODEL_KEY_FILE = ".agentops-model-key";
     static final String SERVER_PASSWORD_FILE = ".agentops-server-password";
@@ -197,7 +201,7 @@ public class OpenCodeAgentEngine {
             String root = sandboxProperties.resolveWorkspaceRoot();
             // 空 prompt 占位；真正预热由 maybeWarmProvider 独立 session 完成
             prepareWorkspace(instanceId, sessionNum, root, workspaceNum, agent.getConfigSnapshot(),
-                    credential, "", env, timing);
+                    credential, "", null, env, timing);
             timing.phase("prefetch_done");
         } catch (Exception ex) {
             timing.phase("prefetch_error msg=" + ex.getMessage());
@@ -231,7 +235,7 @@ public class OpenCodeAgentEngine {
                     sink.set(StructuredInvokeVO.builder()
                             .sessionNum(sessionNum)
                             .runId(runId)
-                            .json(parseJson(turn.text()))
+                            .json(turn.structured() != null ? turn.structured() : parseJson(turn.text()))
                             .build());
                 }
                 // 与默认引擎一致：AGENT_RESULT 与本轮 REASONING 共用 message.id，并尽量带回 usage
@@ -280,9 +284,9 @@ public class OpenCodeAgentEngine {
             awaitPrefetchWarmup(sessionNum, timing);
             instanceId = ensureSandbox(sessionNum, snapshot, env, credential, timing);
             String root = sandboxProperties.resolveWorkspaceRoot();
-            String prompt = buildPrompt(snapshot, content, schema, thinkingOn);
-            prepareWorkspace(instanceId, sessionNum, root, workspaceNum, snapshot, credential, prompt, env,
-                    timing);
+            String prompt = buildPrompt(snapshot, content, thinkingOn);
+            prepareWorkspace(instanceId, sessionNum, root, workspaceNum, snapshot, credential, prompt, schema,
+                    env, timing);
             Map<String, String> turnEnv = new LinkedHashMap<>(env);
             turnEnv.put("OC_MODEL_ID", credential.modelId());
             turnEnv.put("OC_THINKING", thinkingOn ? "on" : "off");
@@ -308,7 +312,7 @@ public class OpenCodeAgentEngine {
         } finally {
             invoking.delete();
         }
-        if (schema != null && parseJsonOrNull(turn.text()) == null) {
+        if (schema != null && turn.structured() == null && parseJsonOrNull(turn.text()) == null) {
             throw new BusinessException(BizCode.INVALID_PARAM.getCode(), StructuredOutputRules.SCHEMA_INVALID);
         }
         return turn;
@@ -366,7 +370,7 @@ public class OpenCodeAgentEngine {
         // 对齐默认引擎 PostReasoning：同 id 的 isLast=true 终帧（前端会去重内容，只取 usage）
         String text = state.answer.toString().trim();
         emitStepSnapshot(state, emitter, true);
-        return new TurnStream(text, state.messageId, state.agentName, state.usage);
+        return new TurnStream(text, state.messageId, state.agentName, state.usage, state.structured);
     }
 
     private void applyStreamLine(String line, StreamEmitState state, StringBuilder failure,
@@ -408,6 +412,8 @@ public class OpenCodeAgentEngine {
             handleToolCallStart(line.substring(2), state, emitter);
         } else if (line.startsWith("X\t")) {
             handleToolResult(line.substring(2), state, emitter);
+        } else if (line.startsWith("S\t")) {
+            state.structured = parseStructured(line.substring(2));
         } else if (line.startsWith("F\t")) {
             failure.append(unquote(line.substring(2)));
         }
@@ -772,6 +778,8 @@ public class OpenCodeAgentEngine {
         final Set<String> toolResultSeen = new HashSet<>();
         boolean emittedTextChunk;
         ChatUsage usage;
+        /** 原生结构化输出返回的已校验对象；未走原生 format 时为 null。 */
+        Map<String, Object> structured;
 
         StreamEmitState(String agentName) {
             this(agentName, true);
@@ -783,7 +791,8 @@ public class OpenCodeAgentEngine {
         }
     }
 
-    record TurnStream(String text, String messageId, String agentName, ChatUsage usage) {
+    record TurnStream(String text, String messageId, String agentName, ChatUsage usage,
+                      Map<String, Object> structured) {
     }
 
     private static String unquote(String jsonString) {
@@ -888,8 +897,8 @@ public class OpenCodeAgentEngine {
      */
     private void prepareWorkspace(String instanceId, String sessionNum, String root, String workspaceNum,
                                   AgentDTO.ConfigSnapshot snapshot, ModelCredential credential,
-                                  String prompt, Map<String, String> env, TimingCtx timing)
-            throws Exception {
+                                  String prompt, JsonNode schema, Map<String, String> env,
+                                  TimingCtx timing) throws Exception {
         RLock lock = redissonClient.getLock(PREPARE_LOCK_KEY + sessionNum);
         boolean acquired = false;
         try {
@@ -898,7 +907,7 @@ public class OpenCodeAgentEngine {
                 throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "OpenCode 工作区准备繁忙，请重试");
             }
             prepareWorkspaceLocked(instanceId, sessionNum, root, workspaceNum, snapshot, credential,
-                    prompt, env, timing);
+                    prompt, schema, env, timing);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "OpenCode 工作区准备被中断");
@@ -911,8 +920,8 @@ public class OpenCodeAgentEngine {
 
     private void prepareWorkspaceLocked(String instanceId, String sessionNum, String root, String workspaceNum,
                                         AgentDTO.ConfigSnapshot snapshot, ModelCredential credential,
-                                        String prompt, Map<String, String> env, TimingCtx timing)
-            throws Exception {
+                                        String prompt, JsonNode schema, Map<String, String> env,
+                                        TimingCtx timing) throws Exception {
         String fingerprint = workspaceFingerprint(snapshot, credential);
         RBucket<String> prepared = redissonClient.getBucket(PREPARED_KEY + sessionNum);
         String marker = instanceId + "|" + fingerprint;
@@ -920,6 +929,7 @@ public class OpenCodeAgentEngine {
         boolean reuseStatic = marker.equals(prepared.get());
         Map<String, String> files = new LinkedHashMap<>();
         files.put(".agentops-prompt.txt", prompt == null ? "" : prompt);
+        files.put(SCHEMA_FILE, schema == null ? "" : schema.toString());
         if (!reuseStatic) {
             files.putAll(buildStaticWorkspaceFiles(workspaceNum, snapshot, credential, sessionNum));
             // 会话 env 落盘：serve 启动时 source，常驻进程及子进程可继承
@@ -1024,12 +1034,15 @@ public class OpenCodeAgentEngine {
         if (files == null || files.isEmpty()) {
             return;
         }
-        // 仅 prompt 时走单文件写入，避免「写 bundle + unpack」两次往返
-        if (files.size() == 1 && files.containsKey(".agentops-prompt.txt")) {
+        // 仅每轮文件（prompt / schema）时走单文件写入，避免「写 bundle + unpack」两次往返
+        if (files.keySet().stream().allMatch(PER_TURN_FILES::contains)) {
             long tw = System.currentTimeMillis();
-            execBridge.writeTextFile(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(),
-                    root + "/.agentops-prompt.txt", files.get(".agentops-prompt.txt"));
-            timing.phase("prompt_write costMs=" + (System.currentTimeMillis() - tw));
+            for (Map.Entry<String, String> entry : files.entrySet()) {
+                execBridge.writeTextFile(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(),
+                        root + "/" + entry.getKey(), entry.getValue());
+            }
+            timing.phase("prompt_write costMs=" + (System.currentTimeMillis() - tw)
+                    + " files=" + files.size());
             // reuseStatic 路径：prefetch/首包已确认 SERVE_REUSED，跳过再 exec serve 探测
             if (startServe) {
                 ensureServeReady(instanceId, sessionNum, env, root, timing);
@@ -1661,11 +1674,23 @@ public class OpenCodeAgentEngine {
     /** 在沙箱里订阅 OpenCode SSE，每帧立刻打到 stdout（一行一帧，给 ACS execStreaming）。 */
     static String turnScript() {
         return """
-                import json, urllib.request, base64, os, sys, threading, time
+                import json, urllib.request, urllib.error, base64, os, sys, threading, time
                 root = os.getcwd()
                 t0 = time.time()
                 password = open(os.path.join(root, ".agentops-server-password"), encoding="utf-8").read().strip()
                 prompt = open(os.path.join(root, ".agentops-prompt.txt"), encoding="utf-8").read()
+                schema = None
+                schema_path = os.path.join(root, ".agentops-schema.json")
+                if os.path.exists(schema_path):
+                    schema_raw = open(schema_path, encoding="utf-8").read().strip()
+                    if schema_raw:
+                        try:
+                            schema = json.loads(schema_raw)
+                        except Exception:
+                            schema = None
+                if schema is not None:
+                    # 原生 format 不可用时的兜底：仍用 prompt 约束模型只输出 JSON
+                    prompt = prompt + chr(10) + "只输出符合这个 JSON Schema 的对象，不要输出其它文字：" + chr(10) + json.dumps(schema, ensure_ascii=False)
                 model_id = os.environ["OC_MODEL_ID"]
                 user_input_on = os.environ.get("OC_USER_INPUT") == "on"
                 auth = base64.b64encode(("opencode:" + password).encode()).decode()
@@ -1766,19 +1791,85 @@ public class OpenCodeAgentEngine {
                     "http://127.0.0.1:4096/api/event",
                     headers={"Authorization": "Basic " + auth},
                 )
+                native_cache = os.path.join(root, ".agentops-oc-native-format")
+
+                def native_format_supported():
+                    # 探测一次服务端是否支持 format: json_schema，结果按实例缓存
+                    if os.path.exists(native_cache):
+                        return open(native_cache, encoding="utf-8").read().strip() == "1"
+                    supported = False
+                    for path in ("/api/doc", "/doc", "/openapi.json"):
+                        try:
+                            probe = urllib.request.Request(
+                                "http://127.0.0.1:4096" + path,
+                                headers={"Authorization": "Basic " + auth},
+                            )
+                            with urllib.request.urlopen(probe, timeout=10) as response:
+                                body = response.read().decode("utf-8", "ignore")
+                            if "json_schema" in body:
+                                supported = True
+                                break
+                        except Exception:
+                            continue
+                    try:
+                        open(native_cache, "w", encoding="utf-8").write("1" if supported else "0")
+                    except Exception:
+                        pass
+                    return supported
+
+                def post_prompt(body):
+                    request = urllib.request.Request(
+                        "http://127.0.0.1:4096/api/session/" + session_id + "/prompt",
+                        data=json.dumps(body).encode(),
+                        method="POST",
+                        headers={"Authorization": "Basic " + auth, "Content-Type": "application/json"},
+                    )
+                    # urlopen 返回即拿到响应头；先打点，再 drain body，避免冷启动时把首事件统计拖后
+                    with urllib.request.urlopen(request, timeout=110) as response:
+                        mark("prompt_sent")
+                        raw = response.read()
+                    return json.loads(raw) if raw else {}
+
+                def structured_of(payload):
+                    # 上游 {info:{structured}}；定制镜像可能再包一层 data
+                    holders = [payload]
+                    if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                        holders.append(payload.get("data"))
+                    for holder in holders:
+                        if not isinstance(holder, dict):
+                            continue
+                        info = holder.get("info") if isinstance(holder.get("info"), dict) else holder
+                        if not isinstance(info, dict):
+                            continue
+                        err = info.get("error")
+                        if isinstance(err, dict) and err.get("name") == "StructuredOutputError":
+                            data = err.get("data") if isinstance(err.get("data"), dict) else {}
+                            return None, (data.get("message") or "StructuredOutputError")
+                        for key in ("structured", "structured_output"):
+                            if info.get(key) is not None:
+                                return info.get(key), None
+                    return None, None
+
                 def send():
                     try:
-                        data = json.dumps({"text": prompt}).encode()
-                        request = urllib.request.Request(
-                            "http://127.0.0.1:4096/api/session/" + session_id + "/prompt",
-                            data=data,
-                            method="POST",
-                            headers={"Authorization": "Basic " + auth, "Content-Type": "application/json"},
-                        )
-                        # urlopen 返回即拿到响应头；先打点，再 drain body，避免冷启动时把首事件统计拖后
-                        with urllib.request.urlopen(request, timeout=110) as response:
-                            mark("prompt_sent")
-                            response.read()
+                        use_native = schema is not None and native_format_supported()
+                        body = {"text": prompt}
+                        if use_native:
+                            body["format"] = {"type": "json_schema", "schema": schema, "retryCount": 2}
+                            mark("native_format_on")
+                        try:
+                            payload = post_prompt(body)
+                        except urllib.error.HTTPError as exc:
+                            if not use_native:
+                                raise
+                            # 服务端不认 format：退回 prompt 约束，行为与旧版一致
+                            mark("native_format_rejected status=" + str(exc.code))
+                            payload = post_prompt({"text": prompt})
+                        structured, err = structured_of(payload)
+                        if err:
+                            emit("F\\t" + json.dumps(err))
+                        elif structured is not None:
+                            emit("S\\t" + json.dumps(structured, ensure_ascii=False))
                     except Exception as exc:
                         emit("F\\t" + json.dumps(str(exc)))
                 with urllib.request.urlopen(event_req, timeout=110) as stream:
@@ -1930,8 +2021,8 @@ public class OpenCodeAgentEngine {
         return "'" + (value == null ? "" : value.replace("'", "'\\''")) + "'";
     }
 
-    private static String buildPrompt(AgentDTO.ConfigSnapshot snapshot, NormalizedInvokeContent content,
-                                      JsonNode schema, boolean thinkingOn) {
+    static String buildPrompt(AgentDTO.ConfigSnapshot snapshot, NormalizedInvokeContent content,
+                             boolean thinkingOn) {
         String system = snapshot == null || snapshot.getSystemPrompt() == null ? "" : snapshot.getSystemPrompt();
         String user = content.getText() == null ? "" : content.getText();
         StringBuilder prompt = new StringBuilder();
@@ -1941,13 +2032,19 @@ public class OpenCodeAgentEngine {
         if (!thinkingOn) {
             prompt.append("本次不要输出思考过程。\n");
         }
-        if (schema != null) {
-            prompt.append("只输出符合这个 JSON Schema 的对象，不要输出其它文字：\n")
-                    .append(schema)
-                    .append("\n");
-        }
         prompt.append(user);
         return prompt.toString();
+    }
+
+    /** 原生结构化输出（{@code format: json_schema}）返回的已校验对象。 */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> parseStructured(String rawJson) {
+        try {
+            return objectMapper.readValue(rawJson, Map.class);
+        } catch (Exception ex) {
+            log.warn("[opencode] structured payload parse failed: {}", ex.toString());
+            return null;
+        }
     }
 
     private Map<String, Object> parseJson(String text) {
