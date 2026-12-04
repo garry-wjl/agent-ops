@@ -18,9 +18,11 @@ import lombok.Getter;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 调试台 invoke 流式期间累积 AssistantSegment 与 AgentScope 原始 ContentBlock 列表的工具类。
@@ -51,6 +53,9 @@ public class SegmentAccumulator {
     /** toolCallId -> 开始时间戳(ms),用于 tool_result 到达时算 latency */
     private final Map<String, Long> toolStartedAt = new HashMap<>();
 
+    /** 已按增量累积过的 messageId（OpenCode 帧），用于跳过同 id 的最终快照，避免重复。 */
+    private final Set<String> chunkedMsgIds = new HashSet<>();
+
     /**
      * 喂入一个事件。
      * <p>chunk 帧(isLast=false)仅用于记录 tool_use 首次出现时间(便于后续算 latency);
@@ -58,23 +63,48 @@ public class SegmentAccumulator {
      */
     public void accept(Event event) {
         if (event == null) return;
+        Msg msg = event.getMessage();
+        boolean opencode = isOpencode(msg);
         if (!event.isLast()) {
-            if (event.getType() == EventType.REASONING && event.getMessage() != null) {
+            if (event.getType() == EventType.REASONING && msg != null) {
                 for (ContentBlock b : event.getMessage().getContent()) {
                     if (b instanceof ToolUseBlock t) {
                         toolStartedAt.putIfAbsent(t.getId(), System.currentTimeMillis());
+                        // OpenCode 增量帧即给出完整 tool_use；先落段，保证随后的 tool_result 能按 id 回填。
+                        // AgentScope 增量帧是 __fragment__ 占位，跳过，保持原有“只认 isLast 快照”的行为。
+                        if (opencode && t.getName() != null && !"__fragment__".equals(t.getName())) {
+                            appendToolUse(t);
+                            contentBlocks.add(t);
+                        }
+                    } else if (opencode && b instanceof ThinkingBlock tb) {
+                        appendThinking(tb.getThinking());
+                        contentBlocks.add(b);
+                    } else if (opencode && b instanceof TextBlock tx) {
+                        appendText(tx.getText());
+                        contentBlocks.add(b);
                     }
+                }
+                if (opencode && msg.getId() != null) {
+                    chunkedMsgIds.add(msg.getId());
                 }
             }
             return;
         }
         if (event.getType() == EventType.REASONING) {
-            handleReasoning(event.getMessage());
+            if (opencode && msg != null && msg.getId() != null && chunkedMsgIds.remove(msg.getId())) {
+                return;
+            }
+            handleReasoning(msg);
         } else if (event.getType() == EventType.TOOL_RESULT) {
-            handleToolResult(event.getMessage());
+            handleToolResult(msg);
         }
         // AGENT_RESULT / SUMMARY / HINT:不再追加 —— AGENT_RESULT 等价于 REASONING 末尾 text 总和,
         // 与 FE useInvokeStream 协议一致(在 case 分支里跳过)
+    }
+
+    private static boolean isOpencode(Msg msg) {
+        return msg != null && msg.getMetadata() != null
+                && "opencode".equals(String.valueOf(msg.getMetadata().get("agentops.engine")));
     }
 
     /** 从累积的 tool_use 段派生 StepChain(保留旧字段持久化,FE 老降级路径可用) */
