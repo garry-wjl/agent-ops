@@ -10,7 +10,9 @@ import ink.garry.rd.agent.ws.application.agentrunner.NormalizedInvokeContent;
 import ink.garry.rd.agent.ws.application.agentrunner.hitl.RequestUserInputTool;
 import ink.garry.rd.agent.ws.application.agentrunner.hitl.UserInputHitlService;
 import ink.garry.rd.agent.ws.application.agentrunner.sandbox.HeaderEnvInjector;
+import ink.garry.rd.agent.ws.application.sandbox.SandboxQueryService;
 import ink.garry.rd.agent.ws.application.skill.SkillQueryService;
+import ink.garry.rd.agent.ws.client.sandbox.dto.SandboxDetailDTO;
 import ink.garry.rd.agent.ws.application.tool.ToolQueryService;
 import ink.garry.rd.agent.ws.application.tool.factory.ToolRunnerFactory;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
@@ -102,6 +104,8 @@ public class OpenCodeAgentEngine {
     @Resource
     private SandboxProperties sandboxProperties;
     @Resource
+    private SandboxQueryService sandboxQueryService;
+    @Resource
     private RedissonClient redissonClient;
     @Resource
     private SkillQueryService skillQueryService;
@@ -181,7 +185,7 @@ public class OpenCodeAgentEngine {
             Map<String, String> env = new LinkedHashMap<>();
             env.put("OPENCODE_THINKING", "off");
             mergeRuntimeEnv(sessionNum, agent.getConfigSnapshot(), env);
-            String instanceId = ensureSandbox(sessionNum, env, credential, timing);
+            String instanceId = ensureSandbox(sessionNum, agent.getConfigSnapshot(), env, credential, timing);
             String root = sandboxProperties.resolveWorkspaceRoot();
             // 空 prompt 占位；真正预热由 maybeWarmProvider 独立 session 完成
             prepareWorkspace(instanceId, sessionNum, root, workspaceNum, agent.getConfigSnapshot(),
@@ -266,7 +270,7 @@ public class OpenCodeAgentEngine {
         String instanceId = null;
         try {
             awaitPrefetchWarmup(sessionNum, timing);
-            instanceId = ensureSandbox(sessionNum, env, credential, timing);
+            instanceId = ensureSandbox(sessionNum, snapshot, env, credential, timing);
             String root = sandboxProperties.resolveWorkspaceRoot();
             String prompt = buildPrompt(snapshot, content, schema, thinkingOn);
             prepareWorkspace(instanceId, sessionNum, root, workspaceNum, snapshot, credential, prompt, env,
@@ -631,7 +635,7 @@ public class OpenCodeAgentEngine {
         }
     }
 
-    private String ensureSandbox(String sessionNum, Map<String, String> env,
+    private String ensureSandbox(String sessionNum, AgentDTO.ConfigSnapshot snapshot, Map<String, String> env,
                                  ModelCredential credential, TimingCtx timing) {
         RBucket<String> bucket = redissonClient.getBucket(SANDBOX_KEY + sessionNum);
         String existing = bucket.get();
@@ -639,25 +643,82 @@ public class OpenCodeAgentEngine {
             timing.phase("sandbox_reused id=" + existing);
             return existing;
         }
-        // 优先取按模型预热好的池实例，首问可跳过 provider 冷启动。
-        // 勿在此写 WARMED_KEY：池热 ≠ 本会话工作区已 prepared，否则 awaitPrefetch 会误放行。
-        String pooled = poolWarmupService.tryAcquire(credential);
-        if (pooled != null) {
-            bucket.set(pooled, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
-            timing.phase("sandbox_from_warm_pool id=" + pooled);
-            return pooled;
+        // Agent 选定非默认规格时，通过 E2B create metadata 原地调整（ACS InplaceUpdate）；
+        // 温池按固定规格保温，命中非默认规格时跳过温池，直接领取并原地改规格。
+        TargetSpec target = resolveTargetSpec(snapshot);
+        if (target == null) {
+            // 优先取按模型预热好的池实例，首问可跳过 provider 冷启动。
+            // 勿在此写 WARMED_KEY：池热 ≠ 本会话工作区已 prepared，否则 awaitPrefetch 会误放行。
+            String pooled = poolWarmupService.tryAcquire(credential);
+            if (pooled != null) {
+                bucket.set(pooled, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
+                timing.phase("sandbox_from_warm_pool id=" + pooled);
+                return pooled;
+            }
         }
         try {
             long t = System.currentTimeMillis();
             String created = sandboxContainerGateway.createWithTemplate(
-                    new BigDecimal("0.5"), 1024, (int) sandboxProperties.getTtlMinutes(),
+                    target == null ? null : target.cpu(), target == null ? 0 : target.memoryMb(),
+                    (int) sandboxProperties.getTtlMinutes(),
                     null, env, sandboxProperties.getOpencodeTemplate());
             bucket.set(created, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
-            timing.phase("sandbox_created id=" + created + " costMs=" + (System.currentTimeMillis() - t));
+            timing.phase("sandbox_created id=" + created + " costMs=" + (System.currentTimeMillis() - t)
+                    + (target == null ? "" : " spec=" + target.cpu().toPlainString() + "C/" + target.memoryMb() + "MB"));
+            return created;
+        } catch (RuntimeException ex) {
+            if (target != null) {
+                log.warn("[opencode] create with spec={}C/{}MB failed, fallback default: {}",
+                        target.cpu().toPlainString(), target.memoryMb(), ex.getMessage());
+                return createDefaultSandbox(bucket, env);
+            }
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "会话工作目录不可用");
+        }
+    }
+
+    /** 规格调整失败时的降级：按模板默认规格创建，保证会话可用。 */
+    private String createDefaultSandbox(RBucket<String> bucket, Map<String, String> env) {
+        try {
+            String created = sandboxContainerGateway.createWithTemplate(
+                    null, 0, (int) sandboxProperties.getTtlMinutes(),
+                    null, env, sandboxProperties.getOpencodeTemplate());
+            bucket.set(created, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
             return created;
         } catch (RuntimeException ex) {
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "会话工作目录不可用");
         }
+    }
+
+    /**
+     * 解析 Agent 绑定沙箱的规格；无绑定、未配置或等于模板默认（0.5C/1Gi）时返回 null。
+     */
+    private TargetSpec resolveTargetSpec(AgentDTO.ConfigSnapshot snapshot) {
+        if (snapshot == null || StrUtil.isBlank(snapshot.getSandboxRef())) {
+            return null;
+        }
+        try {
+            SandboxDetailDTO detail = sandboxQueryService.getDetail(snapshot.getSandboxRef());
+            if (detail == null || detail.getSandbox() == null) {
+                return null;
+            }
+            BigDecimal cpu = detail.getSandbox().getCpu();
+            Integer memoryMb = detail.getSandbox().getMemoryMb();
+            if (cpu == null || memoryMb == null || memoryMb <= 0) {
+                return null;
+            }
+            if (cpu.compareTo(new BigDecimal("0.5")) == 0 && memoryMb == 1024) {
+                return null;
+            }
+            return new TargetSpec(cpu, memoryMb);
+        } catch (Exception ex) {
+            log.warn("[opencode] resolve target spec failed ref={}: {}",
+                    snapshot.getSandboxRef(), ex.getMessage());
+            return null;
+        }
+    }
+
+    /** 目标规格：CPU 核数 / 内存 MB。 */
+    private record TargetSpec(BigDecimal cpu, int memoryMb) {
     }
 
     /**

@@ -176,6 +176,23 @@ class AcsE2bSandboxClientTest {
         assertTrue(body != null && !body.contains("envVars"), body);
     }
 
+    @Test
+    void createPostsInplaceResourceMetadata() {
+        client.create(new BigDecimal("1"), 2048, 10, Map.of(), "opencode", null);
+        String body = lastCreateBody.get();
+        assertTrue(body != null && body.contains("\"e2b.agents.kruise.io/cpu-request\":\"1\""), body);
+        assertTrue(body.contains("\"e2b.agents.kruise.io/cpu-limit\":\"1\""), body);
+        assertTrue(body.contains("\"e2b.agents.kruise.io/memory-request\":\"2048Mi\""), body);
+        assertTrue(body.contains("\"e2b.agents.kruise.io/memory-limit\":\"2048Mi\""), body);
+    }
+
+    @Test
+    void createOmitsResourceMetadataWhenNoSpec() {
+        client.create(null, 0, 10, Map.of(), "opencode", null);
+        String body = lastCreateBody.get();
+        assertTrue(body != null && !body.contains("cpu-request"), body);
+    }
+
     private static void inject(Object target, String field, Object value) throws Exception {
         var f = target.getClass().getDeclaredField(field);
         f.setAccessible(true);
