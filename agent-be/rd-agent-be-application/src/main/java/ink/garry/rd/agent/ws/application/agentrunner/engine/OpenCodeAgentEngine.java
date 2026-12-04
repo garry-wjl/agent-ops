@@ -74,13 +74,15 @@ public class OpenCodeAgentEngine {
     /** 会话工作区落盘互斥：prefetch / invoke 不得并发写 bundle。 */
     private static final String PREPARE_LOCK_KEY = "opencode:prepare-lock:";
     /** 打包脚本版本；改 turn/serve/warmup 脚本时递增，迫使重新落盘。 */
-    static final String WORKSPACE_SCRIPT_VERSION = "v11-config-fill";
+    static final String WORKSPACE_SCRIPT_VERSION = "v12-sandbox-env";
     private static final long PREPARE_LOCK_WAIT_SECONDS = 60L;
     private static final long PREPARE_LOCK_LEASE_SECONDS = 180L;
     static final String BUNDLE_FILE = ".agentops-bundle.json";
     /** OpenCode 读取的模型密钥文件，不出现在执行命令里。 */
     static final String MODEL_KEY_FILE = ".agentops-model-key";
     static final String SERVER_PASSWORD_FILE = ".agentops-server-password";
+    /** 会话级环境变量文件：serve 启动时 source，使常驻进程及其子进程继承。 */
+    static final String ENV_FILE = ".agentops-env";
     static final String FC_TOOLS_FILE = ".agentops-fc-tools.json";
     static final String FC_MCP_SCRIPT = ".agentops-fc-mcp.py";
     static final String PROVIDER_ID = "agentops";
@@ -700,6 +702,11 @@ public class OpenCodeAgentEngine {
         files.put(".agentops-prompt.txt", prompt == null ? "" : prompt);
         if (!reuseStatic) {
             files.putAll(buildStaticWorkspaceFiles(workspaceNum, snapshot, credential, sessionNum));
+            // 会话 env 落盘：serve 启动时 source，常驻进程及子进程可继承
+            String envFile = HeaderEnvInjector.renderEnvFile(env);
+            if (!envFile.isEmpty()) {
+                files.put(ENV_FILE, envFile);
+            }
         }
         applyWorkspaceFiles(instanceId, sessionNum, env, root, files, !reuseStatic, timing);
         if (!reuseStatic) {
@@ -1315,18 +1322,47 @@ public class OpenCodeAgentEngine {
                 #!/bin/bash
                 pass=$(cat .agentops-server-password)
                 echo SERVE_BEGIN
-                if curl -sf -m 1 -u "opencode:${pass}" http://127.0.0.1:4096/api/session?limit=1 >/dev/null; then
-                  echo SERVE_REUSED
-                  exit 0
+                # 会话 env：先落 shell 初始化，供 agent 派生的登录/交互 shell 继承
+                if [ -f .agentops-env ]; then
+                  if mkdir -p /etc/profile.d 2>/dev/null && cp .agentops-env /etc/profile.d/agentops-env.sh 2>/dev/null; then
+                    ENVSH=/etc/profile.d/agentops-env.sh
+                  else
+                    ENVSH="$PWD/.agentops-env"
+                  fi
+                  for f in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.bash_profile"; do
+                    [ -e "$f" ] || : > "$f" 2>/dev/null || continue
+                    grep -q 'agentops-env' "$f" 2>/dev/null || { echo "" >> "$f"; echo "[ -f $ENVSH ] && . $ENVSH" >> "$f"; }
+                  done
                 fi
-                echo SERVE_SPAWN
-                if [ -f .opencode-serve.pid ]; then
-                  kill "$(cat .opencode-serve.pid)" >/dev/null 2>&1 || true
+                fp=$( [ -f .agentops-env ] && sha256sum .agentops-env 2>/dev/null )
+                prev=$( [ -f .agentops-env.sha ] && cat .agentops-env.sha 2>/dev/null )
+                is_up() { curl -sf -m 1 -u "opencode:${pass}" http://127.0.0.1:4096/api/session?limit=1 >/dev/null 2>&1; }
+                if is_up; then
+                  if [ -n "$fp" ] && [ "$fp" = "$prev" ]; then
+                    echo SERVE_REUSED
+                    exit 0
+                  fi
+                  pid1=$(cat /proc/1/comm 2>/dev/null)
+                  if [ "$pid1" = "opencode" ]; then
+                    # 模板预启动的 serve 是 PID1，杀掉会终止沙箱；不改进程 env，靠 shell 初始化兜底
+                    echo SERVE_ENV_SHELL_ONLY
+                    [ -n "$fp" ] && echo "$fp" > .agentops-env.sha
+                    exit 0
+                  fi
+                  echo SERVE_RESTART
+                  if [ -f .opencode-serve.pid ]; then
+                    kill "$(cat .opencode-serve.pid)" >/dev/null 2>&1 || true
+                  fi
+                  for i in 1 2 3 4 5 6 7 8 9 10; do is_up || break; sleep 0.2; done
+                else
+                  echo SERVE_SPAWN
                 fi
+                if [ -f .agentops-env ]; then set -a; . ./.agentops-env; set +a; fi
                 OPENCODE_SERVER_PASSWORD="${pass}" nohup opencode serve --hostname 127.0.0.1 --port 4096 > .opencode-serve.log 2>&1 &
                 echo $! > .opencode-serve.pid
                 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-                  if curl -sf -m 1 -u "opencode:${pass}" http://127.0.0.1:4096/api/session?limit=1 >/dev/null; then
+                  if is_up; then
+                    [ -n "$fp" ] && echo "$fp" > .agentops-env.sha
                     echo SERVE_READY attempt=$i
                     exit 0
                   fi
