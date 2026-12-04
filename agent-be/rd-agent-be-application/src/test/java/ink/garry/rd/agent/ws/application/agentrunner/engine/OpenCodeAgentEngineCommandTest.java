@@ -1,6 +1,7 @@
 package ink.garry.rd.agent.ws.application.agentrunner.engine;
 
 import ink.garry.rd.agent.ws.application.agentrunner.AgentInvokeFrame;
+import ink.garry.rd.agent.ws.application.agentrunner.NormalizedInvokeContent;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
 import ink.garry.rd.agent.ws.infra.model.gateway.ModelCredential;
 import io.agentscope.core.message.TextBlock;
@@ -79,7 +80,41 @@ class OpenCodeAgentEngineCommandTest {
 
     @Test
     void workspaceScriptVersion_bumpedForConfigFill() {
-        assertEquals("v14-session-tool-events", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
+        assertEquals("v15-native-structured-output", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
+    }
+
+    @Test
+    void turnScript_usesNativeStructuredOutputWithPromptFallback() {
+        String script = OpenCodeAgentEngine.turnScript();
+
+        // 原生 format：json_schema + 校验重试
+        assertTrue(script.contains("json_schema"), script);
+        assertTrue(script.contains("retryCount"), script);
+        assertTrue(script.contains("native_format_supported"), script);
+        assertTrue(script.contains(".agentops-schema.json"), script);
+        assertTrue(script.contains("StructuredOutputError"), script);
+        assertTrue(script.contains("structured_output"), script);
+        assertTrue(script.contains("emit(\"S\\t\""), script);
+        // 服务端不认 format 时退回 prompt 约束，行为与旧版一致
+        assertTrue(script.contains("native_format_rejected"), script);
+        assertTrue(script.contains("只输出符合这个 JSON Schema 的对象"), script);
+    }
+
+    @Test
+    void buildPrompt_doesNotInjectSchemaText() {
+        AgentDTO.ConfigSnapshot snapshot = AgentDTO.ConfigSnapshot.builder()
+                .systemPrompt("你是助手")
+                .build();
+        NormalizedInvokeContent content = NormalizedInvokeContent.builder()
+                .text("你好")
+                .attachments(List.of())
+                .build();
+
+        String prompt = OpenCodeAgentEngine.buildPrompt(snapshot, content, true);
+
+        assertTrue(prompt.contains("你是助手"));
+        assertTrue(prompt.contains("你好"));
+        assertFalse(prompt.contains("JSON Schema"));
     }
 
     @Test
