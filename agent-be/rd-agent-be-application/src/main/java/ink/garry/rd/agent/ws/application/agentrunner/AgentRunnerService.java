@@ -229,11 +229,13 @@ public class AgentRunnerService {
                                              Map<String, Object> context) {
         String runId = "RUN" + IdUtil.getSnowflakeNextIdStr();
         AtomicReference<StructuredInvokeVO> sink = new AtomicReference<>();
+        boolean finished = false;
         try {
             runAgentFrames(agentNum, content, sessionNum, operatorId, targetVersion, origin, context,
                     runId, sink)
                     .timeout(runTimeout)
                     .blockLast();
+            finished = true;
         } catch (RuntimeException ex) {
             BusinessException business = findCause(ex, BusinessException.class);
             if (business != null) {
@@ -243,6 +245,11 @@ public class AgentRunnerService {
                 throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "结构化输出超过运行时限");
             }
             throw ex;
+        } finally {
+            // 流上的 doFinally 在下游 onComplete 之后才执行，blockLast 返回时可能还没收尾；
+            // 同步接口在这里确定性收尾，避免紧接着的下一次调用仍读到 running_run 被判忙
+            eventStore.complete(runId, finished && sink.get() != null
+                    ? AgentRunStatus.DONE : AgentRunStatus.FAILED);
         }
         StructuredInvokeVO vo = sink.get();
         if (vo == null) {
@@ -328,10 +335,15 @@ public class AgentRunnerService {
             sessionCommandService.appendUserMessage(
                     sessionNum, persist.contentText(), persist.inputType(), sessionNum, trackedRunId, operatorId);
             if (isOpenCode(loadedAgent)) {
-                return rememberAssistant(
+                Flux<AgentInvokeFrame> openCodeFrames = rememberAssistant(
                         openCodeAgentEngine.run(loadedAgent, content, sessionNum, operatorId, workspaceNum,
                                 trackedRunId, schema, sink),
                         sessionNum, trackedRunId, operatorId);
+                if (!trackRun) {
+                    return openCodeFrames;
+                }
+                // OpenCode 不走 startAgentFrames，必须自己收尾 run；否则会话会一直被判忙直到 TTL
+                return openCodeFrames.doFinally(sig -> completeTrackedRun(eventStore, trackedRunId, sink, sig));
             }
             Agent agent = agentRunnerFactory.build(
                     agentNum, sessionNum, targetVersion, vars, content.hasAttachments());
@@ -399,10 +411,7 @@ public class AgentRunnerService {
                     // 否则 GracefulShutdownManager 会把它留到进程重启。
                     HarnessAgentReleaser.releaseAsync(agent);
                     if (trackRun) {
-                        AgentRunStatus status = sig == SignalType.ON_COMPLETE && sink.get() != null
-                                ? AgentRunStatus.DONE
-                                : AgentRunStatus.FAILED;
-                        eventStore.complete(finalRunId, status);
+                        completeTrackedRun(eventStore, finalRunId, sink, sig);
                     }
                 })
                 .publish(shared -> Flux.merge(
@@ -523,6 +532,20 @@ public class AgentRunnerService {
                         })
                 .subscribeOn(Schedulers.boundedElastic())
                 .thenMany(Flux.empty()));
+    }
+
+    /**
+     * 结构化调用收尾：只有正常完成且拿到结构化结果才算成功；报错、取消、超时或没有结果都记失败。
+     *
+     * @param eventStore run 事件存储
+     * @param runId      本轮 run 编号
+     * @param sink       结构化结果
+     * @param signal     流结束信号
+     */
+    static void completeTrackedRun(AgentRunEventStore eventStore, String runId,
+                                   AtomicReference<StructuredInvokeVO> sink, SignalType signal) {
+        eventStore.complete(runId, signal == SignalType.ON_COMPLETE && sink != null && sink.get() != null
+                ? AgentRunStatus.DONE : AgentRunStatus.FAILED);
     }
 
     private static StructuredInvokeVO.Usage toUsage(TurnTokenUsage usage) {
