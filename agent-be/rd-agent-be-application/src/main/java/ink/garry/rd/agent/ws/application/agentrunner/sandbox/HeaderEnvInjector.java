@@ -96,6 +96,33 @@ public final class HeaderEnvInjector {
         return sb.append(command).toString();
     }
 
+    /**
+     * 渲染为可被 shell `source` 的 env 文件内容（每行 {@code export KEY='val'}）。
+     * <p>持久化到沙箱工作区 {@code .agentops-env}，供 serve 启动时 source，
+     * 使常驻 serve 及其派生子进程继承；非法 env 名跳过。
+     *
+     * @param env 环境变量（可空）
+     * @return 文件内容；空 env 返回空串
+     */
+    public static String renderEnvFile(Map<String, String> env) {
+        if (env == null || env.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : env.entrySet()) {
+            String key = e.getKey();
+            if (StrUtil.isBlank(key) || !ENV_NAME.matcher(key).matches()) {
+                continue;
+            }
+            sb.append("export ")
+                    .append(key)
+                    .append('=')
+                    .append(shellSingleQuote(e.getValue()))
+                    .append('\n');
+        }
+        return sb.toString();
+    }
+
     private static Map<String, String> indexByLowerName(Map<String, String> headers) {
         Map<String, String> lower = new LinkedHashMap<>();
         for (Map.Entry<String, String> e : headers.entrySet()) {

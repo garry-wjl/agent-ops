@@ -10,7 +10,9 @@ import ink.garry.rd.agent.ws.application.agentrunner.NormalizedInvokeContent;
 import ink.garry.rd.agent.ws.application.agentrunner.hitl.RequestUserInputTool;
 import ink.garry.rd.agent.ws.application.agentrunner.hitl.UserInputHitlService;
 import ink.garry.rd.agent.ws.application.agentrunner.sandbox.HeaderEnvInjector;
+import ink.garry.rd.agent.ws.application.sandbox.SandboxQueryService;
 import ink.garry.rd.agent.ws.application.skill.SkillQueryService;
+import ink.garry.rd.agent.ws.client.sandbox.dto.SandboxDetailDTO;
 import ink.garry.rd.agent.ws.application.tool.ToolQueryService;
 import ink.garry.rd.agent.ws.application.tool.factory.ToolRunnerFactory;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
@@ -74,13 +76,15 @@ public class OpenCodeAgentEngine {
     /** 会话工作区落盘互斥：prefetch / invoke 不得并发写 bundle。 */
     private static final String PREPARE_LOCK_KEY = "opencode:prepare-lock:";
     /** 打包脚本版本；改 turn/serve/warmup 脚本时递增，迫使重新落盘。 */
-    static final String WORKSPACE_SCRIPT_VERSION = "v11-config-fill";
+    static final String WORKSPACE_SCRIPT_VERSION = "v12-sandbox-env";
     private static final long PREPARE_LOCK_WAIT_SECONDS = 60L;
     private static final long PREPARE_LOCK_LEASE_SECONDS = 180L;
     static final String BUNDLE_FILE = ".agentops-bundle.json";
     /** OpenCode 读取的模型密钥文件，不出现在执行命令里。 */
     static final String MODEL_KEY_FILE = ".agentops-model-key";
     static final String SERVER_PASSWORD_FILE = ".agentops-server-password";
+    /** 会话级环境变量文件：serve 启动时 source，使常驻进程及其子进程继承。 */
+    static final String ENV_FILE = ".agentops-env";
     static final String FC_TOOLS_FILE = ".agentops-fc-tools.json";
     static final String FC_MCP_SCRIPT = ".agentops-fc-mcp.py";
     static final String PROVIDER_ID = "agentops";
@@ -99,6 +103,8 @@ public class OpenCodeAgentEngine {
     private OpenSandboxExecBridge execBridge;
     @Resource
     private SandboxProperties sandboxProperties;
+    @Resource
+    private SandboxQueryService sandboxQueryService;
     @Resource
     private RedissonClient redissonClient;
     @Resource
@@ -179,7 +185,7 @@ public class OpenCodeAgentEngine {
             Map<String, String> env = new LinkedHashMap<>();
             env.put("OPENCODE_THINKING", "off");
             mergeRuntimeEnv(sessionNum, agent.getConfigSnapshot(), env);
-            String instanceId = ensureSandbox(sessionNum, env, credential, timing);
+            String instanceId = ensureSandbox(sessionNum, agent.getConfigSnapshot(), env, credential, timing);
             String root = sandboxProperties.resolveWorkspaceRoot();
             // 空 prompt 占位；真正预热由 maybeWarmProvider 独立 session 完成
             prepareWorkspace(instanceId, sessionNum, root, workspaceNum, agent.getConfigSnapshot(),
@@ -264,7 +270,7 @@ public class OpenCodeAgentEngine {
         String instanceId = null;
         try {
             awaitPrefetchWarmup(sessionNum, timing);
-            instanceId = ensureSandbox(sessionNum, env, credential, timing);
+            instanceId = ensureSandbox(sessionNum, snapshot, env, credential, timing);
             String root = sandboxProperties.resolveWorkspaceRoot();
             String prompt = buildPrompt(snapshot, content, schema, thinkingOn);
             prepareWorkspace(instanceId, sessionNum, root, workspaceNum, snapshot, credential, prompt, env,
@@ -629,7 +635,7 @@ public class OpenCodeAgentEngine {
         }
     }
 
-    private String ensureSandbox(String sessionNum, Map<String, String> env,
+    private String ensureSandbox(String sessionNum, AgentDTO.ConfigSnapshot snapshot, Map<String, String> env,
                                  ModelCredential credential, TimingCtx timing) {
         RBucket<String> bucket = redissonClient.getBucket(SANDBOX_KEY + sessionNum);
         String existing = bucket.get();
@@ -637,25 +643,82 @@ public class OpenCodeAgentEngine {
             timing.phase("sandbox_reused id=" + existing);
             return existing;
         }
-        // 优先取按模型预热好的池实例，首问可跳过 provider 冷启动。
-        // 勿在此写 WARMED_KEY：池热 ≠ 本会话工作区已 prepared，否则 awaitPrefetch 会误放行。
-        String pooled = poolWarmupService.tryAcquire(credential);
-        if (pooled != null) {
-            bucket.set(pooled, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
-            timing.phase("sandbox_from_warm_pool id=" + pooled);
-            return pooled;
+        // Agent 选定非默认规格时，通过 E2B create metadata 原地调整（ACS InplaceUpdate）；
+        // 温池按固定规格保温，命中非默认规格时跳过温池，直接领取并原地改规格。
+        TargetSpec target = resolveTargetSpec(snapshot);
+        if (target == null) {
+            // 优先取按模型预热好的池实例，首问可跳过 provider 冷启动。
+            // 勿在此写 WARMED_KEY：池热 ≠ 本会话工作区已 prepared，否则 awaitPrefetch 会误放行。
+            String pooled = poolWarmupService.tryAcquire(credential);
+            if (pooled != null) {
+                bucket.set(pooled, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
+                timing.phase("sandbox_from_warm_pool id=" + pooled);
+                return pooled;
+            }
         }
         try {
             long t = System.currentTimeMillis();
             String created = sandboxContainerGateway.createWithTemplate(
-                    new BigDecimal("0.5"), 1024, (int) sandboxProperties.getTtlMinutes(),
+                    target == null ? null : target.cpu(), target == null ? 0 : target.memoryMb(),
+                    (int) sandboxProperties.getTtlMinutes(),
                     null, env, sandboxProperties.getOpencodeTemplate());
             bucket.set(created, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
-            timing.phase("sandbox_created id=" + created + " costMs=" + (System.currentTimeMillis() - t));
+            timing.phase("sandbox_created id=" + created + " costMs=" + (System.currentTimeMillis() - t)
+                    + (target == null ? "" : " spec=" + target.cpu().toPlainString() + "C/" + target.memoryMb() + "MB"));
+            return created;
+        } catch (RuntimeException ex) {
+            if (target != null) {
+                log.warn("[opencode] create with spec={}C/{}MB failed, fallback default: {}",
+                        target.cpu().toPlainString(), target.memoryMb(), ex.getMessage());
+                return createDefaultSandbox(bucket, env);
+            }
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "会话工作目录不可用");
+        }
+    }
+
+    /** 规格调整失败时的降级：按模板默认规格创建，保证会话可用。 */
+    private String createDefaultSandbox(RBucket<String> bucket, Map<String, String> env) {
+        try {
+            String created = sandboxContainerGateway.createWithTemplate(
+                    null, 0, (int) sandboxProperties.getTtlMinutes(),
+                    null, env, sandboxProperties.getOpencodeTemplate());
+            bucket.set(created, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
             return created;
         } catch (RuntimeException ex) {
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "会话工作目录不可用");
         }
+    }
+
+    /**
+     * 解析 Agent 绑定沙箱的规格；无绑定、未配置或等于模板默认（0.5C/1Gi）时返回 null。
+     */
+    private TargetSpec resolveTargetSpec(AgentDTO.ConfigSnapshot snapshot) {
+        if (snapshot == null || StrUtil.isBlank(snapshot.getSandboxRef())) {
+            return null;
+        }
+        try {
+            SandboxDetailDTO detail = sandboxQueryService.getDetail(snapshot.getSandboxRef());
+            if (detail == null || detail.getSandbox() == null) {
+                return null;
+            }
+            BigDecimal cpu = detail.getSandbox().getCpu();
+            Integer memoryMb = detail.getSandbox().getMemoryMb();
+            if (cpu == null || memoryMb == null || memoryMb <= 0) {
+                return null;
+            }
+            if (cpu.compareTo(new BigDecimal("0.5")) == 0 && memoryMb == 1024) {
+                return null;
+            }
+            return new TargetSpec(cpu, memoryMb);
+        } catch (Exception ex) {
+            log.warn("[opencode] resolve target spec failed ref={}: {}",
+                    snapshot.getSandboxRef(), ex.getMessage());
+            return null;
+        }
+    }
+
+    /** 目标规格：CPU 核数 / 内存 MB。 */
+    private record TargetSpec(BigDecimal cpu, int memoryMb) {
     }
 
     /**
@@ -700,6 +763,11 @@ public class OpenCodeAgentEngine {
         files.put(".agentops-prompt.txt", prompt == null ? "" : prompt);
         if (!reuseStatic) {
             files.putAll(buildStaticWorkspaceFiles(workspaceNum, snapshot, credential, sessionNum));
+            // 会话 env 落盘：serve 启动时 source，常驻进程及子进程可继承
+            String envFile = HeaderEnvInjector.renderEnvFile(env);
+            if (!envFile.isEmpty()) {
+                files.put(ENV_FILE, envFile);
+            }
         }
         applyWorkspaceFiles(instanceId, sessionNum, env, root, files, !reuseStatic, timing);
         if (!reuseStatic) {
@@ -1315,18 +1383,47 @@ public class OpenCodeAgentEngine {
                 #!/bin/bash
                 pass=$(cat .agentops-server-password)
                 echo SERVE_BEGIN
-                if curl -sf -m 1 -u "opencode:${pass}" http://127.0.0.1:4096/api/session?limit=1 >/dev/null; then
-                  echo SERVE_REUSED
-                  exit 0
+                # 会话 env：先落 shell 初始化，供 agent 派生的登录/交互 shell 继承
+                if [ -f .agentops-env ]; then
+                  if mkdir -p /etc/profile.d 2>/dev/null && cp .agentops-env /etc/profile.d/agentops-env.sh 2>/dev/null; then
+                    ENVSH=/etc/profile.d/agentops-env.sh
+                  else
+                    ENVSH="$PWD/.agentops-env"
+                  fi
+                  for f in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.bash_profile"; do
+                    [ -e "$f" ] || : > "$f" 2>/dev/null || continue
+                    grep -q 'agentops-env' "$f" 2>/dev/null || { echo "" >> "$f"; echo "[ -f $ENVSH ] && . $ENVSH" >> "$f"; }
+                  done
                 fi
-                echo SERVE_SPAWN
-                if [ -f .opencode-serve.pid ]; then
-                  kill "$(cat .opencode-serve.pid)" >/dev/null 2>&1 || true
+                fp=$( [ -f .agentops-env ] && sha256sum .agentops-env 2>/dev/null )
+                prev=$( [ -f .agentops-env.sha ] && cat .agentops-env.sha 2>/dev/null )
+                is_up() { curl -sf -m 1 -u "opencode:${pass}" http://127.0.0.1:4096/api/session?limit=1 >/dev/null 2>&1; }
+                if is_up; then
+                  if [ -n "$fp" ] && [ "$fp" = "$prev" ]; then
+                    echo SERVE_REUSED
+                    exit 0
+                  fi
+                  pid1=$(cat /proc/1/comm 2>/dev/null)
+                  if [ "$pid1" = "opencode" ]; then
+                    # 模板预启动的 serve 是 PID1，杀掉会终止沙箱；不改进程 env，靠 shell 初始化兜底
+                    echo SERVE_ENV_SHELL_ONLY
+                    [ -n "$fp" ] && echo "$fp" > .agentops-env.sha
+                    exit 0
+                  fi
+                  echo SERVE_RESTART
+                  if [ -f .opencode-serve.pid ]; then
+                    kill "$(cat .opencode-serve.pid)" >/dev/null 2>&1 || true
+                  fi
+                  for i in 1 2 3 4 5 6 7 8 9 10; do is_up || break; sleep 0.2; done
+                else
+                  echo SERVE_SPAWN
                 fi
+                if [ -f .agentops-env ]; then set -a; . ./.agentops-env; set +a; fi
                 OPENCODE_SERVER_PASSWORD="${pass}" nohup opencode serve --hostname 127.0.0.1 --port 4096 > .opencode-serve.log 2>&1 &
                 echo $! > .opencode-serve.pid
                 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-                  if curl -sf -m 1 -u "opencode:${pass}" http://127.0.0.1:4096/api/session?limit=1 >/dev/null; then
+                  if is_up; then
+                    [ -n "$fp" ] && echo "$fp" > .agentops-env.sha
                     echo SERVE_READY attempt=$i
                     exit 0
                   fi

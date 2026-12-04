@@ -88,11 +88,26 @@ public class AcsE2bSandboxClient {
             if (env != null && !env.isEmpty()) {
                 bodyNode.set("envVars", objectMapper.valueToTree(env));
             }
+            var metadata = objectMapper.createObjectNode();
+            boolean hasMetadata = false;
             if (shouldMountSession(templateId, workspaceSubPath)) {
-                var metadata = objectMapper.createObjectNode();
                 metadata.put("e2b.agents.kruise.io/csi-volume-config",
                         mountConfig(properties.getOss().getPvcClaimName(),
                                 properties.resolveWorkspaceRoot(), workspaceSubPath));
+                hasMetadata = true;
+            }
+            // 通过 E2B metadata 触发原地规格调整（ACS InplaceUpdate），不直接操作 K8s。
+            // 键前缀固定为 e2b.agents.kruise.io/，值为 K8s quantity（CPU 如 1 / 0.5，内存如 2048Mi）。
+            if (cpu != null && cpu.signum() > 0 && memoryMb > 0) {
+                String cpuQuantity = cpu.stripTrailingZeros().toPlainString();
+                String memoryQuantity = memoryMb + "Mi";
+                metadata.put("e2b.agents.kruise.io/cpu-request", cpuQuantity);
+                metadata.put("e2b.agents.kruise.io/cpu-limit", cpuQuantity);
+                metadata.put("e2b.agents.kruise.io/memory-request", memoryQuantity);
+                metadata.put("e2b.agents.kruise.io/memory-limit", memoryQuantity);
+                hasMetadata = true;
+            }
+            if (hasMetadata) {
                 bodyNode.set("metadata", metadata);
             }
             String body = bodyNode.toString();

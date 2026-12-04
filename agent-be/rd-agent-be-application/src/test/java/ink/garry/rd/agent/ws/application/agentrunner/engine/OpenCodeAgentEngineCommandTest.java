@@ -37,6 +37,17 @@ class OpenCodeAgentEngineCommandTest {
     }
 
     @Test
+    void serveScript_sourcesSessionEnvAndGuardsPid1() {
+        String s = OpenCodeAgentEngine.serveScript();
+        assertTrue(s.contains(".agentops-env"));
+        assertTrue(s.contains("set -a; . ./.agentops-env; set +a"));
+        assertTrue(s.contains("/etc/profile.d/agentops-env.sh"));
+        assertTrue(s.contains("SERVE_ENV_SHELL_ONLY"));
+        assertTrue(s.contains("/proc/1/comm"));
+        assertTrue(s.contains("SERVE_RESTART"));
+    }
+
+    @Test
     void warmupScript_reloadsAndPromptsIndependentSession() {
         String script = OpenCodeAgentEngine.warmupScript();
 
@@ -52,7 +63,7 @@ class OpenCodeAgentEngineCommandTest {
 
     @Test
     void workspaceScriptVersion_bumpedForConfigFill() {
-        assertEquals("v11-config-fill", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
+        assertEquals("v12-sandbox-env", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
     }
 
     @Test

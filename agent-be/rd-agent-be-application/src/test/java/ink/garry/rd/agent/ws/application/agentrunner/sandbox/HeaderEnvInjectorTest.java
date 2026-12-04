@@ -64,6 +64,22 @@ class HeaderEnvInjectorTest {
         assertEquals("ls", HeaderEnvInjector.prefixExports(null, "ls"));
     }
 
+    @Test
+    void renderEnvFile_exportsValidNamesOnly() {
+        Map<String, String> env = new java.util.LinkedHashMap<>();
+        env.put("FOO", "bar");
+        env.put("BAD-NAME", "x");
+        env.put("Q", "a'b");
+        String content = HeaderEnvInjector.renderEnvFile(env);
+        assertEquals("export FOO='bar'\nexport Q='a'\\''b'\n", content);
+    }
+
+    @Test
+    void renderEnvFile_emptyEnv_returnsEmpty() {
+        assertEquals("", HeaderEnvInjector.renderEnvFile(Map.of()));
+        assertEquals("", HeaderEnvInjector.renderEnvFile(null));
+    }
+
     private static AgentDTO.ConfigSnapshot.HeaderEnvMapping mapping(String header, String env) {
         return AgentDTO.ConfigSnapshot.HeaderEnvMapping.builder()
                 .headerName(header)

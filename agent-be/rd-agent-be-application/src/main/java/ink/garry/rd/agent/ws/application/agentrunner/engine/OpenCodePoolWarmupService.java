@@ -211,8 +211,9 @@ public class OpenCodePoolWarmupService {
     private String createAndWarm(ModelCredential credential) throws Exception {
         Map<String, String> env = new LinkedHashMap<>();
         env.put("OPENCODE_THINKING", "off");
+        // 温池保持模板默认规格，不触发 E2B 原地规格调整；按会话规格在领取时下发。
         String instanceId = sandboxContainerGateway.createWithTemplate(
-                new BigDecimal("0.5"), 1024, (int) sandboxProperties.getTtlMinutes(),
+                null, 0, (int) sandboxProperties.getTtlMinutes(),
                 null, env, sandboxProperties.getOpencodeTemplate());
         String root = sandboxProperties.resolveWorkspaceRoot();
         try {
