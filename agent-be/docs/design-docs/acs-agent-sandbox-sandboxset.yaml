@@ -23,11 +23,11 @@ spec:
         imagePullPolicy: IfNotPresent
         resources:
           limits:
-            cpu: "500m"
-            memory: 1Gi
+            cpu: "2"
+            memory: 4Gi
           requests:
-            cpu: "500m"
-            memory: 1Gi
+            cpu: "2"
+            memory: 4Gi
             ephemeral-storage: 30Gi
       terminationGracePeriodSeconds: 30
 ---
@@ -74,10 +74,10 @@ spec:
           exec sleep infinity
         resources:
           limits:
-            cpu: 500m
-            memory: 1Gi
+            cpu: "2"
+            memory: 4Gi
           requests:
-            cpu: 500m
-            memory: 1Gi
+            cpu: "2"
+            memory: 4Gi
             ephemeral-storage: 30Gi
       terminationGracePeriodSeconds: 30

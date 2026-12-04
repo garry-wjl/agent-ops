@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AcsE2bSandboxClientTest {
@@ -25,6 +26,7 @@ class AcsE2bSandboxClientTest {
     private HttpServer manager;
     private HttpServer gateway;
     private AcsE2bSandboxClient client;
+    private SandboxProperties props;
     private final AtomicInteger creates = new AtomicInteger();
     private final AtomicReference<String> lastTimeoutBody = new AtomicReference<>();
     private final AtomicReference<String> lastCreateBody = new AtomicReference<>();
@@ -111,7 +113,7 @@ class AcsE2bSandboxClientTest {
         manager.start();
         gateway.start();
 
-        SandboxProperties props = new SandboxProperties();
+        props = new SandboxProperties();
         props.setProvider("acs");
         props.setApiKey("e2b_test");
         props.setDomain("agent-sandbox.test");
@@ -178,6 +180,7 @@ class AcsE2bSandboxClientTest {
 
     @Test
     void createPostsInplaceResourceMetadata() {
+        props.getInplaceResize().setEnabled(true);
         client.create(new BigDecimal("1"), 2048, 10, Map.of(), "opencode", null);
         String body = lastCreateBody.get();
         assertTrue(body != null && body.contains("\"e2b.agents.kruise.io/cpu-request\":\"1\""), body);
@@ -191,6 +194,35 @@ class AcsE2bSandboxClientTest {
         client.create(null, 0, 10, Map.of(), "opencode", null);
         String body = lastCreateBody.get();
         assertTrue(body != null && !body.contains("cpu-request"), body);
+    }
+
+    @Test
+    void createSkipsInplaceMetadataWhenOutOfBounds() {
+        props.getInplaceResize().setEnabled(true);
+        client.create(new BigDecimal("8"), 16384, 10, Map.of(), "opencode", null);
+        String body = lastCreateBody.get();
+        assertTrue(body != null && !body.contains("cpu-request"), body);
+    }
+
+    @Test
+    void createSkipsInplaceMetadataWhenDisabled() {
+        client.create(new BigDecimal("1"), 2048, 10, Map.of(), "opencode", null);
+        String body = lastCreateBody.get();
+        assertTrue(body != null && !body.contains("cpu-request"), body);
+    }
+
+    @Test
+    void createPostsE2bClaimAndReadyTimeouts() {
+        client.create(new BigDecimal("2"), 4096, 10, Map.of(), "opencode", null);
+        String body = lastCreateBody.get();
+        assertTrue(body != null && body.contains("\"e2b.agents.kruise.io/claim-timeout-seconds\":\"25\""), body);
+        assertTrue(body.contains("\"e2b.agents.kruise.io/wait-ready-timeout-seconds\":\"25\""), body);
+    }
+
+    @Test
+    void execRejectsNullSandboxId() {
+        IOException ex = assertThrows(IOException.class, () -> client.exec(null, "echo hi"));
+        assertTrue(ex.getMessage() != null && ex.getMessage().contains("sandboxId"), ex.getMessage());
     }
 
     private static void inject(Object target, String field, Object value) throws Exception {

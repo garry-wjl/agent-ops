@@ -97,14 +97,25 @@ public class AcsE2bSandboxClient {
                 hasMetadata = true;
             }
             // 通过 E2B metadata 触发原地规格调整（ACS InplaceUpdate），不直接操作 K8s。
-            // 键前缀固定为 e2b.agents.kruise.io/，值为 K8s quantity（CPU 如 1 / 0.5，内存如 2048Mi）。
-            if (cpu != null && cpu.signum() > 0 && memoryMb > 0) {
+            // 仅当开关开启且目标落在 ACS 原地边界内才下发，避免越界把沙箱卡成 InplaceUpdating/dead。
+            if (shouldApplyInplaceResize(cpu, memoryMb)) {
                 String cpuQuantity = cpu.stripTrailingZeros().toPlainString();
                 String memoryQuantity = memoryMb + "Mi";
                 metadata.put("e2b.agents.kruise.io/cpu-request", cpuQuantity);
                 metadata.put("e2b.agents.kruise.io/cpu-limit", cpuQuantity);
                 metadata.put("e2b.agents.kruise.io/memory-request", memoryQuantity);
                 metadata.put("e2b.agents.kruise.io/memory-limit", memoryQuantity);
+                hasMetadata = true;
+            }
+            // E2B 领取/就绪超时：需小于 BE 的 request-timeout，避免 manager 长时间不返回导致客户端先超时。
+            if (properties.getE2bClaimTimeoutSeconds() > 0) {
+                metadata.put("e2b.agents.kruise.io/claim-timeout-seconds",
+                        String.valueOf(properties.getE2bClaimTimeoutSeconds()));
+                hasMetadata = true;
+            }
+            if (properties.getE2bWaitReadySeconds() > 0) {
+                metadata.put("e2b.agents.kruise.io/wait-ready-timeout-seconds",
+                        String.valueOf(properties.getE2bWaitReadySeconds()));
                 hasMetadata = true;
             }
             if (hasMetadata) {
@@ -139,6 +150,27 @@ public class AcsE2bSandboxClient {
         } catch (IOException e) {
             throw new IllegalStateException("ACS create sandbox IO failed: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * 是否下发 E2B 原地 resize metadata。
+     * <p>默认关闭；开启后仅当目标规格落在配置的原地边界内才下发，越界直接跳过（使用池默认规格）。
+     */
+    private boolean shouldApplyInplaceResize(BigDecimal cpu, int memoryMb) {
+        SandboxProperties.InplaceResize cfg = properties.getInplaceResize();
+        if (cfg == null || !cfg.isEnabled() || cpu == null || cpu.signum() <= 0 || memoryMb <= 0) {
+            return false;
+        }
+        boolean cpuOut = (cfg.getMinCpu() != null && cpu.compareTo(cfg.getMinCpu()) < 0)
+                || (cfg.getMaxCpu() != null && cpu.compareTo(cfg.getMaxCpu()) > 0);
+        boolean memOut = memoryMb < cfg.getMinMemoryMb() || memoryMb > cfg.getMaxMemoryMb();
+        if (cpuOut || memOut) {
+            log.info("[inplace-resize] skip out-of-bounds cpu={}C mem={}MB, bounds={}-{}C/{}-{}MB",
+                    cpu.stripTrailingZeros().toPlainString(), memoryMb,
+                    cfg.getMinCpu(), cfg.getMaxCpu(), cfg.getMinMemoryMb(), cfg.getMaxMemoryMb());
+            return false;
+        }
+        return true;
     }
 
     private boolean shouldMountSession(String templateId, String workspaceSubPath) {
@@ -245,6 +277,9 @@ public class AcsE2bSandboxClient {
     }
 
     public ExecResult exec(String sandboxId, String command) throws IOException {
+        if (sandboxId == null || sandboxId.isBlank()) {
+            throw new IOException("ACS exec rejected: sandboxId is null/blank (sandbox not bound)");
+        }
         Objects.requireNonNull(command, "command");
         String token = requireToken(sandboxId);
         String payload = objectMapper.createObjectNode()
@@ -398,6 +433,9 @@ public class AcsE2bSandboxClient {
     }
 
     private String requireToken(String sandboxId) throws IOException {
+        if (sandboxId == null || sandboxId.isBlank()) {
+            throw new IOException("ACS sandboxId is null/blank");
+        }
         String cached = accessTokens.get(sandboxId);
         if (cached != null && !cached.isBlank()) {
             return cached;
