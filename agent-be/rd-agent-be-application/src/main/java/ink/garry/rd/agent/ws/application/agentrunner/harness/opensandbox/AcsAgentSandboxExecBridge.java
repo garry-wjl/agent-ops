@@ -53,13 +53,20 @@ public class AcsAgentSandboxExecBridge implements OpenSandboxExecBridge {
             long ttlMinutes,
             String command)
             throws Exception {
+        String target = instanceId;
+        if (target == null || target.isBlank()) {
+            target = resolveInstanceId(null, sessionNum, null, null);
+        }
+        if (target == null || target.isBlank()) {
+            throw new IllegalStateException("沙箱实例不可用（instanceId 为空），请稍后重试");
+        }
         String effective = HeaderEnvInjector.prefixExports(env, command);
         try {
-            AcsE2bSandboxClient.ExecResult result = acsE2bSandboxClient.exec(instanceId, effective);
+            AcsE2bSandboxClient.ExecResult result = acsE2bSandboxClient.exec(target, effective);
             sandboxPoolService.markSessionActive(sessionNum);
             return new OpenSandboxCommandResult(result.exitCode(), result.stdout(), result.stderr());
         } catch (Exception e) {
-            return retryOnceAfterRebind(instanceId, sessionNum, env, effective, null, null, e, true);
+            return retryOnceAfterRebind(target, sessionNum, env, effective, null, null, e, true);
         }
     }
 

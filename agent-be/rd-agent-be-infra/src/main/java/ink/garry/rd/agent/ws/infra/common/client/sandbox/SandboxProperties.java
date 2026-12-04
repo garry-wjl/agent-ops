@@ -1,5 +1,6 @@
 package ink.garry.rd.agent.ws.infra.common.client.sandbox;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import lombok.Data;
@@ -104,6 +105,12 @@ public class SandboxProperties {
     /** SDK HTTP 请求超时（秒），默认 30。 */
     private int requestTimeoutSeconds = 30;
 
+    /** E2B 领取沙箱超时（秒）；应小于 {@link #requestTimeoutSeconds}，避免 manager 长时间不返回。 */
+    private int e2bClaimTimeoutSeconds = 25;
+
+    /** E2B 等待沙箱就绪超时（秒）。 */
+    private int e2bWaitReadySeconds = 25;
+
     /**
      * 本地模式（{@code sandbox.mock=true}）是否用 Docker 替代远程沙箱。
      * <p>
@@ -117,6 +124,33 @@ public class SandboxProperties {
      * <p>默认 {@code ubuntu:22.04}（需含 sh/tar/base64）；可改为预拉取的 code-interpreter 镜像。
      */
     private String dockerImage = "ubuntu:22.04";
+
+    /**
+     * 原地 resize（仅 ACS，E2B {@code InplaceUpdate}）。
+     * <p>默认关闭：开启后仅当目标规格落在边界内才下发 E2B metadata；
+     * 越界不下发，避免沙箱卡在 {@code InplaceUpdating/dead} 把预热池打挂。
+     */
+    private InplaceResize inplaceResize = new InplaceResize();
+
+    /** 原地 resize 开关与边界（默认按当前 0.5C/1Gi 预热池的 ACS 原地范围）。 */
+    @Data
+    public static class InplaceResize {
+
+        /** 是否启用；默认关闭。 */
+        private boolean enabled = false;
+
+        /** 原地下限 CPU（核）；与 2C/4Gi 预热池一致。 */
+        private BigDecimal minCpu = new BigDecimal("1");
+
+        /** 原地上限 CPU（核）。 */
+        private BigDecimal maxCpu = new BigDecimal("4");
+
+        /** 原地下限内存（MB）。 */
+        private int minMemoryMb = 2048;
+
+        /** 原地上限内存（MB）。 */
+        private int maxMemoryMb = 8192;
+    }
 
     /**
      * 会话工作空间（已废弃：会话级 OSS subPath 隔离）。

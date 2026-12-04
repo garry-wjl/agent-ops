@@ -165,7 +165,7 @@ sandbox:
   opencode-server-password: ${SANDBOX_OPENCODE_SERVER_PASSWORD:agentops-opencode}
   # 池级 provider 预热（按模型维度）：BE 预领取并 dummy /prompt，会话优先取温实例
   opencode-pool-warmup-enabled: ${SANDBOX_OPENCODE_POOL_WARMUP_ENABLED:true}
-  opencode-pool-warmup-model-nums: ${SANDBOX_OPENCODE_POOL_WARMUP_MODEL_NUMS:MDL2026080922496240}
+  opencode-pool-warmup-model-nums: ${SANDBOX_OPENCODE_POOL_WARMUP_MODEL_NUMS:}
   opencode-pool-warmup-size-per-model: ${SANDBOX_OPENCODE_POOL_WARMUP_SIZE:1}
   opencode-pool-warmup-interval-ms: ${SANDBOX_OPENCODE_POOL_WARMUP_INTERVAL_MS:20000}
   # 容器内 workspace 根；空则 ACS=/home/user、OpenSandbox=/workspace
@@ -173,9 +173,19 @@ sandbox:
   # 容器存活 / Redis 映射 / 滑动续期窗口（分钟），默认 10
   ttl-minutes: ${SANDBOX_TTL_MINUTES:10}
   request-timeout-seconds: ${SANDBOX_REQUEST_TIMEOUT_SECONDS:30}
+  # E2B 领取/就绪超时（秒），需小于 request-timeout，避免 manager 长时间不返回
+  e2b-claim-timeout-seconds: ${SANDBOX_E2B_CLAIM_TIMEOUT_SECONDS:25}
+  e2b-wait-ready-seconds: ${SANDBOX_E2B_WAIT_READY_SECONDS:25}
   # true=本地 Docker；false=按 provider 走远程。勿再使用空 Mock。
   mock: ${SANDBOX_MOCK:false}
   docker-image: ${SANDBOX_DOCKER_IMAGE:ubuntu:22.04}
+  # 原地 resize（仅 ACS）：默认关闭；开启后仅下发落在边界内的规格，越界走池默认规格
+  inplace-resize:
+    enabled: ${SANDBOX_INPLACE_RESIZE_ENABLED:false}
+    min-cpu: ${SANDBOX_INPLACE_RESIZE_MIN_CPU:1}
+    max-cpu: ${SANDBOX_INPLACE_RESIZE_MAX_CPU:4}
+    min-memory-mb: ${SANDBOX_INPLACE_RESIZE_MIN_MEMORY_MB:2048}
+    max-memory-mb: ${SANDBOX_INPLACE_RESIZE_MAX_MEMORY_MB:8192}
   # 会话级 OSS subPath 已下线，保持 false
   oss:
     enabled: false
