@@ -28,6 +28,8 @@ public class AgentVersionViewDTO {
     private String publishedBy;
     /** 发布时间 */
     private LocalDateTime publishedAt;
+    /** 创建时间（DRAFT 行也有值，供列表按最新创建排序 / 展示） */
+    private LocalDateTime createTime;
     /** 是否当前在线版本 */
     private Boolean current;
     /** 当前编辑者（仅 DRAFT 行） */

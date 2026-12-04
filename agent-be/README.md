@@ -2,7 +2,7 @@
 
 > Agent Sphere 管理后台 Control Plane 后端 — 鉴权 / Thread / Prompt / 审计 / 透传 sphere。
 
-**技术栈:** Java 17 + Spring Boot(拷自 rd-points-platform 架构)
+**技术栈:** Java 21 + Spring Boot(拷自 rd-points-platform 架构)
 
 ---
 
@@ -21,7 +21,7 @@
 ## 快速开始
 
 ### 前置
-- **JDK 17**（`JAVA_HOME` 指向 17）。
+- **JDK 21**（`JAVA_HOME` 指向 21）。
 - 配置一律从 Spring Boot YAML 读取：`rd-agent-be-adapter/src/main/resources/application.yml` + `application-{profile}.yml`（可用环境变量覆盖占位符）。**已不再使用 Apollo**。
 
 ### 1. 构建

@@ -225,11 +225,13 @@ public class AgentQueryService {
             return Collections.emptyList();
         }
         int safeLimit = limit <= 0 ? DEFAULT_VERSION_LIMIT : limit;
+        // 按创建时间倒序：DRAFT 的 publishedAt 为 NULL，旧排序会把它排到末尾，
+        // 版本数超过 limit 时最新草稿会被 LIMIT 截断而不可见。
         return agentVersionMapper.selectList(new LambdaQueryWrapper<AgentVersionEntity>()
                         .eq(AgentVersionEntity::getAgentNum, agentNum)
                         .eq(AgentVersionEntity::getDeleted, 0)
-                        .orderByDesc(AgentVersionEntity::getPublishedAt)
                         .orderByDesc(AgentVersionEntity::getCreateTime)
+                        .orderByDesc(AgentVersionEntity::getId)
                         .last("LIMIT " + safeLimit))
                 .stream()
                 .map(this::toVersionViewDTO)
@@ -963,6 +965,7 @@ public class AgentQueryService {
         vo.setRemark(v.getRemark());
         vo.setPublishedBy(v.getPublishedBy());
         vo.setPublishedAt(v.getPublishedAt());
+        vo.setCreateTime(v.getCreateTime());
         vo.setCurrent(v.getCurrentFlag() != null && v.getCurrentFlag() == 1);
         vo.setEditorUserId(v.getEditorUserId());
         vo.setLockUntil(v.getLockUntil());
@@ -985,6 +988,7 @@ public class AgentQueryService {
         vo.setRemark(v.getRemark());
         vo.setPublishedBy(v.getPublishedBy());
         vo.setPublishedAt(v.getPublishedAt());
+        vo.setCreateTime(v.getCreateTime());
         vo.setCurrent(v.getCurrentFlag() != null && v.getCurrentFlag() == 1);
         vo.setEditorUserId(v.getEditorUserId());
         vo.setLockUntil(v.getLockUntil());

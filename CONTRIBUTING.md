@@ -24,7 +24,7 @@
 
 | 组件 | 要求 |
 |------|------|
-| 后端 `agent-be` | JDK 17、Maven 3.9+、MySQL、Redis |
+| 后端 `agent-be` | JDK 21、Maven 3.9+、MySQL、Redis |
 | 前端 `agent-fe` | Node（见 `agent-fe/.nvmrc`）、pnpm |
 | 可选 | Docker（本地联调） |
 

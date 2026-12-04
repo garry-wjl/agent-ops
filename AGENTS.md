@@ -47,7 +47,7 @@ agent-ops/
 
 ### 3.1 agent-be（后端）
 
-- **技术栈**: Java 17 + Spring Boot 3.5，六层 Maven（facade / client / domain / infra / application / adapter）
+- **技术栈**: Java 21 + Spring Boot 3.5，六层 Maven（facade / client / domain / infra / application / adapter）
 - **角色**: Control Plane — 鉴权、工作空间、资产版本、会话元数据、评测、审计、透传 sphere
 - **业务域**（跨层同名包）: `auth` / `workspace` / `agent` / `skill` / `skillcheck` / `prompt` / `tool` / `model` / `sandbox` / `session` / `evaluation` / `debugconsole` …
 - **默认端口**: `8081`

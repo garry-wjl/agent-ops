@@ -26,7 +26,7 @@
                                ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │  agent-be (rd-agent-be) — Control Plane                          │
-│  Java 17 + Spring Boot 3.5，六层 Maven                           │
+│  Java 21 + Spring Boot 3.5，六层 Maven                           │
 │  鉴权 / 工作空间 / 资产版本 / 会话元数据 / 评测 / 审计 / 透传     │
 │  Admin API (人)  +  Internal API (服务, X-Service-Token)         │
 │  DB schema rd_agent  ·  Redis prefix rd_agent:                   │

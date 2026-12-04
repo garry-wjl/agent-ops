@@ -1,7 +1,7 @@
 # rd-agent-be — Agent 入口地图
 
 > Agent Sphere 管理后台 Control Plane 后端 — 鉴权 / Session / Skill / Agent / Evaluation / 透传 sphere。
-> 技术栈:Java 17 + Spring Boot 3.5,六层 Maven 多模块(facade / client / domain / infra / application / adapter)。
+> 技术栈:Java 21 + Spring Boot 3.5,六层 Maven 多模块(facade / client / domain / infra / application / adapter)。
 > 此文件是 agent 的**目录**,不是百科全书。想知道 X,请按下方 Lookup Table 跳转。
 > 落码规范见 [CLAUDE.md](CLAUDE.md);架构契约见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
