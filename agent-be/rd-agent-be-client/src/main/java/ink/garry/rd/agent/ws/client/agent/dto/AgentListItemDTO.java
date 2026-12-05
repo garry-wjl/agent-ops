@@ -30,8 +30,11 @@ public class AgentListItemDTO {
     /** 创建方式 CONFIG / A2A */
     private String creationMode;
 
-    /** 执行引擎 DEFAULT / OPENCODE */
+    /** 执行引擎 DEFAULT / ACP */
     private String engine;
+
+    /** ACP 引擎画像；仅 engine=ACP 时有意义，空值视为 OPENCODE */
+    private String engineProfile;
     /** 创建时间 */
     private LocalDateTime createTime;
     /** 最后更新时间 */

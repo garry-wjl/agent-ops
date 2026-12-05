@@ -20,8 +20,11 @@ public class AgentCreateParam {
     @NotBlank(message = "name 不能为空")
     private String name;
 
-    /** 执行引擎 DEFAULT / OPENCODE；空值视为 DEFAULT */
+    /** 执行引擎 DEFAULT / ACP；历史值 OPENCODE 读时归一为 ACP；空值视为 DEFAULT */
     private String engine;
+
+    /** ACP 引擎画像；仅 engine=ACP 时有意义，空值视为 OPENCODE */
+    private String engineProfile;
 
     /** Agent 描述，用于列表展示与挂载下拉提示 */
     private String description;

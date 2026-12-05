@@ -51,6 +51,7 @@ import type {
   PendingUserInput,
   SessionListVO,
 } from '@/types';
+import { isAcpEngine } from '@/types';
 import { copyToClipboard, relativeTime } from '@/utils/format';
 import { parseMultimodalContent } from '@/utils/multimodalContent';
 import InvokeContextPanel, {
@@ -1016,7 +1017,7 @@ export default function ConsolePage() {
         )}
         {debugVersions?.some(
           (version) =>
-            debugVersionValue(version) === selectedVersion && version.engine === 'OPENCODE',
+            debugVersionValue(version) === selectedVersion && isAcpEngine(version.engine),
         ) ? (
           <span style={{ fontSize: 12, color: COLOR.textSecondary }}>
             工作文件保存在本会话中，换会话不会带过去。

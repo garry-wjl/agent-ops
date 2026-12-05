@@ -98,6 +98,22 @@ app:
   agent-engine:
     bridge-token: ${APP_AGENT_ENGINE_BRIDGE_TOKEN:agentops-bridge-dev}
     bridge-base-url: ${APP_AGENT_ENGINE_BRIDGE_BASE_URL:}
+    # ACP 引擎接入：默认关闭，关闭时全部流量走原有 HTTP 通道
+    acp:
+      enabled: ${ACP_ENABLED:false}
+      # 未声明 transports 的能力走该通道；P3 交付前保持 NATIVE_HTTP
+      default-transport: ${ACP_DEFAULT_TRANSPORT:NATIVE_HTTP}
+      bridge-start-timeout: ${ACP_BRIDGE_START_TIMEOUT:60s}
+      bridge-idle-timeout: ${ACP_BRIDGE_IDLE_TIMEOUT:32m}
+      turn-timeout: ${ACP_TURN_TIMEOUT:16m}
+      hitl-timeout: ${ACP_HITL_TIMEOUT:30m}
+      profiles:
+        opencode:
+          command: ${ACP_OPENCODE_COMMAND:opencode}
+          args: ["acp"]
+          # 结构化输出只能经引擎私有 HTTP 接口下发 format，故该能力声明私有通道
+          transports:
+            structuredOutput: NATIVE_HTTP
   auth:
     platform-admins: garry.wang1,alice.zhang
     # 引导创建平台管理员用户时的默认初始密码（生产务必覆盖）
@@ -179,6 +195,10 @@ sandbox:
   # true=本地 Docker；false=按 provider 走远程。勿再使用空 Mock。
   mock: ${SANDBOX_MOCK:false}
   docker-image: ${SANDBOX_DOCKER_IMAGE:ubuntu:22.04}
+  # 本地 Docker 沙箱网络：none=隔离外网；bridge=允许容器内调用模型
+  docker-network: ${SANDBOX_DOCKER_NETWORK:none}
+  # ACS HTTP 版本：本地 port-forward 联调建议 HTTP_1_1
+  http-version: ${SANDBOX_HTTP_VERSION:HTTP_2}
   # 原地 resize（仅 ACS）：默认关闭；开启后仅下发落在边界内的规格，越界走池默认规格
   inplace-resize:
     enabled: ${SANDBOX_INPLACE_RESIZE_ENABLED:false}

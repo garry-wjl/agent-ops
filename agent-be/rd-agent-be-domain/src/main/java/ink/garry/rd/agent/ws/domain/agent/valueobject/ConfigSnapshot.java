@@ -56,6 +56,13 @@ public class ConfigSnapshot {
      */
     private AgentEngine engine;
 
+    /**
+     * ACP 引擎画像。仅 {@link AgentEngine#ACP} 生效；空值视为 {@link AcpEngineProfile#FALLBACK}。
+     * <p>
+     * 新增引擎只需扩展 {@link AcpEngineProfile} 与能力目录，不改本值对象结构。
+     */
+    private AcpEngineProfile engineProfile;
+
     /** 系统提示词，作用于全部对话 */
     private String systemPrompt;
     /** 用户提示词模板，可含占位符 */
@@ -143,18 +150,65 @@ public class ConfigSnapshot {
      * @return 配置中的引擎；未填写时为默认引擎
      */
     public AgentEngine engineOrDefault() {
-        return engine == null ? AgentEngine.DEFAULT : engine;
+        return engine == null ? AgentEngine.DEFAULT : engine.canonical();
     }
 
     /**
-     * OpenCode 不能同时开启结构化输出和表单追问。
+     * @return 配置中的引擎画像；默认引擎返回 {@code null}，ACP 未填写时返回兜底画像
      */
-    public void ensureEngineCompatible() {
-        if (engineOrDefault() != AgentEngine.OPENCODE) {
+    public AcpEngineProfile profileOrDefault() {
+        if (engineOrDefault() == AgentEngine.DEFAULT) {
+            return null;
+        }
+        return engineProfile == null ? AcpEngineProfile.FALLBACK : engineProfile;
+    }
+
+    /**
+     * 历史数据归一：engine 为空视为默认引擎；ACP 下 profile 为空则取兜底画像。
+     * <p>
+     * 只做内存归一，不触碰持久化；双写由调用方在保存时完成。
+     */
+    public void normalizeEngine() {
+        if (engine == null) {
+            engine = AgentEngine.DEFAULT;
+        } else {
+            // 历史值 OPENCODE 在此一次性改写为 ACP，此后不再出现
+            engine = engine.canonical();
+        }
+        if (engine == AgentEngine.DEFAULT) {
+            engineProfile = null;
             return;
         }
+        if (engineProfile == null) {
+            engineProfile = AcpEngineProfile.FALLBACK;
+        }
+    }
+
+    /**
+     * 按能力矩阵校验配置组合。
+     * <p>
+     * 默认引擎沿用原有校验（不做额外限制）。ACP 引擎按画像档位判断：
+     * <ul>
+     *   <li>结构化输出仅 NATIVE / VALIDATED 可开启；</li>
+     *   <li>表单追问仅 FORM 可开启；</li>
+     *   <li>两者不能同时开启（沿用现有互斥：同步 JSON 接口与流式暂停语义冲突）。</li>
+     * </ul>
+     */
+    public void ensureEngineCompatible() {
+        if (engineOrDefault() == AgentEngine.DEFAULT) {
+            return;
+        }
+        EngineCapability capability = EngineCapabilityCatalog.of(engineOrDefault(), profileOrDefault());
+        if (Boolean.TRUE.equals(enableStructuredOutput) && !capability.structuredOutputSupported()) {
+            throw new IllegalArgumentException(
+                    "引擎 " + profileOrDefault() + " 不支持结构化输出");
+        }
+        if (Boolean.TRUE.equals(enableUserFormInput) && !capability.userFormSupported()) {
+            throw new IllegalArgumentException(
+                    "引擎 " + profileOrDefault() + " 不支持表单填写");
+        }
         if (Boolean.TRUE.equals(enableStructuredOutput) && Boolean.TRUE.equals(enableUserFormInput)) {
-            throw new IllegalArgumentException("OpenCode 引擎不能同时开启结构化输出和表单追问");
+            throw new IllegalArgumentException("ACP 引擎不能同时开启结构化输出和表单追问");
         }
     }
 }

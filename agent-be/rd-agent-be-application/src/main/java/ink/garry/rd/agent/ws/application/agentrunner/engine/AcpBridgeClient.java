@@ -1,0 +1,209 @@
+package ink.garry.rd.agent.ws.application.agentrunner.engine;
+
+import ink.garry.rd.agent.ws.client.common.BizCode;
+import ink.garry.rd.agent.ws.domain.sandbox.valueobject.AcpWorkspaceLayout;
+import ink.garry.rd.agent.ws.facade.exception.BusinessException;
+import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxCommandResult;
+import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxExecBridge;
+import ink.garry.rd.agent.ws.infra.common.client.sandbox.SandboxProperties;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Component;
+
+import java.util.Map;
+import java.util.function.Consumer;
+
+/**
+ * ACP 桥的容器内驱动：只做 exec 与行切分，不解析业务语义。
+ * <p>
+ * 平台与沙箱之间没有入站通道，因此桥只能被 exec 驱动；
+ * 每轮通过一次 exec 启动瘦客户端，由它把帧写到标准输出。
+ */
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class AcpBridgeClient {
+
+    /** 桥就绪轮询间隔 */
+    private static final long BRIDGE_POLL_MILLIS = 500L;
+
+    private final OpenSandboxExecBridge execBridge;
+    private final SandboxProperties sandboxProperties;
+    private final AcpRunProperties acpRunProperties;
+
+    /**
+     * 写入配置面与运行面文件。
+     *
+     * @param instanceId 沙箱实例
+     * @param sessionNum 会话编号
+     * @param env        执行环境
+     * @param root       工作区根目录
+     * @param files      相对路径 → 内容
+     */
+    public void pushWorkspace(String instanceId, String sessionNum, Map<String, String> env,
+                              String root, Map<String, String> files) {
+        files.forEach((path, content) -> {
+            try {
+                execBridge.writeTextFile(instanceId, sessionNum, env,
+                        sandboxProperties.getTtlMinutes(), root + "/" + path, content == null ? "" : content);
+            } catch (Exception ex) {
+                throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                        "工作区文件写入失败 " + path + ": " + ex.getMessage());
+            }
+        });
+    }
+
+    /**
+     * 幂等启动桥：已在运行则直接复用。
+     *
+     * @param instanceId 沙箱实例
+     * @param sessionNum 会话编号
+     * @param env        执行环境
+     * @param root       工作区根目录
+     */
+    public void ensureBridge(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        long deadline = System.currentTimeMillis() + acpRunProperties.getBridgeStartTimeout().toMillis();
+        startBridge(instanceId, sessionNum, env, root);
+        while (System.currentTimeMillis() < deadline) {
+            if (bridgeReady(instanceId, sessionNum, env, root)) {
+                return;
+            }
+            sleep(BRIDGE_POLL_MILLIS);
+        }
+        throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                "ACP 桥启动超时(" + acpRunProperties.getBridgeStartTimeout().toSeconds() + "s)"
+                        + tail(readLogTail(instanceId, sessionNum, env, root)));
+    }
+
+    /**
+     * 拉起桥进程。已在运行（pidfile 指向存活进程）则跳过，避免重复起进程抢端口。
+     */
+    private void startBridge(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        String command = "cd " + quote(root)
+                + " && { if [ -f " + AcpWorkspaceLayout.PID_FILE
+                + " ] && kill -0 \"$(cat " + AcpWorkspaceLayout.PID_FILE + ")\" 2>/dev/null; then"
+                + " echo BRIDGE_ALIVE; else"
+                + " rm -f " + AcpWorkspaceLayout.PORT_FILE
+                + " && " + daemonize(AcpWorkspaceLayout.BRIDGE_SCRIPT)
+                + " fi; }";
+        try {
+            execBridge.exec(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(), command);
+        } catch (Exception ex) {
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                    "ACP 桥拉起失败: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * 桥是否就绪：端口文件已写入非空内容。
+     */
+    private boolean bridgeReady(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        String command = "cd " + quote(root) + " && [ -s " + AcpWorkspaceLayout.PORT_FILE + " ] && exit 0; exit 1";
+        try {
+            OpenSandboxCommandResult result = execBridge.exec(instanceId, sessionNum, env,
+                    sandboxProperties.getTtlMinutes(), command);
+            return result.exitCode() != null && result.exitCode() == 0;
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    /**
+     * 读取桥日志尾部，用于失败时给出可诊断信息。
+     */
+    private String readLogTail(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        String command = "cd " + quote(root) + " && tail -n 20 " + AcpWorkspaceLayout.LOG_FILE + " 2>/dev/null";
+        try {
+            OpenSandboxCommandResult result = execBridge.exec(instanceId, sessionNum, env,
+                    sandboxProperties.getTtlMinutes(), command);
+            String output = result.stdout() == null ? "" : result.stdout().trim();
+            return output.isEmpty() ? "" : ": " + tail(output);
+        } catch (Exception ex) {
+            return "";
+        }
+    }
+
+    /**
+     * 以双重 fork 方式后台拉起脚本。
+     * <p>
+     * envd 的 {@code Process/Start} 只有在后台进程完全脱离 pty 后才结束响应；
+     * {@code nohup}/{@code setsid} 仍会让连接挂住（已实测），必须再 fork 一次由 init 收养，
+     * 否则一次 exec 会一直阻塞到桥退出。
+     *
+     * @param script 脚本相对路径
+     * @return shell 片段
+     */
+    static String daemonize(String script) {
+        String py = "import os,sys;"
+                + "pid=os.fork();"
+                + "pid and os._exit(0);"
+                + "os.setsid();"
+                + "pid=os.fork();"
+                + "pid and os._exit(0);"
+                + "os.execv(sys.executable,[sys.executable,'-u','" + script + "'])";
+        return "python3 -c \"" + py + "\" </dev/null >/dev/null 2>&1 &";
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * 跑一轮：逐行回调桥输出的帧。
+     *
+     * @param instanceId     沙箱实例
+     * @param sessionNum     会话编号
+     * @param env            执行环境
+     * @param root           工作区根目录
+     * @param timeoutSeconds 本轮超时（秒）
+     * @param onLine         行回调
+     */
+    public void runTurn(String instanceId, String sessionNum, Map<String, String> env, String root,
+                        long timeoutSeconds, Consumer<String> onLine) {
+        String command = "cd " + quote(root)
+                + " && ACP_TURN_TIMEOUT_SECONDS=" + timeoutSeconds
+                + " python3 -u .agentops-acp-turn.py";
+        StringBuilder buffer = new StringBuilder();
+        try {
+            execBridge.execStreaming(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(), command,
+                    chunk -> {
+                        synchronized (buffer) {
+                            buffer.append(chunk);
+                            int index;
+                            while ((index = buffer.indexOf("\n")) >= 0) {
+                                String line = buffer.substring(0, index);
+                                buffer.delete(0, index + 1);
+                                if (!line.isBlank()) {
+                                    onLine.accept(line);
+                                }
+                            }
+                        }
+                    });
+        } catch (Exception ex) {
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                    "ACP 执行失败: " + ex.getMessage());
+        }
+        synchronized (buffer) {
+            if (!buffer.isEmpty()) {
+                onLine.accept(buffer.toString());
+            }
+        }
+    }
+
+    private static String tail(String stderr) {
+        String value = stderr == null ? "" : stderr.trim();
+        return value.length() <= 300 ? value : value.substring(value.length() - 300);
+    }
+
+    /** 单引号包裹，避免路径中的特殊字符被 shell 解释。 */
+    static String quote(String value) {
+        if (value == null) {
+            return "''";
+        }
+        return "'" + value.replace("'", "'\\''") + "'";
+    }
+}

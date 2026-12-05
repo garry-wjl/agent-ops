@@ -45,6 +45,7 @@ import { useModelSelectableQuery } from '@/services/model';
 import { useSkillPageQuery } from '@/services/skill';
 import { useToolMountableItemsQuery, useToolMountableQuery } from '@/services/tool';
 import { sandboxApi } from '@/services/sandbox';
+import { isAcpEngine, normalizeEngine } from '@/types';
 import type {
   AgentCreateParam,
   AgentType,
@@ -87,7 +88,7 @@ interface AgentDraft {
   name: string;
   description?: string;
   agentType: AgentType;
-  engine?: 'DEFAULT' | 'OPENCODE';
+  engine?: string;
   systemPrompt?: string;
   modelId?: string;
   temperature?: number;
@@ -374,7 +375,7 @@ export default function AgentEditorPage() {
       description: draft.description?.trim(),
       creationMode: 'CONFIG',
       agentType: draft.agentType,
-      engine: draft.engine ?? 'DEFAULT',
+      engine: normalizeEngine(draft.engine),
       systemPrompt: draft.systemPrompt,
       modelId: draft.modelId,
       temperature: draft.temperature,
@@ -400,7 +401,7 @@ export default function AgentEditorPage() {
       name: draft.name.trim(),
       description: draft.description?.trim(),
       agentType: draft.agentType,
-      engine: draft.engine ?? 'DEFAULT',
+      engine: normalizeEngine(draft.engine),
       systemPrompt: draft.systemPrompt,
       modelId: draft.modelId,
       temperature: draft.temperature,
@@ -690,15 +691,15 @@ export default function AgentEditorPage() {
               </Form.Item>
               <Form.Item label="执行引擎" required>
                 <Radio.Group
-                  value={draft.engine ?? 'DEFAULT'}
+                  value={isAcpEngine(draft.engine) ? 'ACP' : 'DEFAULT'}
                   onChange={(e) => patch({ engine: e.target.value })}
                 >
                   <Radio value="DEFAULT">默认引擎</Radio>
-                  <Radio value="OPENCODE">OpenCode</Radio>
+                  <Radio value="ACP">ACP 引擎</Radio>
                 </Radio.Group>
-                {draft.engine === 'OPENCODE' && draft.enableLongTermMemory ? (
+                {isAcpEngine(draft.engine) && draft.enableLongTermMemory ? (
                   <div style={{ marginTop: 6, fontSize: 12, color: COLOR.textMuted }}>
-                    OpenCode 引擎不读写平台长期记忆，这个开关不会生效。
+                    ACP 引擎不读写平台长期记忆，这个开关不会生效。
                   </div>
                 ) : null}
               </Form.Item>

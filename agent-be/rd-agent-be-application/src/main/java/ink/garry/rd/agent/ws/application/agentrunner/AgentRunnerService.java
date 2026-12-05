@@ -7,7 +7,12 @@ import cn.hutool.core.util.IdUtil;
 import com.fasterxml.jackson.databind.JsonNode;
 import ink.garry.rd.agent.ws.application.agent.AgentQueryService;
 import ink.garry.rd.agent.ws.application.agent.StructuredOutputRules;
+import ink.garry.rd.agent.ws.application.agentrunner.engine.AcpAgentEngine;
+import ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel;
+import ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannelResolver;
 import ink.garry.rd.agent.ws.application.agentrunner.engine.OpenCodeAgentEngine;
+import ink.garry.rd.agent.ws.domain.agent.valueobject.AcpEngineProfile;
+import ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine;
 import ink.garry.rd.agent.ws.application.agentrunner.factory.AgentRunnerFactory;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunEventStore;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunStatus;
@@ -112,15 +117,43 @@ public class AgentRunnerService {
     @Resource
     private OpenCodeAgentEngine openCodeAgentEngine;
 
-    private static boolean isOpenCode(AgentDTO agent) {
+    @Resource
+    private EngineRunChannelResolver engineRunChannelResolver;
+
+    @Resource
+    private AcpAgentEngine acpAgentEngine;
+
+    /**
+     * 是否为 ACP 引擎。
+     * <p>
+     * 历史数据里的 {@code engine="OPENCODE"} 由 {@link AgentEngine#fromLegacy(String)} 归一为 ACP，
+     * 因此不需要在业务分支里再判断历史值。
+     */
+    private static boolean isAcp(AgentDTO agent) {
         return agent != null
                 && agent.getConfigSnapshot() != null
-                && "OPENCODE".equalsIgnoreCase(agent.getConfigSnapshot().getEngine());
+                && AgentEngine.fromLegacy(agent.getConfigSnapshot().getEngine()) == AgentEngine.ACP;
     }
 
     /** 结构化输出同步调用的最长等待，与流式 run 超时一致。 */
     @Value("${app.agent-run.run-timeout:16m}")
     private Duration runTimeout = Duration.ofMinutes(16);
+
+    /**
+     * 求本轮通道。通道由画像的声明表决定，不按引擎名判定。
+     *
+     * @param agent 已加载的 Agent
+     * @return 通道
+     */
+    private EngineRunChannel resolveRunChannel(AgentDTO agent) {
+        AgentDTO.ConfigSnapshot snapshot = agent.getConfigSnapshot();
+        AcpEngineProfile profile = AcpEngineProfile.fromNullable(snapshot.getEngineProfile(), AgentEngine.ACP);
+        return engineRunChannelResolver.resolve(
+                AgentEngine.ACP,
+                profile,
+                EngineRunChannelResolver.activeCapabilities(
+                        StructuredOutputRules.enabled(snapshot.getEnableStructuredOutput())));
+    }
 
     /** SSE/流式执行期间沙箱心跳间隔：刷新 lastActiveAt + 远程 renew。 */
     private static final Duration SANDBOX_HEARTBEAT_INTERVAL = Duration.ofSeconds(60);
@@ -327,7 +360,14 @@ public class AgentRunnerService {
             AgentMsgFactory.PersistPayload persist = agentMsgFactory.toPersistPayload(content);
             sessionCommandService.appendUserMessage(
                     sessionNum, persist.contentText(), persist.inputType(), sessionNum, trackedRunId, operatorId);
-            if (isOpenCode(loadedAgent)) {
+            if (isAcp(loadedAgent)) {
+                EngineRunChannel channel = resolveRunChannel(loadedAgent);
+                if (channel == EngineRunChannel.ACP) {
+                    return rememberAssistant(
+                            acpAgentEngine.run(loadedAgent, content, sessionNum, operatorId, workspaceNum,
+                                    trackedRunId, schema, sink),
+                            sessionNum, trackedRunId, operatorId);
+                }
                 return rememberAssistant(
                         openCodeAgentEngine.run(loadedAgent, content, sessionNum, operatorId, workspaceNum,
                                 trackedRunId, schema, sink),

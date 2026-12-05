@@ -1,0 +1,252 @@
+package ink.garry.rd.agent.ws.application.agentrunner.engine;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import ink.garry.rd.agent.ws.application.agentrunner.AgentInvokeFrame;
+import io.agentscope.core.agent.Event;
+import io.agentscope.core.agent.EventType;
+import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
+import io.agentscope.core.message.MessageMetadataKeys;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.ChatUsage;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * ACP 行协议 → AgentScope 帧。
+ * <p>
+ * 与现有 OpenCode 通道保持同形：增量帧 isLast=false，每个 step 结束时补一条 isLast=true 的
+ * 聚合快照，保证调试台分段累积器与历史落库行为一致。
+ * <p>
+ * 本类不感知具体引擎，只认行前缀；引擎私有 _meta 原样挂在 metadata 上，不做语义解析。
+ */
+public class AcpFrameTranslator {
+
+    /** 增量帧标记：分段累积器据此判定"同一段落内追加" */
+    public static final String META_INCREMENTAL = "agentops.incremental";
+    /** 引擎标记：仅用于归因，不参与渲染判定 */
+    public static final String META_ENGINE = "agentops.engine";
+    private static final String ENGINE_ACP = "acp";
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final String messageId = "acp-" + UUID.randomUUID().toString().replace("-", "");
+    private final String agentName;
+    private final StringBuilder text = new StringBuilder();
+    private final StringBuilder thinking = new StringBuilder();
+    private final List<ContentBlock> blocks = new ArrayList<>();
+    private final Set<String> toolSeen = new LinkedHashSet<>();
+    /** 工具调用编号 → 工具名，完成帧通常不带 title，用它补齐 */
+    private final Map<String, String> toolNames = new HashMap<>();
+    private final Set<String> toolResultSeen = new LinkedHashSet<>();
+    /** 本轮用量原始 JSON，来自 END 帧；空表示引擎未上报 */
+    private String rawUsage;
+
+    /**
+     * @param agentName Agent 名称，可空
+     */
+    public AcpFrameTranslator(String agentName) {
+        this.agentName = agentName;
+    }
+
+    /**
+     * 处理一行桥输出。
+     *
+     * @param line 形如 FRAME\tM\t{...} / END\t{...} / ERR\t{...}
+     * @return 需要下发的帧；可能为空
+     */
+    public List<AgentInvokeFrame> onLine(String line) {
+        if (line == null || line.isBlank()) {
+            return List.of();
+        }
+        String[] parts = line.split("\t", 3);
+        String head = parts[0];
+        if ("END".equals(head) && parts.length >= 2) {
+            // END 载荷形如 {stopReason, usage}，这里只保留 usage 供结果帧使用
+            rawUsage = extractUsage(parts[1]);
+            return List.of();
+        }
+        if ("FRAME".equals(head) && parts.length >= 2) {
+            String kind = parts[1];
+            String payload = parts.length > 2 ? parts[2] : "{}";
+            switch (kind) {
+                case "M":
+                    return onText(payload, false);
+                case "T":
+                    return onText(payload, true);
+                case "C":
+                    return onTool(payload);
+                case "Q":
+                    return List.of();
+                default:
+                    return List.of();
+            }
+        }
+        return List.of();
+    }
+
+    /**
+     * 本轮结束：补发聚合快照与最终结果。
+     *
+     * @return 需要下发的帧
+     */
+    public List<AgentInvokeFrame> onEnd() {
+        List<AgentInvokeFrame> frames = new ArrayList<>();
+        if (!blocks.isEmpty()) {
+            Msg.Builder snapshot = Msg.builder()
+                    .id(messageId)
+                    .role(MsgRole.ASSISTANT)
+                    .content(new ArrayList<>(blocks))
+                    .metadata(metadata());
+            if (agentName != null && !agentName.isBlank()) {
+                snapshot.name(agentName);
+            }
+            frames.add(AgentInvokeFrame.agent(new Event(EventType.REASONING, snapshot.build(), true)));
+        }
+        Msg.Builder result = Msg.builder()
+                .id(messageId)
+                .role(MsgRole.ASSISTANT)
+                .textContent(text.toString());
+        if (agentName != null && !agentName.isBlank()) {
+            result.name(agentName);
+        }
+        ChatUsage usage = OpenCodeAgentEngine.parseUsage(rawUsage);
+        if (usage != null) {
+            Map<String, Object> meta = new HashMap<>(metadata());
+            meta.put(MessageMetadataKeys.CHAT_USAGE, usage);
+            result.metadata(meta);
+        }
+        frames.add(AgentInvokeFrame.agent(new Event(EventType.AGENT_RESULT, result.build(), true)));
+        return frames;
+    }
+
+    /**
+     * @return 本轮累积的正文
+     */
+    public String text() {
+        return text.toString();
+    }
+
+    private List<AgentInvokeFrame> onText(String payload, boolean thought) {
+        String delta = readString(payload, "text");
+        if (delta.isEmpty()) {
+            return List.of();
+        }
+        ContentBlock block = thought
+                ? ThinkingBlock.builder().thinking(delta).build()
+                : TextBlock.builder().text(delta).build();
+        blocks.add(block);
+        if (thought) {
+            thinking.append(delta);
+        } else {
+            text.append(delta);
+        }
+        Msg.Builder live = Msg.builder()
+                .id(messageId)
+                .role(MsgRole.ASSISTANT)
+                .content(List.of(block))
+                .metadata(metadata());
+        if (agentName != null && !agentName.isBlank()) {
+            live.name(agentName);
+        }
+        return List.of(AgentInvokeFrame.agent(new Event(EventType.REASONING, live.build(), false)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<AgentInvokeFrame> onTool(String payload) {
+        Map<String, Object> update;
+        try {
+            update = objectMapper.readValue(payload, Map.class);
+        } catch (Exception ex) {
+            return List.of();
+        }
+        String callId = String.valueOf(update.getOrDefault("toolCallId", ""));
+        if (callId.isBlank()) {
+            return List.of();
+        }
+        String status = String.valueOf(update.getOrDefault("status", ""));
+        if ("completed".equals(status) || "failed".equals(status)) {
+            if (!toolResultSeen.add(callId)) {
+                return List.of();
+            }
+            String output = readString(payload, "rawOutput");
+            String title = readString(payload, "title");
+            ToolResultBlock result = ToolResultBlock.builder()
+                    .id(callId)
+                    .name(title.isEmpty() ? toolNames.getOrDefault(callId, "") : title)
+                    .output(output.isEmpty() ? List.of() : List.of(TextBlock.builder().text(output).build()))
+                    .state("failed".equals(status) ? ToolResultState.ERROR : ToolResultState.SUCCESS)
+                    .build();
+            Msg msg = Msg.builder()
+                    .id(messageId)
+                    .role(MsgRole.TOOL)
+                    .content(List.<ContentBlock>of(result))
+                    .metadata(metadata())
+                    .build();
+            return List.of(AgentInvokeFrame.agent(new Event(EventType.TOOL_RESULT, msg, true)));
+        }
+        if (!toolSeen.add(callId)) {
+            return List.of();
+        }
+        Object rawInput = update.get("rawInput");
+        String toolTitle = readString(payload, "title");
+        if (!toolTitle.isEmpty()) {
+            toolNames.put(callId, toolTitle);
+        }
+        ToolUseBlock block = ToolUseBlock.builder()
+                .id(callId)
+                .name(toolTitle)
+                .input(rawInput instanceof Map<?, ?> map ? (Map<String, Object>) map : Map.of())
+                .build();
+        blocks.add(block);
+        Msg.Builder live = Msg.builder()
+                .id(messageId)
+                .role(MsgRole.ASSISTANT)
+                .content(List.<ContentBlock>of(block))
+                .metadata(metadata());
+        if (agentName != null && !agentName.isBlank()) {
+            live.name(agentName);
+        }
+        return List.of(AgentInvokeFrame.agent(new Event(EventType.REASONING, live.build(), false)));
+    }
+
+    /**
+     * 从 END 载荷中取出 usage 对象。
+     *
+     * @param payload END 帧 JSON
+     * @return usage 的 JSON 文本；缺失或解析失败返回 {@code null}
+     */
+    private String extractUsage(String payload) {
+        try {
+            Map<?, ?> map = objectMapper.readValue(payload, Map.class);
+            Object usage = map.get("usage");
+            return usage == null ? null : objectMapper.writeValueAsString(usage);
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private String readString(String payload, String key) {
+        try {
+            Map<?, ?> map = objectMapper.readValue(payload, Map.class);
+            Object value = map.get(key);
+            return value == null ? "" : String.valueOf(value);
+        } catch (Exception ex) {
+            return "";
+        }
+    }
+
+    private static Map<String, Object> metadata() {
+        return Map.of(META_INCREMENTAL, "true", META_ENGINE, ENGINE_ACP);
+    }
+}

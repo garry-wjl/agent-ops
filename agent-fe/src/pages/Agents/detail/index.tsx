@@ -64,6 +64,7 @@ import type {
   ToolRefParam,
   ToolVO,
 } from '@/types';
+import { engineLabel } from '@/types';
 import { formatTime, prettyJson } from '@/utils/format';
 import { useBreadcrumbName } from '@/hooks/useBreadcrumbName';
 import ApiInfoTab from './ApiInfoTab';
@@ -765,7 +766,7 @@ function BasicTab(props: { detail: AgentDetailVO }) {
       />
       <Field
         label="执行引擎"
-        value={cfg?.engine === 'OPENCODE' ? 'OpenCode' : '默认引擎'}
+        value={engineLabel(cfg?.engine, cfg?.engineProfile)}
       />
       <Field
         label="深度思考"

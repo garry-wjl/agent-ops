@@ -120,8 +120,11 @@ public class AgentDTO {
         /** 行为类型 NORMAL / SUPERVISOR / ROUTER;取自 {@code AgentType.name()} */
         private String agentType;
 
-        /** 执行引擎 DEFAULT / OPENCODE；空值视为 DEFAULT */
+        /** 执行引擎 DEFAULT / ACP；历史值 OPENCODE 读时归一为 ACP；空值视为 DEFAULT */
         private String engine;
+
+        /** ACP 引擎画像 OPENCODE / CODEBUDDY / QWEN_CODE / CLAUDE_CODE；仅 engine=ACP 时有意义，空值视为 OPENCODE */
+        private String engineProfile;
 
         /** 系统提示词,作用于全部对话 */
         private String systemPrompt;

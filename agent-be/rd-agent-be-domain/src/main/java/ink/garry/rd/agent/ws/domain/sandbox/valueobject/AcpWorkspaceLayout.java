@@ -1,0 +1,80 @@
+package ink.garry.rd.agent.ws.domain.sandbox.valueobject;
+
+/**
+ * ACP 会话目录布局：只表达平台在会话工作区里约定的文件名，不含任何逻辑。
+ * <p>
+ * 分两类：
+ * <ul>
+ *   <li>配置面文件：由平台按引擎格式写入，引擎自行读取；</li>
+ *   <li>运行面文件：桥与轮次客户端使用，平台不解析其内容。</li>
+ * </ul>
+ * 引擎原生配置文件（opencode.json、AGENTS.md 等）文件名与格式因引擎而异，
+ * 由各引擎的配置渲染器决定，不属于本布局。
+ */
+public final class AcpWorkspaceLayout {
+
+    /** 前缀约束：平台自管文件统一使用该前缀 */
+    public static final String PREFIX = ".agentops-";
+
+    /** 配置面：引擎/模型/能力快照 */
+    public static final String ENGINE_FILE = ".agentops-engine.json";
+    /** 配置面：本轮渲染后的完整提示词 */
+    public static final String PROMPT_FILE = ".agentops-prompt.txt";
+    /** 配置面：结构化输出 Schema，空表示本轮不要求 */
+    public static final String SCHEMA_FILE = ".agentops-schema.json";
+    /** 配置面：模型凭证，不出现在命令行 */
+    public static final String MODEL_KEY_FILE = ".agentops-model-key";
+    /** 配置面：会话环境变量 */
+    public static final String ENV_FILE = ".agentops-env";
+    /** 配置面：本轮环境变量（runId、modelId 等每轮变化的值） */
+    public static final String ENV_TURN_FILE = ".agentops-env.turn";
+    /** 配置面：Skill 落盘目录 */
+    public static final String SKILLS_DIR = ".agentops-skills";
+
+    /** 运行面：桥守护脚本 */
+    public static final String BRIDGE_SCRIPT = ".agentops-acp-bridge.py";
+    /** 运行面：每轮客户端脚本 */
+    public static final String TURN_SCRIPT = ".agentops-acp-turn.py";
+    /** 运行面：桥进程号，用于判断是否已在运行 */
+    public static final String PID_FILE = ".agentops-acp.pid";
+    /** 运行面：桥监听端口号 */
+    public static final String PORT_FILE = ".agentops-acp.port";
+    /** 运行面：桥的一次性访问令牌 */
+    public static final String TOKEN_FILE = ".agentops-acp.token";
+    /** 运行面：引擎会话编号持久化 */
+    public static final String SESSION_FILE = ".agentops-acp-session";
+    /** 运行面：桥与引擎的 stderr */
+    public static final String LOG_FILE = ".agentops-acp.log";
+
+    private AcpWorkspaceLayout() {
+    }
+
+    /**
+     * 判断是否属于运行面文件（用于"配置未变则跳过重写"）。
+     *
+     * @param name 文件名
+     * @return 是否为运行面文件
+     */
+    public static boolean isRuntimeFile(String name) {
+        if (name == null) {
+            return false;
+        }
+        return BRIDGE_SCRIPT.equals(name)
+                || TURN_SCRIPT.equals(name)
+                || PID_FILE.equals(name)
+                || PORT_FILE.equals(name)
+                || TOKEN_FILE.equals(name)
+                || SESSION_FILE.equals(name)
+                || LOG_FILE.equals(name);
+    }
+
+    /**
+     * 判断是否为平台自管文件（需要带统一前缀）。
+     *
+     * @param name 文件名
+     * @return 是否符合前缀约束
+     */
+    public static boolean isPlatformFile(String name) {
+        return name != null && name.startsWith(PREFIX);
+    }
+}

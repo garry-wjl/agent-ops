@@ -176,6 +176,18 @@ public class AgentVersion extends DomainEntity implements ink.garry.rd.agent.ws.
         }
     }
 
+    /**
+     * 引擎归一：历史值 OPENCODE 归并为 ACP + OPENCODE，默认引擎清空画像。
+     *
+     * @param operatorId 操作人
+     */
+    public void normalizeEngine(String operatorId) {
+        Assert.notBlank(operatorId, "operatorId 不能为空");
+        if (configSnapshot != null) {
+            configSnapshot.normalizeEngine();
+        }
+    }
+
     /** 构建版本领域事件载荷（携带 agentNum / versionNum） */
     private DomainEventDTO buildEvent(String type, String operatorId) {
         AgentDomainEventDTO payload = AgentDomainEventDTO.builder()

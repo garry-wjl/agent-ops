@@ -126,6 +126,19 @@ public class SandboxProperties {
     private String dockerImage = "ubuntu:22.04";
 
     /**
+     * 本地 Docker 沙箱网络（仅 {@link #mock}=true 时生效）。
+     * <p>默认 {@code none}：隔离外网，与 Harness 本地沙箱保持一致。
+     * 需要在容器内真实调用模型时改为 {@code bridge}。
+     */
+    private String dockerNetwork = "none";
+
+    /**
+     * ACS HTTP 协议版本：{@code HTTP_2}（默认）或 {@code HTTP_1_1}。
+     * <p>本地 kubernetes port-forward 通道对 h2c 升级支持不完整，偶发请求挂死，联调时置 HTTP_1_1。
+     */
+    private String httpVersion = "HTTP_2";
+
+    /**
      * 原地 resize（仅 ACS，E2B {@code InplaceUpdate}）。
      * <p>默认关闭：开启后仅当目标规格落在边界内才下发 E2B metadata；
      * 越界不下发，避免沙箱卡在 {@code InplaceUpdating/dead} 把预热池打挂。

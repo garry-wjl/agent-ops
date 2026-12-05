@@ -2,6 +2,8 @@ package ink.garry.rd.agent.ws.infra.sandbox.docker;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import ink.garry.rd.agent.ws.infra.common.client.sandbox.SandboxProperties;
+import jakarta.annotation.Resource;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
@@ -29,6 +31,9 @@ public class DockerCli {
 
     private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(120);
 
+    @Resource
+    private SandboxProperties sandboxProperties;
+
     /**
      * 后台常驻容器：{@code sleep} 循环，供反复 {@code docker exec}。
      *
@@ -39,6 +44,16 @@ public class DockerCli {
      * @param labels    额外 label（可空）
      * @return 容器 ID（短/长均可）
      */
+    /**
+     * 本地沙箱网络模式。
+     *
+     * @return 配置值；空则 {@code none}
+     */
+    private String resolveNetwork() {
+        String network = sandboxProperties == null ? null : sandboxProperties.getDockerNetwork();
+        return network == null || network.isBlank() ? "none" : network.trim();
+    }
+
     public String runDetached(String name, String image, String cpu, int memoryMb, Map<String, String> labels) {
         return runDetached(name, image, cpu, memoryMb, labels, null, null);
     }
@@ -73,9 +88,9 @@ public class DockerCli {
             cmd.add("--memory");
             cmd.add(memoryMb + "m");
         }
-        // 本地默认隔离外网，贴近 Harness DockerSandbox
+        // 默认隔离外网，贴近 Harness DockerSandbox；需要真实模型调用时用 sandbox.docker-network 放开
         cmd.add("--network");
-        cmd.add("none");
+        cmd.add(resolveNetwork());
         if (hostWorkspace != null && !hostWorkspace.isBlank()) {
             cmd.add("-v");
             cmd.add(hostWorkspace + ":/workspace");
