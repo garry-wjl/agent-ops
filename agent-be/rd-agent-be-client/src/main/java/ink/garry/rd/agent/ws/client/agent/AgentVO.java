@@ -40,6 +40,8 @@ public class AgentVO {
     private String engine;
     /** ACP 引擎画像；仅 engine=ACP 时有意义，空值视为 OPENCODE */
     private String engineProfile;
+    /** 该引擎画像的能力档位（structuredOutput / userFormInput / thinkingToggle 等），前端据此禁用开关 */
+    private Map<String, String> capabilities;
     /** 创建时间（v2.1 新增） */
     private LocalDateTime createTime;
     /** 最后更新时间；A2A 即最近 Nacos 同步覆盖时间 */

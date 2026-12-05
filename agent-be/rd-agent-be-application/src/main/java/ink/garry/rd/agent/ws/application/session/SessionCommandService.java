@@ -66,6 +66,7 @@ public class SessionCommandService {
     private final SandboxPoolService sandboxPoolService;
     private final OpenCodeAgentEngine openCodeAgentEngine;
     private final ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannelResolver engineRunChannelResolver;
+    private final ink.garry.rd.agent.ws.application.agentrunner.engine.AcpWarmupService acpWarmupService;
 
     /**
      * 创建会话：校验 Agent 状态后落库，不领取沙箱。
@@ -141,9 +142,11 @@ public class SessionCommandService {
                         != ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.ACP) {
             return;
         }
-        // 预热绑定具体通道实现：只有走引擎私有 HTTP 通道时才起 serve；
-        // ACP 通道的预热在 P5 交付，此处不得触发器不对应的实现。
-        if (resolvePrefetchChannel(agent) != ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel.NATIVE_HTTP) {
+        // 预热绑定具体通道实现：HTTP 通道预起 serve，ACP 通道预起桥，不可混用
+        ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel channel =
+                resolvePrefetchChannel(agent);
+        if (channel != ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel.NATIVE_HTTP
+                && channel != ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel.ACP) {
             return;
         }
         WorkspaceContext workspaceContext = WorkspaceContextHolder.get();
@@ -155,10 +158,12 @@ public class SessionCommandService {
             return;
         }
         final String wsNum = workspaceNum;
-        // 请求线程抓取入站头，供异步 prefetch / 工具桥 / headerEnv 使用
-        openCodeAgentEngine.rememberInboundHeaders(sessionNum, agent.getConfigSnapshot());
-        // 同步打 prefetching 标，避免 afterCommit 前立刻 invoke 误判 idle 抢跑
-        openCodeAgentEngine.markPrefetching(sessionNum);
+        if (channel == ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel.NATIVE_HTTP) {
+            // 请求线程抓取入站头，供异步 prefetch / 工具桥 / headerEnv 使用
+            openCodeAgentEngine.rememberInboundHeaders(sessionNum, agent.getConfigSnapshot());
+            // 同步打 prefetching 标，避免 afterCommit 前立刻 invoke 误判 idle 抢跑
+            openCodeAgentEngine.markPrefetching(sessionNum);
+        }
         Runnable job = () -> {
             try {
                 if (workspaceContext != null) {
@@ -169,7 +174,11 @@ public class SessionCommandService {
                             .member(true)
                             .build());
                 }
-                openCodeAgentEngine.prefetchWarmup(agent, sessionNum, operatorId, wsNum);
+                if (channel == ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel.ACP) {
+                    acpWarmupService.warmup(agent, sessionNum, operatorId, wsNum);
+                } else {
+                    openCodeAgentEngine.prefetchWarmup(agent, sessionNum, operatorId, wsNum);
+                }
             } catch (Exception ex) {
                 log.warn("[session] OpenCode prefetch failed sessionNum={}: {}", sessionNum, ex.getMessage());
             } finally {

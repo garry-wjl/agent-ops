@@ -23,7 +23,6 @@ final class AgentRunFrameWriter {
 
     static Disposable subscribe(
             Flux<AgentInvokeFrame> frames,
-            Duration timeout,
             Scheduler timer,
             Scheduler appendScheduler,
             Consumer<AgentInvokeFrame> appendFrame,
@@ -39,7 +38,7 @@ final class AgentRunFrameWriter {
                     appendFrame.accept(frame);
                     return frame;
                 }).subscribeOn(appendScheduler))
-                .timeout(timeout, timer)
+                // 超时由调用方用 ActiveTimeout 施加（HITL 等待不计入）
                 .doFinally(signal -> {
                     if (signal == SignalType.ON_COMPLETE) {
                         once.accept(AgentRunStatus.DONE);

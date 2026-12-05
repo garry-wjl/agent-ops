@@ -5,11 +5,17 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import ink.garry.rd.agent.ws.application.agent.StructuredOutputRules;
 import ink.garry.rd.agent.ws.application.agentrunner.AgentInvokeFrame;
 import ink.garry.rd.agent.ws.application.agentrunner.NormalizedInvokeContent;
+import ink.garry.rd.agent.ws.application.agentrunner.hitl.RequestUserInputTool;
+import ink.garry.rd.agent.ws.application.agentrunner.hitl.UserInputHitlService;
 import ink.garry.rd.agent.ws.application.agentrunner.sandbox.HeaderEnvInjector;
+import ink.garry.rd.agent.ws.application.tool.factory.ToolRunnerFactory;
 import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxProvisioner;
+import ink.garry.rd.agent.ws.application.tool.ToolQueryService;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
 import ink.garry.rd.agent.ws.client.agentrunner.StructuredInvokeVO;
+import ink.garry.rd.agent.ws.client.agentrunner.UserInputRequiredEvent;
 import ink.garry.rd.agent.ws.client.common.BizCode;
+import ink.garry.rd.agent.ws.client.tool.dto.ToolDTO;
 import ink.garry.rd.agent.ws.domain.agent.valueobject.AcpEngineProfile;
 import ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine;
 import ink.garry.rd.agent.ws.domain.sandbox.valueobject.AcpWorkspaceLayout;
@@ -19,11 +25,14 @@ import ink.garry.rd.agent.ws.infra.common.client.sandbox.SandboxProperties;
 import ink.garry.rd.agent.ws.infra.common.util.HttpHeaderUtil;
 import ink.garry.rd.agent.ws.infra.model.gateway.ModelCredential;
 import ink.garry.rd.agent.ws.infra.model.gateway.ModelCredentialResolver;
+import io.agentscope.core.message.ToolUseBlock;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.FluxSink;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -48,6 +57,8 @@ public class AcpAgentEngine {
     /** ACP 通道的沙箱绑定键前缀；不做键迁移，与 HTTP 通道互不读取 */
     static final String SANDBOX_KEY_PREFIX = "acp:sandbox:";
 
+    private static final String MCP_FILE = ".agentops-mcp.json";
+
     private final SessionSandboxProvisioner sandboxProvisioner;
     private final ModelCredentialResolver modelCredentialResolver;
     private final List<EngineConfigRenderer> renderers;
@@ -55,19 +66,22 @@ public class AcpAgentEngine {
     private final AcpScriptRepository scriptRepository;
     private final AcpRunProperties properties;
     private final SandboxProperties sandboxProperties;
+    private final ToolQueryService toolQueryService;
+    private final ToolRunnerFactory toolRunnerFactory;
+    private final UserInputHitlService userInputHitlService;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     /**
      * 跑一轮。
      *
-     * @param agent       已按版本装好的 Agent
-     * @param content     本轮输入
-     * @param sessionNum  会话编号
-     * @param operatorId  操作人
+     * @param agent        已按版本装好的 Agent
+     * @param content      本轮输入
+     * @param sessionNum   会话编号
+     * @param operatorId   操作人
      * @param workspaceNum 工作空间
-     * @param runId       运行编号，可空
-     * @param schema      结构化输出 Schema，可空
-     * @param sink        同步结构化结果，可空（ACP 通道暂不产出原生结构化结果）
+     * @param runId        运行编号，可空
+     * @param schema       结构化输出 Schema，可空
+     * @param sink         同步结构化结果，可空（ACP 通道暂不产出原生结构化结果）
      * @return 既有帧
      */
     public Flux<AgentInvokeFrame> run(AgentDTO agent, NormalizedInvokeContent content, String sessionNum,
@@ -76,6 +90,10 @@ public class AcpAgentEngine {
         AgentDTO.ConfigSnapshot snapshot = agent == null ? null : agent.getConfigSnapshot();
         Map<String, String> inbound = HttpHeaderUtil.getHeaderMap();
         return Flux.create(emitter -> {
+            AtomicReference<String> instanceRef = new AtomicReference<>();
+            Map<String, String> envRef = new LinkedHashMap<>();
+            String root = sandboxProperties.resolveWorkspaceRoot();
+            emitter.onDispose(() -> cancelQuietly(instanceRef.get(), sessionNum, envRef, root));
             try {
                 if (snapshot == null || snapshot.getModelId() == null || snapshot.getModelId().isBlank()) {
                     throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "ACP 引擎需要选择已启用的模型");
@@ -84,19 +102,25 @@ public class AcpAgentEngine {
                 AcpEngineProfile profile = AcpEngineProfile.fromNullable(snapshot.getEngineProfile(), AgentEngine.ACP);
                 AcpRunProperties.Profile profileConfig = properties.profileOf(profile);
                 EngineConfigRenderer renderer = rendererOf(profile);
+                long t0 = System.currentTimeMillis();
 
                 log.info("[acp] turn start sessionNum={} profile={} model={}",
                         sessionNum, profile, credential.modelId());
-                Map<String, String> env = new LinkedHashMap<>(
-                        HeaderEnvInjector.resolve(snapshot, inbound));
+                phase(sessionNum, runId, "acp_turn_start", t0);
+                Map<String, String> env = new LinkedHashMap<>(HeaderEnvInjector.resolve(snapshot, inbound));
                 env.put("PYTHONUNBUFFERED", "1");
                 env.put("AGENTOPS_SESSION_NUM", sessionNum);
+                if (runId != null && !runId.isBlank()) {
+                    env.put("AGENTOPS_RUN_ID", runId);
+                }
+                envRef.putAll(env);
 
                 String template = profileConfig.getTemplate() == null || profileConfig.getTemplate().isBlank()
                         ? sandboxProperties.getOpencodeTemplate() : profileConfig.getTemplate();
                 String instanceId = sandboxProvisioner.ensure(SANDBOX_KEY_PREFIX, sessionNum, snapshot,
                         env, template, null);
-                String root = sandboxProperties.resolveWorkspaceRoot();
+                instanceRef.set(instanceId);
+                phase(sessionNum, runId, "acp_sandbox_ready", t0);
 
                 String prompt = OpenCodeAgentEngine.buildPrompt(snapshot, content,
                         StructuredOutputRules.thinkingOn(snapshot.getEnableThinking()));
@@ -105,15 +129,30 @@ public class AcpAgentEngine {
                         new EngineConfigContext(workspaceNum, sessionNum, snapshot, credential, prompt, schema)));
                 files.put(AcpWorkspaceLayout.BRIDGE_SCRIPT, scriptRepository.bridgeScript());
                 files.put(AcpWorkspaceLayout.TURN_SCRIPT, scriptRepository.turnScript());
-                files.put(AcpWorkspaceLayout.ENGINE_FILE, engineConfig(profileConfig, env));
-                files.put(AcpWorkspaceLayout.ENV_TURN_FILE, turnEnv(runId, credential));
+                if (!renderer.env(new EngineConfigContext(workspaceNum, sessionNum, snapshot, credential,
+                        prompt, schema)).isEmpty()) {
+                    env.putAll(renderer.env(new EngineConfigContext(workspaceNum, sessionNum, snapshot,
+                            credential, prompt, schema)));
+                }
+                files.put(AcpWorkspaceLayout.ENGINE_FILE, engineConfig(profileConfig, snapshot, env));
+                files.put(AcpWorkspaceLayout.ENV_TURN_FILE, turnEnv(env, credential, sessionNum));
+                files.put(MCP_FILE, mcpServers(snapshot, inbound));
 
                 bridgeClient.pushWorkspace(instanceId, sessionNum, env, root, files);
                 bridgeClient.ensureBridge(instanceId, sessionNum, env, root);
+                phase(sessionNum, runId, "acp_bridge_ready", t0);
 
                 AcpFrameTranslator translator = new AcpFrameTranslator(snapshot.getName());
+                AtomicReference<Boolean> firstFrame = new AtomicReference<>(false);
                 bridgeClient.runTurn(instanceId, sessionNum, env, root,
                         properties.getTurnTimeout().toSeconds(), line -> {
+                            if (firstFrame.compareAndSet(false, true)) {
+                                phase(sessionNum, runId, "acp_first_frame", t0);
+                            }
+                            if (line.startsWith("FRAME\tQ\t")) {
+                                onUserInput(line, sessionNum, runId, instanceId, env, root, emitter);
+                                return;
+                            }
                             for (AgentInvokeFrame frame : translator.onLine(line)) {
                                 emitter.next(frame);
                             }
@@ -121,6 +160,7 @@ public class AcpAgentEngine {
                 for (AgentInvokeFrame frame : translator.onEnd()) {
                     emitter.next(frame);
                 }
+                phase(sessionNum, runId, "acp_turn_done", t0);
                 if (sink != null) {
                     log.warn("[acp] 结构化输出未在 ACP 通道产出，sessionNum={}", sessionNum);
                 }
@@ -135,6 +175,73 @@ public class AcpAgentEngine {
     }
 
     /**
+     * 阶段打点：与 HTTP 通道的 timing 口径一致，便于灰度期对比首帧延迟。
+     */
+    private static void phase(String sessionNum, String runId, String name, long startedAt) {
+        log.info("[acp][timing] sessionNum={} runId={} phase={} elapsedMs={}",
+                sessionNum, runId, name, System.currentTimeMillis() - startedAt);
+    }
+
+    private void cancelQuietly(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        if (instanceId == null || instanceId.isBlank()) {
+            return;
+        }
+        try {
+            bridgeClient.cancel(instanceId, sessionNum, env, root);
+            log.info("[acp] 已请求取消 sessionNum={}", sessionNum);
+        } catch (Exception ex) {
+            log.warn("[acp] 取消失败 sessionNum={}: {}", sessionNum, ex.getMessage());
+        }
+    }
+
+    /**
+     * 处理桥回传的表单请求：建单 → 下发帧 → 阻塞等待 → 回推答案。
+     */
+    private void onUserInput(String line, String sessionNum, String runId, String instanceId,
+                             Map<String, String> env, String root, FluxSink<AgentInvokeFrame> emitter) {
+        try {
+            String payload = line.substring("FRAME\tQ\t".length());
+            Map<?, ?> body = objectMapper.readValue(payload, Map.class);
+            String corrId = String.valueOf(body.get("corrId"));
+            Map<String, Object> form = new LinkedHashMap<>();
+            Object formNode = body.get("form");
+            if (formNode instanceof Map<?, ?> map) {
+                map.forEach((k, v) -> form.put(String.valueOf(k), v));
+            }
+            ToolUseBlock toolCall = ToolUseBlock.builder()
+                    .id("acp-" + corrId)
+                    .name(RequestUserInputTool.NAME)
+                    .input(form)
+                    .build();
+            UserInputHitlService.Pending pending =
+                    userInputHitlService.register(sessionNum, runId, corrId, toolCall, form);
+            emitter.next(AgentInvokeFrame.userInputRequired(UserInputRequiredEvent.builder()
+                    .runId(runId)
+                    .sessionId(sessionNum)
+                    .requestId(pending.getRequestId())
+                    .replyId(corrId)
+                    .toolCallId(toolCall.getId())
+                    .toolName(RequestUserInputTool.NAME)
+                    .form(form)
+                    .build()));
+            UserInputHitlService.Answer answer = userInputHitlService
+                    .awaitAnswer(pending.getRequestId())
+                    .block(properties.getHitlTimeout());
+            if (answer == null) {
+                bridgeClient.reply(instanceId, sessionNum, env, root, corrId, "cancel", Map.of());
+                emitter.next(AgentInvokeFrame.userInputRejected(Map.of("requestId", pending.getRequestId())));
+                return;
+            }
+            bridgeClient.reply(instanceId, sessionNum, env, root, corrId,
+                    answer.getAction(), answer.getValues());
+            emitter.next(AgentInvokeFrame.userInputAccepted(Map.of(
+                    "requestId", pending.getRequestId(), "action", answer.getAction())));
+        } catch (Exception ex) {
+            log.warn("[acp] 表单处理失败: {}", ex.getMessage());
+        }
+    }
+
+    /**
      * 按画像取配置渲染器。新增引擎时只需新增一个实现 Bean，无需改本类。
      */
     private EngineConfigRenderer rendererOf(AcpEngineProfile profile) {
@@ -145,8 +252,53 @@ public class AcpAgentEngine {
                         "引擎画像 " + profile + " 缺少配置渲染器"));
     }
 
-    /** 引擎启动描述：命令、参数与启动环境。 */
-    private String engineConfig(AcpRunProperties.Profile profileConfig, Map<String, String> env) {
+    /**
+     * 平台工具 → ACP mcpServers。
+     * <p>
+     * 远程 MCP 直连；FunctionCall 工具由本地 stdio MCP 脚本承载（与 HTTP 通道同一份脚本）。
+     */
+    private String mcpServers(AgentDTO.ConfigSnapshot snapshot, Map<String, String> inbound) {
+        List<Map<String, Object>> servers = new ArrayList<>();
+        boolean fcIncluded = false;
+        try {
+            for (AgentDTO.ConfigSnapshot.ToolRef ref : OpenCodeToolBridgeService.resolveToolRefs(snapshot)) {
+                ToolDTO tool = toolQueryService.findByNum(ref.getToolNum());
+                if (tool == null) {
+                    continue;
+                }
+                if (OpenCodeToolBridgeService.isRemoteMcp(tool)) {
+                    ToolRunnerFactory.RemoteMcpEndpoint endpoint =
+                            toolRunnerFactory.resolveRemoteMcpEndpoint(tool, inbound);
+                    if (endpoint == null || endpoint.url() == null || endpoint.url().isBlank()) {
+                        continue;
+                    }
+                    Map<String, Object> one = new LinkedHashMap<>();
+                    one.put("name", ref.getToolNum());
+                    one.put("type", "http");
+                    one.put("url", endpoint.url());
+                    if (endpoint.headers() != null && !endpoint.headers().isEmpty()) {
+                        one.put("headers", endpoint.headers());
+                    }
+                    servers.add(one);
+                } else if (!fcIncluded) {
+                    Map<String, Object> local = new LinkedHashMap<>();
+                    local.put("name", OpenCodeAgentEngine.FC_MCP_NAME);
+                    local.put("command", "python3");
+                    local.put("args", List.of(OpenCodeAgentEngine.FC_MCP_SCRIPT));
+                    servers.add(local);
+                    fcIncluded = true;
+                }
+            }
+            return objectMapper.writeValueAsString(servers);
+        } catch (Exception ex) {
+            log.warn("[acp] 工具注入构建失败，按无工具运行: {}", ex.getMessage());
+            return "[]";
+        }
+    }
+
+    /** 引擎启动描述：命令、参数、启动环境与桥策略。 */
+    private String engineConfig(AcpRunProperties.Profile profileConfig, AgentDTO.ConfigSnapshot snapshot,
+                                Map<String, String> env) {
         try {
             Map<String, Object> config = new HashMap<>();
             config.put("command", profileConfig.getCommand());
@@ -154,6 +306,8 @@ public class AcpAgentEngine {
             Map<String, String> merged = new HashMap<>(profileConfig.getEnv());
             merged.putAll(env);
             config.put("env", merged);
+            config.put("idleTimeoutSeconds", properties.getBridgeIdleTimeout().toSeconds());
+            config.put("userFormInput", Boolean.TRUE.equals(snapshot.getEnableUserFormInput()));
             return objectMapper.writeValueAsString(config);
         } catch (Exception ex) {
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
@@ -161,13 +315,12 @@ public class AcpAgentEngine {
         }
     }
 
-    /** 每轮变化的环境变量，写文件后由工具桥与引擎子进程读取。 */
-    private String turnEnv(String runId, ModelCredential credential) {
+    /** 每轮环境变量，桥写入 .agentops-env.turn 供工具桥读取。 */
+    private String turnEnv(Map<String, String> env, ModelCredential credential, String sessionNum) {
         try {
-            Map<String, Object> env = new HashMap<>();
-            env.put("AGENTOPS_RUN_ID", runId == null ? "" : runId);
-            env.put("OC_MODEL_ID", credential.modelId());
-            return objectMapper.writeValueAsString(env);
+            Map<String, Object> merged = new LinkedHashMap<>(env);
+            merged.put("OC_MODEL_ID", credential.modelId());
+            return objectMapper.writeValueAsString(merged);
         } catch (Exception ex) {
             return "{}";
         }

@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import ink.garry.rd.agent.ws.application.agentrunner.AgentInvokeFrame;
+import ink.garry.rd.agent.ws.application.agentrunner.run.ActiveTimeout;
 import ink.garry.rd.agent.ws.application.agentrunner.AgentRunnerService;
 import ink.garry.rd.agent.ws.application.agentrunner.NormalizedInvokeContent;
 import ink.garry.rd.agent.ws.application.session.SessionCommandService;
@@ -163,8 +164,7 @@ public class AgentRunCoordinator {
                         // 与 HTTP 解耦：独立订阅，客户端断开不停跑。
                         // 限时用 parallel，避免计时任务也排进被占住的 boundedElastic。
                         AgentRunFrameWriter.subscribe(
-                                frames,
-                                runTimeout,
+                                ActiveTimeout.apply(frames, runTimeout),
                                 Schedulers.parallel(),
                                 Schedulers.boundedElastic(),
                                 frame -> {

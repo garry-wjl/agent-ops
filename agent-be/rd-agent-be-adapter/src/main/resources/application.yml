@@ -114,6 +114,16 @@ app:
           # 结构化输出只能经引擎私有 HTTP 接口下发 format，故该能力声明私有通道
           transports:
             structuredOutput: NATIVE_HTTP
+        # 以下引擎以「环境变量注入凭证 + 项目级指令文件」接入，需镜像内预装对应 CLI
+        codebuddy:
+          command: ${ACP_CODEBUDDY_COMMAND:codebuddy}
+          args: ["--acp"]
+        qwen_code:
+          command: ${ACP_QWEN_COMMAND:qwen}
+          args: ["--acp"]
+        claude_code:
+          command: ${ACP_CLAUDE_COMMAND:claude-code-acp}
+          args: []
   auth:
     platform-admins: garry.wang1,alice.zhang
     # 引导创建平台管理员用户时的默认初始密码（生产务必覆盖）

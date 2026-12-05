@@ -10,6 +10,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.Consumer;
 
@@ -26,6 +27,9 @@ public class AcpBridgeClient {
 
     /** 桥就绪轮询间隔 */
     private static final long BRIDGE_POLL_MILLIS = 500L;
+
+    private final com.fasterxml.jackson.databind.ObjectMapper objectMapper =
+            new com.fasterxml.jackson.databind.ObjectMapper();
 
     private final OpenSandboxExecBridge execBridge;
     private final SandboxProperties sandboxProperties;
@@ -191,6 +195,58 @@ public class AcpBridgeClient {
             if (!buffer.isEmpty()) {
                 onLine.accept(buffer.toString());
             }
+        }
+    }
+
+    /**
+     * 取消当前轮：让桥向引擎发 session/cancel。
+     *
+     * @param instanceId 沙箱实例
+     * @param sessionNum 会话编号
+     * @param env        执行环境
+     * @param root       工作区根目录
+     */
+    public void cancel(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        runControl(instanceId, sessionNum, env, root, "--cancel", null);
+    }
+
+    /**
+     * 回推 HITL 答案。
+     *
+     * @param instanceId 沙箱实例
+     * @param sessionNum 会话编号
+     * @param env        执行环境
+     * @param root       工作区根目录
+     * @param corrId     桥侧请求编号
+     * @param action     submit / cancel
+     * @param values     表单值
+     */
+    public void reply(String instanceId, String sessionNum, Map<String, String> env, String root,
+                      String corrId, String action, Map<String, Object> values) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("corrId", corrId);
+        payload.put("action", action == null ? "submit" : action);
+        payload.put("values", values == null ? Map.of() : values);
+        try {
+            runControl(instanceId, sessionNum, env, root, "--reply",
+                    objectMapper.writeValueAsString(payload));
+        } catch (Exception ex) {
+            log.warn("[acp] 回推表单失败 corrId={}: {}", corrId, ex.getMessage());
+        }
+    }
+
+    private void runControl(String instanceId, String sessionNum, Map<String, String> env, String root,
+                            String flag, String payload) {
+        StringBuilder command = new StringBuilder("cd ").append(quote(root))
+                .append(" && python3 -u ").append(AcpWorkspaceLayout.TURN_SCRIPT).append(' ').append(flag);
+        if (payload != null) {
+            command.append(' ').append(quote(payload));
+        }
+        try {
+            execBridge.exec(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(),
+                    command.toString());
+        } catch (Exception ex) {
+            log.warn("[acp] 控制指令 {} 失败: {}", flag, ex.getMessage());
         }
     }
 

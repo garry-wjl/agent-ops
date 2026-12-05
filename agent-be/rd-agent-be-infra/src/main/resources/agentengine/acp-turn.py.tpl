@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """AgentOps ACP 单轮客户端：连接本地桥，转发帧到 stdout。
 
+用法：
+  .agentops-acp-turn.py                 跑一轮
+  .agentops-acp-turn.py --cancel        取消当前轮
+  .agentops-acp-turn.py --reply <json>  回推表单答案
+
 一轮 = 一次 exec；不持有状态、不解析语义、不做重试。
 退出码：0 正常，非 0 表示桥或引擎异常。
 """
@@ -14,21 +19,66 @@ PORT_FILE = ".agentops-acp.port"
 TOKEN_FILE = ".agentops-acp.token"
 PROMPT_FILE = ".agentops-prompt.txt"
 ENV_TURN_FILE = ".agentops-env.turn"
+IMAGE_DIR = ".agentops-images"
 
 
-def main():
-    port = int(open(os.path.join(ROOT, PORT_FILE), encoding="utf-8").read().strip())
-    token = open(os.path.join(ROOT, TOKEN_FILE), encoding="utf-8").read().strip()
-    prompt = open(os.path.join(ROOT, PROMPT_FILE), encoding="utf-8").read()
+def read(path):
+    with open(os.path.join(ROOT, path), encoding="utf-8") as handle:
+        return handle.read()
+
+
+def connect():
+    port = int(read(PORT_FILE).strip())
+    token = read(TOKEN_FILE).strip()
+    return socket.create_connection(("127.0.0.1", port), timeout=30), token
+
+
+def send(payload):
+    conn, token = connect()
+    payload["token"] = token
+    conn.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+    return conn
+
+
+def main(argv):
+    mode = "turn"
+    reply_payload = None
+    if "--cancel" in argv:
+        mode = "cancel"
+    elif "--reply" in argv:
+        mode = "reply"
+        index = argv.index("--reply")
+        reply_payload = json.loads(argv[index + 1])
+
+    if mode == "cancel":
+        conn = send({"type": "cancel"})
+        print(conn.recv(65536).decode("utf-8", "ignore").strip())
+        conn.close()
+        return 0
+    if mode == "reply":
+        conn = send({"type": "reply", "corrId": reply_payload.get("corrId"),
+                     "action": reply_payload.get("action"), "values": reply_payload.get("values")})
+        print(conn.recv(65536).decode("utf-8", "ignore").strip())
+        conn.close()
+        return 0
+
+    prompt = read(PROMPT_FILE)
     env = {}
-    if os.path.exists(os.path.join(ROOT, ENV_TURN_FILE)):
-        env = json.loads(open(os.path.join(ROOT, ENV_TURN_FILE), encoding="utf-8").read() or "{}")
+    try:
+        env = json.loads(read(ENV_TURN_FILE) or "{}")
+    except Exception:
+        env = {}
+    images = []
+    image_dir = os.path.join(ROOT, IMAGE_DIR)
+    if os.path.isdir(image_dir):
+        for name in sorted(os.listdir(image_dir)):
+            path = os.path.join(image_dir, name)
+            with open(path, "rb") as handle:
+                import base64
+                images.append({"mimeType": guess_mime(name), "data": base64.b64encode(handle.read()).decode()})
 
-    conn = socket.create_connection(("127.0.0.1", port), timeout=30)
-    request = {"token": token, "prompt": prompt, "env": env,
-               "timeoutSeconds": int(os.environ.get("ACP_TURN_TIMEOUT_SECONDS", "900"))}
-    conn.sendall((json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"))
-
+    conn = send({"type": "turn", "prompt": prompt, "env": env, "images": images,
+                 "timeoutSeconds": int(os.environ.get("ACP_TURN_TIMEOUT_SECONDS", "900"))})
     buffer = b""
     while True:
         chunk = conn.recv(65536)
@@ -42,11 +92,25 @@ def main():
                 continue
             sys.stdout.write(text + "\n")
             sys.stdout.flush()
-            if text.startswith("END\t") or text.startswith("ERR\t"):
-                conn.close()
-                return 0 if text.startswith("END\t") else 3
+            if text.startswith("END\t") or text.startswith("ERR\t") or text.startswith("INFO\t"):
+                if text.startswith("END\t") or text.startswith("ERR\t"):
+                    conn.close()
+                    return 0 if text.startswith("END\t") else 3
     return 0
 
 
+def guess_mime(name):
+    lower = name.lower()
+    if lower.endswith(".png"):
+        return "image/png"
+    if lower.endswith(".jpg") or lower.endswith(".jpeg"):
+        return "image/jpeg"
+    if lower.endswith(".webp"):
+        return "image/webp"
+    if lower.endswith(".gif"):
+        return "image/gif"
+    return "application/octet-stream"
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
