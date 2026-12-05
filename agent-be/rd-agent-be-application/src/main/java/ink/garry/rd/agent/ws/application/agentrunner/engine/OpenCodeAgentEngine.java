@@ -236,6 +236,7 @@ public class OpenCodeAgentEngine {
                             .sessionNum(sessionNum)
                             .runId(runId)
                             .json(turn.structured() != null ? turn.structured() : parseJson(turn.text()))
+                            .usage(toStructuredUsage(turn.usage()))
                             .build());
                 }
                 // 与默认引擎一致：AGENT_RESULT 与本轮 REASONING 共用 message.id，并尽量带回 usage
@@ -793,6 +794,25 @@ public class OpenCodeAgentEngine {
 
     record TurnStream(String text, String messageId, String agentName, ChatUsage usage,
                       Map<String, Object> structured) {
+    }
+
+    /**
+     * ChatUsage → 结构化响应里的用模块。
+     * <p>
+     * 结构化路径此前不回填 usage，调用方（计费/统计）拿不到 token；与默认引擎对齐。
+     *
+     * @param usage 本轮用量，可空
+     * @return 结构化响应用量；无用量返回 {@code null}
+     */
+    static StructuredInvokeVO.Usage toStructuredUsage(ChatUsage usage) {
+        if (usage == null) {
+            return null;
+        }
+        return StructuredInvokeVO.Usage.builder()
+                .inputTokens(usage.getInputTokens())
+                .outputTokens(usage.getOutputTokens())
+                .totalTokens(usage.getTotalTokens())
+                .build();
     }
 
     private static String unquote(String jsonString) {
