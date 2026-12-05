@@ -84,8 +84,8 @@ public class AcpBridgeClient {
                 + " ] && kill -0 \"$(cat " + AcpWorkspaceLayout.PID_FILE + ")\" 2>/dev/null; then"
                 + " echo BRIDGE_ALIVE; else"
                 + " rm -f " + AcpWorkspaceLayout.PORT_FILE
-                + " && nohup python3 -u " + AcpWorkspaceLayout.BRIDGE_SCRIPT
-                + " >/dev/null 2>&1 & fi; }";
+                + " && " + daemonize(AcpWorkspaceLayout.BRIDGE_SCRIPT)
+                + " fi; }";
         try {
             execBridge.exec(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(), command);
         } catch (Exception ex) {
@@ -121,6 +121,27 @@ public class AcpBridgeClient {
         } catch (Exception ex) {
             return "";
         }
+    }
+
+    /**
+     * 以双重 fork 方式后台拉起脚本。
+     * <p>
+     * envd 的 {@code Process/Start} 只有在后台进程完全脱离 pty 后才结束响应；
+     * {@code nohup}/{@code setsid} 仍会让连接挂住（已实测），必须再 fork 一次由 init 收养，
+     * 否则一次 exec 会一直阻塞到桥退出。
+     *
+     * @param script 脚本相对路径
+     * @return shell 片段
+     */
+    static String daemonize(String script) {
+        String py = "import os,sys;"
+                + "pid=os.fork();"
+                + "pid and os._exit(0);"
+                + "os.setsid();"
+                + "pid=os.fork();"
+                + "pid and os._exit(0);"
+                + "os.execv(sys.executable,[sys.executable,'-u','" + script + "'])";
+        return "python3 -c \"" + py + "\" </dev/null >/dev/null 2>&1 &";
     }
 
     private static void sleep(long millis) {

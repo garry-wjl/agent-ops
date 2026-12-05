@@ -57,13 +57,16 @@ public class AcsE2bSandboxClient {
         // 本地 port-forward：连 127.0.0.1 但 Host 仍为 49983-{id}.{domain}
         System.setProperty("jdk.httpclient.allowRestrictedHeaders", "host");
         int timeoutSec = Math.max(5, properties.getRequestTimeoutSeconds());
-        this.http = HttpClient.newBuilder()
+        HttpClient.Builder builder = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(timeoutSec))
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .build();
-        log.info("AcsE2bSandboxClient initialized domain={} protocol={} template={} manager={} gateway={}",
+                .followRedirects(HttpClient.Redirect.NORMAL);
+        if ("HTTP_1_1".equalsIgnoreCase(properties.getHttpVersion())) {
+            builder.version(HttpClient.Version.HTTP_1_1);
+        }
+        this.http = builder.build();
+        log.info("AcsE2bSandboxClient initialized domain={} protocol={} template={} manager={} gateway={} httpVersion={}",
                 properties.getDomain(), properties.getProtocol(), properties.getTemplate(),
-                properties.getManagerEndpoint(), properties.getGatewayEndpoint());
+                properties.getManagerEndpoint(), properties.getGatewayEndpoint(), properties.getHttpVersion());
     }
 
     public String create(BigDecimal cpu, int memoryMb, int aliveMinutes, Map<String, String> env) {
@@ -297,7 +300,11 @@ public class AcsE2bSandboxClient {
                     .header("Authorization", basicUserHeader())
                     .POST(HttpRequest.BodyPublishers.ofByteArray(envelope))
                     .build();
+            long started = System.currentTimeMillis();
+            log.info("ACS exec start id={} cmdLen={}", sandboxId, command.length());
             HttpResponse<byte[]> response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            log.info("ACS exec done id={} status={} costMs={}", sandboxId, response.statusCode(),
+                    System.currentTimeMillis() - started);
             if (response.statusCode() / 100 != 2) {
                 throw new IOException("ACS exec HTTP " + response.statusCode() + ": "
                         + new String(response.body(), StandardCharsets.UTF_8));
@@ -402,6 +409,8 @@ public class AcsE2bSandboxClient {
                     .POST(HttpRequest.BodyPublishers.ofByteArray(multipart))
                     .build();
             HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+            log.info("ACS writeFile id={} path={} bytes={} status={}", sandboxId, absolutePath,
+                    content.length, response.statusCode());
             if (response.statusCode() / 100 != 2) {
                 throw new IOException("ACS writeFile HTTP " + response.statusCode() + ": " + response.body());
             }

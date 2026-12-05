@@ -197,6 +197,8 @@ sandbox:
   docker-image: ${SANDBOX_DOCKER_IMAGE:ubuntu:22.04}
   # 本地 Docker 沙箱网络：none=隔离外网；bridge=允许容器内调用模型
   docker-network: ${SANDBOX_DOCKER_NETWORK:none}
+  # ACS HTTP 版本：本地 port-forward 联调建议 HTTP_1_1
+  http-version: ${SANDBOX_HTTP_VERSION:HTTP_2}
   # 原地 resize（仅 ACS）：默认关闭；开启后仅下发落在边界内的规格，越界走池默认规格
   inplace-resize:
     enabled: ${SANDBOX_INPLACE_RESIZE_ENABLED:false}
