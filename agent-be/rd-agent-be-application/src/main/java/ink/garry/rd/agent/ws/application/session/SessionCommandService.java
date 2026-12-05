@@ -65,6 +65,7 @@ public class SessionCommandService {
     private final AgentQueryService agentQueryService;
     private final SandboxPoolService sandboxPoolService;
     private final OpenCodeAgentEngine openCodeAgentEngine;
+    private final ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannelResolver engineRunChannelResolver;
 
     /**
      * 创建会话：校验 Agent 状态后落库，不领取沙箱。
@@ -110,11 +111,39 @@ public class SessionCommandService {
     }
 
     /**
+     * 预热归属的通道。
+     * <p>
+     * 预热是通道实现的一部分：HTTP 通道预起 serve，ACP 通道预起桥。两者不可混用，
+     * 否则会在沙箱里拉起错误的运行时进程。
+     *
+     * @param agent 已装配的 Agent
+     * @return 通道
+     */
+    private ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel resolvePrefetchChannel(AgentDTO agent) {
+        AgentDTO.ConfigSnapshot snapshot = agent.getConfigSnapshot();
+        var profile = ink.garry.rd.agent.ws.domain.agent.valueobject.AcpEngineProfile.fromNullable(
+                snapshot.getEngineProfile(),
+                ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.ACP);
+        return engineRunChannelResolver.resolve(
+                ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.ACP, profile,
+                ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannelResolver.activeCapabilities(
+                        ink.garry.rd.agent.ws.application.agent.StructuredOutputRules.enabled(
+                                snapshot.getEnableStructuredOutput())));
+    }
+
+    /**
      * OpenCode 引擎：事务提交后异步预热沙箱 / serve / provider，尽量赶在用户首问前完成。
      */
     private void scheduleOpenCodePrefetch(AgentDTO agent, String sessionNum, String operatorId) {
         if (agent == null || agent.getConfigSnapshot() == null
-                || !"OPENCODE".equalsIgnoreCase(agent.getConfigSnapshot().getEngine())) {
+                || ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.fromLegacy(
+                        agent.getConfigSnapshot().getEngine())
+                        != ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.ACP) {
+            return;
+        }
+        // 预热绑定具体通道实现：只有走引擎私有 HTTP 通道时才起 serve；
+        // ACP 通道的预热在 P5 交付，此处不得触发器不对应的实现。
+        if (resolvePrefetchChannel(agent) != ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel.NATIVE_HTTP) {
             return;
         }
         WorkspaceContext workspaceContext = WorkspaceContextHolder.get();

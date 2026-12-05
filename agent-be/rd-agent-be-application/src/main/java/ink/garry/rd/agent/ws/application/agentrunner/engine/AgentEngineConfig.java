@@ -7,6 +7,6 @@ import org.springframework.context.annotation.Configuration;
  * 注册 {@link AgentEngineProperties}。
  */
 @Configuration
-@EnableConfigurationProperties(AgentEngineProperties.class)
+@EnableConfigurationProperties({AgentEngineProperties.class, AcpRunProperties.class})
 public class AgentEngineConfig {
 }

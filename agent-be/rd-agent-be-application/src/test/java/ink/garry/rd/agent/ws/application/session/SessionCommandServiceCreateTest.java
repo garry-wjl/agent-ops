@@ -1,6 +1,8 @@
 package ink.garry.rd.agent.ws.application.session;
 
 import ink.garry.rd.agent.ws.application.agent.AgentQueryService;
+import ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel;
+import ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannelResolver;
 import ink.garry.rd.agent.ws.application.agentrunner.engine.OpenCodeAgentEngine;
 import ink.garry.rd.agent.ws.application.sandbox.pool.SandboxPoolService;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
@@ -40,6 +42,8 @@ class SessionCommandServiceCreateTest {
     @Mock
     private OpenCodeAgentEngine openCodeAgentEngine;
     @Mock
+    private EngineRunChannelResolver engineRunChannelResolver;
+    @Mock
     private Session session;
 
     @InjectMocks
@@ -73,6 +77,8 @@ class SessionCommandServiceCreateTest {
                 .thenReturn(session);
         when(session.getNum()).thenReturn("SES-OC");
         when(session.getAgentNum()).thenReturn("AGT1");
+        // 预热归属通道：HTTP 通道才起 serve
+        when(engineRunChannelResolver.resolve(any(), any(), any())).thenReturn(EngineRunChannel.NATIVE_HTTP);
 
         sessionCommandService.createSession("AGT1", null, "t", "u1", "DEBUG_CONSOLE");
 

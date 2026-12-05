@@ -64,7 +64,7 @@ public class SegmentAccumulator {
     public void accept(Event event) {
         if (event == null) return;
         Msg msg = event.getMessage();
-        boolean opencode = isOpencode(msg);
+        boolean opencode = isIncremental(msg);
         if (!event.isLast()) {
             if (event.getType() == EventType.REASONING && msg != null) {
                 for (ContentBlock b : event.getMessage().getContent()) {
@@ -102,9 +102,24 @@ public class SegmentAccumulator {
         // 与 FE useInvokeStream 协议一致(在 case 分支里跳过)
     }
 
-    private static boolean isOpencode(Msg msg) {
-        return msg != null && msg.getMetadata() != null
-                && "opencode".equals(String.valueOf(msg.getMetadata().get("agentops.engine")));
+    /**
+     * 是否为增量帧。
+     * <p>
+     * 新通道统一携带 {@code agentops.incremental=true}；无该标记时回退判断
+     * {@code agentops.engine=opencode}，保证灰度期两条通道渲染一致。
+     *
+     * @param msg 消息
+     * @return 是否按增量累积
+     */
+    private static boolean isIncremental(Msg msg) {
+        if (msg == null || msg.getMetadata() == null) {
+            return false;
+        }
+        Object flag = msg.getMetadata().get("agentops.incremental");
+        if (flag != null && "true".equalsIgnoreCase(String.valueOf(flag))) {
+            return true;
+        }
+        return "opencode".equals(String.valueOf(msg.getMetadata().get("agentops.engine")));
     }
 
     /** 从累积的 tool_use 段派生 StepChain(保留旧字段持久化,FE 老降级路径可用) */

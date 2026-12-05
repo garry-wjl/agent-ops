@@ -714,19 +714,45 @@ public class AgentQueryService {
                 .remark(v.getRemark())
                 .enableStructuredOutput(snapshotStructured(v.getConfigSnapshot()))
                 .engine(snapshotEngine(v.getConfigSnapshot()))
+                .engineProfile(snapshotEngineProfile(v.getConfigSnapshot()))
                 .build();
     }
 
     /** 版本快照上的引擎。解析失败或未填按 DEFAULT。 */
     private static String snapshotEngine(String configSnapshot) {
+        ConfigSnapshot snapshot = parseSnapshot(configSnapshot);
+        return snapshot == null ? "DEFAULT" : snapshot.engineOrDefault().name();
+    }
+
+    /**
+     * 版本快照上的 ACP 引擎画像。默认引擎或未填返回 {@code null}。
+     *
+     * @param configSnapshot 快照 JSON
+     * @return 画像名
+     */
+    private static String snapshotEngineProfile(String configSnapshot) {
+        ConfigSnapshot snapshot = parseSnapshot(configSnapshot);
+        if (snapshot == null) {
+            return null;
+        }
+        var profile = snapshot.profileOrDefault();
+        return profile == null ? null : profile.name();
+    }
+
+    /**
+     * 解析快照 JSON，失败按空处理。
+     *
+     * @param configSnapshot 快照 JSON
+     * @return 配置快照；解析失败返回 {@code null}
+     */
+    private static ConfigSnapshot parseSnapshot(String configSnapshot) {
         if (StrUtil.isBlank(configSnapshot)) {
-            return "DEFAULT";
+            return null;
         }
         try {
-            ConfigSnapshot snapshot = JSON.parseObject(configSnapshot, ConfigSnapshot.class);
-            return snapshot == null || snapshot.getEngine() == null ? "DEFAULT" : snapshot.getEngine().name();
+            return JSON.parseObject(configSnapshot, ConfigSnapshot.class);
         } catch (RuntimeException ex) {
-            return "DEFAULT";
+            return null;
         }
     }
 
@@ -907,8 +933,9 @@ public class AgentQueryService {
         vo.setDescription(a.getDescription());
         vo.setStatus(a.getStatus());
         vo.setCreationMode(a.getCreationMode());
-        vo.setEngine(snapshot == null || snapshot.getEngine() == null
-                ? "DEFAULT" : snapshot.getEngine().name());
+        vo.setEngine(snapshot == null ? "DEFAULT" : snapshot.engineOrDefault().name());
+        vo.setEngineProfile(snapshot == null || snapshot.profileOrDefault() == null
+                ? null : snapshot.profileOrDefault().name());
         CreationMode mode = CreationMode.valueOf(a.getCreationMode());
         vo.setAgentSource(deriveAgentSource(mode));
         vo.setCreateTime(a.getCreateTime());

@@ -78,8 +78,10 @@ public class OpenCodeToolBridgeService {
         AgentDTO agent = agentQueryService.loadAgentForDebug(
                 session.getAgentNum(), session.getAgentVersionNum());
         if (agent == null || agent.getConfigSnapshot() == null
-                || !"OPENCODE".equalsIgnoreCase(agent.getConfigSnapshot().getEngine())) {
-            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "非 OpenCode 会话");
+                || ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.fromLegacy(
+                        agent.getConfigSnapshot().getEngine())
+                        != ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.ACP) {
+            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "非 ACP 会话");
         }
         Map<String, String> inbound = loadInboundHeaders(sessionNum);
         List<AgentTool> tools = buildBoundFunctionTools(agent.getConfigSnapshot(), inbound);

@@ -84,7 +84,7 @@ class OpenCodeToolBridgeServiceTest {
     }
 
     @Test
-    void execute_rejectsNonOpenCodeSession() {
+    void execute_rejectsNonAcpSession() {
         when(sessionRepository.findByNum("SES")).thenReturn(session("SES", "AGT1", "V1"));
         when(agentQueryService.loadAgentForDebug("AGT1", "V1")).thenReturn(AgentDTO.builder()
                 .configSnapshot(AgentDTO.ConfigSnapshot.builder().engine("DEFAULT").build())
@@ -92,7 +92,7 @@ class OpenCodeToolBridgeServiceTest {
 
         BusinessException ex = assertThrows(BusinessException.class,
                 () -> service.execute("SES", "r1", "ping", Map.of()));
-        assertTrue(ex.getMessage().contains("OpenCode"));
+        assertTrue(ex.getMessage().contains("ACP"));
     }
 
     @Test
