@@ -32,6 +32,9 @@ public class AcpRunProperties {
      */
     private EngineRunChannel defaultTransport = EngineRunChannel.NATIVE_HTTP;
 
+    /** 桥启动等待上限；覆盖引擎冷启动（本地模拟器下会明显变长） */
+    private Duration bridgeStartTimeout = Duration.ofSeconds(60);
+
     /** 桥空闲退出时长；必须大于 hitlTimeout，且存在未决表单请求时不参与计时 */
     private Duration bridgeIdleTimeout = Duration.ofMinutes(32);
 

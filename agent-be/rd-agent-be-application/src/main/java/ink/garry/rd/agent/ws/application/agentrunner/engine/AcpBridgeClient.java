@@ -1,6 +1,7 @@
 package ink.garry.rd.agent.ws.application.agentrunner.engine;
 
 import ink.garry.rd.agent.ws.client.common.BizCode;
+import ink.garry.rd.agent.ws.domain.sandbox.valueobject.AcpWorkspaceLayout;
 import ink.garry.rd.agent.ws.facade.exception.BusinessException;
 import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxCommandResult;
 import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxExecBridge;
@@ -23,12 +24,12 @@ import java.util.function.Consumer;
 @RequiredArgsConstructor
 public class AcpBridgeClient {
 
-    /** 桥启动等待上限：100 次 × 200ms */
-    private static final int BRIDGE_WAIT_ROUNDS = 100;
-    private static final long BRIDGE_WAIT_MILLIS = 200L;
+    /** 桥就绪轮询间隔 */
+    private static final long BRIDGE_POLL_MILLIS = 500L;
 
     private final OpenSandboxExecBridge execBridge;
     private final SandboxProperties sandboxProperties;
+    private final AcpRunProperties acpRunProperties;
 
     /**
      * 写入配置面与运行面文件。
@@ -61,24 +62,72 @@ public class AcpBridgeClient {
      * @param root       工作区根目录
      */
     public void ensureBridge(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        long deadline = System.currentTimeMillis() + acpRunProperties.getBridgeStartTimeout().toMillis();
+        startBridge(instanceId, sessionNum, env, root);
+        while (System.currentTimeMillis() < deadline) {
+            if (bridgeReady(instanceId, sessionNum, env, root)) {
+                return;
+            }
+            sleep(BRIDGE_POLL_MILLIS);
+        }
+        throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                "ACP 桥启动超时(" + acpRunProperties.getBridgeStartTimeout().toSeconds() + "s)"
+                        + tail(readLogTail(instanceId, sessionNum, env, root)));
+    }
+
+    /**
+     * 拉起桥进程。已在运行（pidfile 指向存活进程）则跳过，避免重复起进程抢端口。
+     */
+    private void startBridge(String instanceId, String sessionNum, Map<String, String> env, String root) {
         String command = "cd " + quote(root)
-                + " && (pgrep -f agentops-acp-bridge.py >/dev/null 2>&1"
-                + " || nohup python3 -u .agentops-acp-bridge.py >/dev/null 2>&1 &)"
-                + " ; for i in $(seq 1 " + BRIDGE_WAIT_ROUNDS + "); do"
-                + " [ -s .agentops-acp.port ] && exit 0; sleep " + (BRIDGE_WAIT_MILLIS / 1000.0) + "; done; exit 1";
+                + " && { if [ -f " + AcpWorkspaceLayout.PID_FILE
+                + " ] && kill -0 \"$(cat " + AcpWorkspaceLayout.PID_FILE + ")\" 2>/dev/null; then"
+                + " echo BRIDGE_ALIVE; else"
+                + " rm -f " + AcpWorkspaceLayout.PORT_FILE
+                + " && nohup python3 -u " + AcpWorkspaceLayout.BRIDGE_SCRIPT
+                + " >/dev/null 2>&1 & fi; }";
+        try {
+            execBridge.exec(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(), command);
+        } catch (Exception ex) {
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                    "ACP 桥拉起失败: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * 桥是否就绪：端口文件已写入非空内容。
+     */
+    private boolean bridgeReady(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        String command = "cd " + quote(root) + " && [ -s " + AcpWorkspaceLayout.PORT_FILE + " ] && exit 0; exit 1";
         try {
             OpenSandboxCommandResult result = execBridge.exec(instanceId, sessionNum, env,
                     sandboxProperties.getTtlMinutes(), command);
-            if (result.exitCode() == null || result.exitCode() != 0) {
-                String stderr = result.stderr() == null ? "" : result.stderr();
-                throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
-                        "ACP 桥启动失败: " + tail(stderr));
-            }
-        } catch (BusinessException ex) {
-            throw ex;
+            return result.exitCode() != null && result.exitCode() == 0;
         } catch (Exception ex) {
-            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
-                    "ACP 桥启动失败: " + ex.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 读取桥日志尾部，用于失败时给出可诊断信息。
+     */
+    private String readLogTail(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        String command = "cd " + quote(root) + " && tail -n 20 " + AcpWorkspaceLayout.LOG_FILE + " 2>/dev/null";
+        try {
+            OpenSandboxCommandResult result = execBridge.exec(instanceId, sessionNum, env,
+                    sandboxProperties.getTtlMinutes(), command);
+            String output = result.stdout() == null ? "" : result.stdout().trim();
+            return output.isEmpty() ? "" : ": " + tail(output);
+        } catch (Exception ex) {
+            return "";
+        }
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
         }
     }
 

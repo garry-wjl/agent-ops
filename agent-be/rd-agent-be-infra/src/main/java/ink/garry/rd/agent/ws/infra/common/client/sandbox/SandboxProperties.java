@@ -126,6 +126,13 @@ public class SandboxProperties {
     private String dockerImage = "ubuntu:22.04";
 
     /**
+     * 本地 Docker 沙箱网络（仅 {@link #mock}=true 时生效）。
+     * <p>默认 {@code none}：隔离外网，与 Harness 本地沙箱保持一致。
+     * 需要在容器内真实调用模型时改为 {@code bridge}。
+     */
+    private String dockerNetwork = "none";
+
+    /**
      * 原地 resize（仅 ACS，E2B {@code InplaceUpdate}）。
      * <p>默认关闭：开启后仅当目标规格落在边界内才下发 E2B metadata；
      * 越界不下发，避免沙箱卡在 {@code InplaceUpdating/dead} 把预热池打挂。

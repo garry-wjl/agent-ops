@@ -46,6 +46,8 @@ public class AcpFrameTranslator {
     private final StringBuilder thinking = new StringBuilder();
     private final List<ContentBlock> blocks = new ArrayList<>();
     private final Set<String> toolSeen = new LinkedHashSet<>();
+    /** 工具调用编号 → 工具名，完成帧通常不带 title，用它补齐 */
+    private final Map<String, String> toolNames = new HashMap<>();
     private final Set<String> toolResultSeen = new LinkedHashSet<>();
     /** 本轮用量原始 JSON，来自 END 帧；空表示引擎未上报 */
     private String rawUsage;
@@ -178,9 +180,10 @@ public class AcpFrameTranslator {
                 return List.of();
             }
             String output = readString(payload, "rawOutput");
+            String title = readString(payload, "title");
             ToolResultBlock result = ToolResultBlock.builder()
                     .id(callId)
-                    .name(readString(payload, "title"))
+                    .name(title.isEmpty() ? toolNames.getOrDefault(callId, "") : title)
                     .output(output.isEmpty() ? List.of() : List.of(TextBlock.builder().text(output).build()))
                     .state("failed".equals(status) ? ToolResultState.ERROR : ToolResultState.SUCCESS)
                     .build();
@@ -196,9 +199,13 @@ public class AcpFrameTranslator {
             return List.of();
         }
         Object rawInput = update.get("rawInput");
+        String toolTitle = readString(payload, "title");
+        if (!toolTitle.isEmpty()) {
+            toolNames.put(callId, toolTitle);
+        }
         ToolUseBlock block = ToolUseBlock.builder()
                 .id(callId)
-                .name(readString(payload, "title"))
+                .name(toolTitle)
                 .input(rawInput instanceof Map<?, ?> map ? (Map<String, Object>) map : Map.of())
                 .build();
         blocks.add(block);

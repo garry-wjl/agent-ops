@@ -24,6 +24,7 @@ import uuid
 ROOT = os.getcwd()
 ENGINE_FILE = ".agentops-engine.json"
 PORT_FILE = ".agentops-acp.port"
+PID_FILE = ".agentops-acp.pid"
 TOKEN_FILE = ".agentops-acp.token"
 SESSION_FILE = ".agentops-acp-session"
 LOG_FILE = ".agentops-acp.log"
@@ -262,6 +263,8 @@ def main():
     token = uuid.uuid4().hex
     with open(os.path.join(ROOT, TOKEN_FILE), "w", encoding="utf-8") as handle:
         handle.write(token)
+    with open(os.path.join(ROOT, PID_FILE), "w", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()))
 
     engine = Engine(config.get("command"), config.get("args") or [], env)
     threading.Thread(target=engine.reader, daemon=True).start()
