@@ -58,11 +58,15 @@ class Engine:
         self.client = None
         self.hitl = {}
         self.last_activity = time.time()
+        # 引擎进程代号：重启后代号 +1，旧读线程据此静默退出，不向当前 turn 误报 ENGINE_EXIT
+        self.generation = 0
 
     # ---------- 进程 ----------
 
     def start(self):
-        self.process = subprocess.Popen(
+        self.generation += 1
+        generation = self.generation
+        process = subprocess.Popen(
             [self.command] + self.args,
             cwd=ROOT,
             stdin=subprocess.PIPE,
@@ -72,9 +76,12 @@ class Engine:
             bufsize=1,
             universal_newlines=True,
         )
-        threading.Thread(target=self.reader, daemon=True).start()
+        self.process = process
+        threading.Thread(target=self.reader, args=(generation, process), daemon=True).start()
 
     def stop(self):
+        # 先作废当前代号：主动重启时旧读线程不得再把退出信号写给正在进行的 turn
+        self.generation += 1
         try:
             if self.process is not None and self.process.poll() is None:
                 self.process.kill()
@@ -120,8 +127,10 @@ class Engine:
 
     # ---------- 读线程 ----------
 
-    def reader(self):
-        for raw in self.process.stdout:
+    def reader(self, generation, process):
+        for raw in process.stdout:
+            if generation != self.generation:
+                return
             raw = raw.strip()
             if not raw:
                 continue
@@ -138,7 +147,11 @@ class Engine:
                 threading.Thread(target=self.handle_request, args=(message,), daemon=True).start()
                 continue
             self.handle_notification(message)
-        log("引擎进程退出 code=%s" % self.process.poll())
+        if generation != self.generation:
+            # 主动重启/退出导致的旧进程结束，不算本轮失败
+            log("旧引擎进程退出 code=%s（已重启，忽略）" % process.poll())
+            return
+        log("引擎进程退出 code=%s" % process.poll())
         self.write_client("ERR\t" + json.dumps(
             {"code": "ENGINE_EXIT", "message": "engine exited"}, ensure_ascii=False))
 
@@ -341,8 +354,9 @@ def handle_client(conn, engine, token, state):
         static_env = {k: str(v) for k, v in (read_json(ENGINE_FILE, {}).get("env") or {}).items()}
         fingerprint = env_fingerprint(static_env)
         if fingerprint != state.get("env_fingerprint"):
+            changed = sorted(set(static_env) ^ set(state.get("env_keys") or []))
             if engine.process is not None and engine.process.poll() is None:
-                log("引擎启动环境变化，重启引擎")
+                log("引擎启动环境变化，重启引擎 changed=%s" % ",".join(changed))
                 engine.stop()
             merged = dict(os.environ)
             merged.update(static_env)
@@ -351,6 +365,7 @@ def handle_client(conn, engine, token, state):
             initialize(engine, state.get("form_enabled", False))
             engine.session_id, state["session_new"] = open_session(engine)
             state["env_fingerprint"] = fingerprint
+            state["env_keys"] = sorted(static_env)
             if state["session_new"]:
                 engine.write_client("INFO\t" + json.dumps({"sessionNew": True}, ensure_ascii=False))
 
@@ -427,7 +442,9 @@ def main():
 
     idle_timeout = int(config.get("idleTimeoutSeconds") or 0)
     form_enabled = bool(config.get("userFormInput"))
-    state = {"env_fingerprint": env_fingerprint({k: str(v) for k, v in (config.get("env") or {}).items()}),
+    static_env = {k: str(v) for k, v in (config.get("env") or {}).items()}
+    state = {"env_fingerprint": env_fingerprint(static_env),
+             "env_keys": sorted(static_env),
              "form_enabled": form_enabled,
              "session_new": False}
 

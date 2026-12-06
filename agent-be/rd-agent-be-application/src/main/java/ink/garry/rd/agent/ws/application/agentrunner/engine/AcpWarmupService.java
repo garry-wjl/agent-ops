@@ -1,7 +1,6 @@
 package ink.garry.rd.agent.ws.application.agentrunner.engine;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import ink.garry.rd.agent.ws.application.agentrunner.sandbox.HeaderEnvInjector;
 import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxProvisioner;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
 import ink.garry.rd.agent.ws.domain.agent.valueobject.AcpEngineProfile;
@@ -56,10 +55,9 @@ public class AcpWarmupService {
         AcpRunProperties.Profile profileConfig = properties.profileOf(profile);
         String template = profileConfig.getTemplate() == null || profileConfig.getTemplate().isBlank()
                 ? sandboxProperties.getOpencodeTemplate() : profileConfig.getTemplate();
-        Map<String, String> env = new LinkedHashMap<>();
-        env.put("PYTHONUNBUFFERED", "1");
-        env.put("AGENTOPS_SESSION_NUM", sessionNum);
-        env.putAll(HeaderEnvInjector.resolve(snapshot, Map.of()));
+        // 预热与首问必须写出完全一致的引擎启动环境，否则首问会触发桥重启引擎
+        Map<String, String> engineEnv = AcpAgentEngine.engineStartEnv(sessionNum);
+        Map<String, String> env = new LinkedHashMap<>(engineEnv);
         String root = sandboxProperties.resolveWorkspaceRoot();
         try {
             long started = System.currentTimeMillis();
@@ -68,7 +66,7 @@ public class AcpWarmupService {
             Map<String, String> files = new HashMap<>();
             files.put(AcpWorkspaceLayout.BRIDGE_SCRIPT, scriptRepository.bridgeScript());
             files.put(AcpWorkspaceLayout.TURN_SCRIPT, scriptRepository.turnScript());
-            files.put(AcpWorkspaceLayout.ENGINE_FILE, engineConfig(profileConfig, snapshot, env));
+            files.put(AcpWorkspaceLayout.ENGINE_FILE, engineConfig(profileConfig, snapshot, engineEnv));
             // 不写 prompt 文件：预热与首问并发时会把首问的 prompt 覆盖成空
             files.put(MCP_FILE, "[]");
             bridgeClient.pushWorkspace(instanceId, sessionNum, env, root, files);

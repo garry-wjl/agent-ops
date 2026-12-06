@@ -120,12 +120,13 @@ public class AcpAgentEngine {
                 log.info("[acp] turn start sessionNum={} profile={} model={}",
                         sessionNum, profile, credential.modelId());
                 phase(sessionNum, runId, "acp_turn_start", t0);
+                // 引擎启动环境必须与会话绑定、跨轮稳定：入站头（如 API_TOKEN）每轮可能不同，
+                // 一旦写进 .agentops-engine.json，桥会判定"启动环境变化"并在本轮开头重启引擎。
+                // 入站头只进 .agentops-env.turn，供工具桥按轮读取。
+                Map<String, String> engineEnv = engineStartEnv(sessionNum);
                 Map<String, String> env = new LinkedHashMap<>(HeaderEnvInjector.resolve(snapshot, inbound));
-                env.put("PYTHONUNBUFFERED", "1");
-                env.put("AGENTOPS_SESSION_NUM", sessionNum);
+                env.putAll(engineEnv);
                 envRef.putAll(env);
-                // 每轮变化的值只写 .agentops-env.turn，不进引擎进程环境：
-                // 否则引擎启动环境每轮都变，会触发桥重启引擎并丢会话
                 Map<String, String> turnEnv = new LinkedHashMap<>(env);
                 if (runId != null && !runId.isBlank()) {
                     turnEnv.put("AGENTOPS_RUN_ID", runId);
@@ -141,16 +142,18 @@ public class AcpAgentEngine {
                 String prompt = OpenCodeAgentEngine.buildPrompt(snapshot, content,
                         StructuredOutputRules.thinkingOn(snapshot.getEnableThinking()));
 
-                Map<String, String> files = new LinkedHashMap<>(renderer.render(
-                        new EngineConfigContext(workspaceNum, sessionNum, snapshot, credential, prompt, schema)));
+                EngineConfigContext renderContext = new EngineConfigContext(
+                        workspaceNum, sessionNum, snapshot, credential, prompt, schema);
+                Map<String, String> files = new LinkedHashMap<>(renderer.render(renderContext));
                 files.put(AcpWorkspaceLayout.BRIDGE_SCRIPT, scriptRepository.bridgeScript());
                 files.put(AcpWorkspaceLayout.TURN_SCRIPT, scriptRepository.turnScript());
-                if (!renderer.env(new EngineConfigContext(workspaceNum, sessionNum, snapshot, credential,
-                        prompt, schema)).isEmpty()) {
-                    env.putAll(renderer.env(new EngineConfigContext(workspaceNum, sessionNum, snapshot,
-                            credential, prompt, schema)));
+                Map<String, String> rendererEnv = renderer.env(renderContext);
+                if (!rendererEnv.isEmpty()) {
+                    engineEnv.putAll(rendererEnv);
+                    env.putAll(rendererEnv);
+                    turnEnv.putAll(rendererEnv);
                 }
-                files.put(AcpWorkspaceLayout.ENGINE_FILE, engineConfig(profileConfig, snapshot, env));
+                files.put(AcpWorkspaceLayout.ENGINE_FILE, engineConfig(profileConfig, snapshot, engineEnv));
                 files.put(AcpWorkspaceLayout.ENV_TURN_FILE, turnEnv(turnEnv, credential, sessionNum));
                 files.put(MCP_FILE, mcpServers(snapshot, inbound));
                 files.put(IMAGES_FILE, images(content));
@@ -210,6 +213,23 @@ public class AcpAgentEngine {
                         "ACP 执行失败: " + ex.getMessage()));
             }
         });
+    }
+
+    /**
+     * 引擎进程启动环境：只放与会话绑定、跨轮稳定的值。
+     * <p>
+     * 入站请求头（如 API_TOKEN）每轮可能不同，一旦进入 {@code .agentops-engine.json}，
+     * 桥会判定"启动环境变化"并在本轮开头重启引擎——旧读线程会把 ENGINE_EXIT 写给当前
+     * turn，直接导致整轮失败。因此这类值只写 {@code .agentops-env.turn}。
+     *
+     * @param sessionNum 会话编号
+     * @return 启动环境（可变副本）
+     */
+    static Map<String, String> engineStartEnv(String sessionNum) {
+        Map<String, String> env = new LinkedHashMap<>();
+        env.put("PYTHONUNBUFFERED", "1");
+        env.put("AGENTOPS_SESSION_NUM", sessionNum);
+        return env;
     }
 
     /**
