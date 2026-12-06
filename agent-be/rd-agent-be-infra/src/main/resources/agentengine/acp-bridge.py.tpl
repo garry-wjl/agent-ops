@@ -60,6 +60,13 @@ class Engine:
         self.last_activity = time.time()
         # 引擎进程代号：重启后代号 +1，旧读线程据此静默退出，不向当前 turn 误报 ENGINE_EXIT
         self.generation = 0
+        # 是否有一个 session/prompt 还没收到响应（异常结束会留下"active prompt"，使后续轮次永久失败）
+        self.prompt_pending = False
+        # 挂起 prompt 的归属（prompt_id），避免旧轮次的收尾逻辑误杀新轮次
+        self.pending_owner = None
+        # 轮次序号 + 生命周期锁：旧轮次收尾不得重启已被新轮次接管的引擎
+        self.turn_seq = 0
+        self.lifecycle = threading.Lock()
 
     # ---------- 进程 ----------
 
@@ -78,6 +85,22 @@ class Engine:
         )
         self.process = process
         threading.Thread(target=self.reader, args=(generation, process), daemon=True).start()
+
+    def restart(self, form_enabled):
+        """重启引擎进程并重建会话，用于回收异常结束的轮次。
+
+        引擎侧若残留 active prompt，后续 session/prompt 会被直接拒绝，只能重启进程清掉。
+
+        @return 引擎会话是否为新建
+        """
+        self.stop()
+        self.start()
+        initialize(self, form_enabled)
+        session_id, session_new = open_session(self)
+        self.session_id = session_id
+        self.prompt_pending = False
+        self.pending_owner = None
+        return session_new
 
     def stop(self):
         # 先作废当前代号：主动重启时旧读线程不得再把退出信号写给正在进行的 turn
@@ -343,6 +366,8 @@ def handle_client(conn, engine, token, state):
 
     # turn
     engine.client = conn
+    my_turn = None
+    prompt_id = None
     try:
         # 每轮 env 只落文件供工具桥读取，不改引擎进程环境
         # （否则每轮 env 都不同，桥会重启引擎并丢掉会话）
@@ -373,11 +398,32 @@ def handle_client(conn, engine, token, state):
         for image in request.get("images") or []:
             content.append({"type": "image", "mimeType": image.get("mimeType"),
                             "data": image.get("data")})
-        engine.forwarding = True
-        prompt_id = engine.send("session/prompt", {"sessionId": engine.session_id, "prompt": content})
+
+        # 串行化轮次切换：上一轮异常结束（客户端被杀/断流）时，引擎侧可能还挂着
+        # active prompt，直接发新一轮会被拒绝，先重启引擎把残留轮次回收掉。
+        with engine.lifecycle:
+            if engine.prompt_pending:
+                log("上一轮 prompt 仍挂起，重启引擎回收")
+                state["session_new"] = engine.restart(state.get("form_enabled", False))
+                state["env_fingerprint"] = fingerprint
+                state["env_keys"] = sorted(static_env)
+                if state["session_new"]:
+                    engine.write_client("INFO\t" + json.dumps({"sessionNew": True}, ensure_ascii=False))
+            engine.turn_seq += 1
+            my_turn = engine.turn_seq
+            engine.forwarding = True
+            engine.prompt_pending = True
+            engine.pending_owner = None
+            my_generation = engine.generation
+            prompt_id = engine.send("session/prompt",
+                                    {"sessionId": engine.session_id, "prompt": content})
+            engine.pending_owner = prompt_id
         deadline = time.time() + int(request.get("timeoutSeconds", 900))
         response = None
         while time.time() < deadline:
+            if engine.generation != my_generation:
+                # 引擎已被别的轮次重启，本轮的 prompt 已作废
+                break
             with engine.lock:
                 if prompt_id in engine.pending:
                     response = engine.pending.pop(prompt_id)
@@ -385,6 +431,9 @@ def handle_client(conn, engine, token, state):
             if engine.process.poll() is not None:
                 break
             time.sleep(0.05)
+        if response is not None and engine.pending_owner == prompt_id:
+            engine.prompt_pending = False
+            engine.pending_owner = None
         if response is not None and response.get("error"):
             err = response.get("error") or {}
             log("session/prompt 失败: %s" % json.dumps(err, ensure_ascii=False)[:500])
@@ -416,6 +465,16 @@ def handle_client(conn, engine, token, state):
         engine.client = None
         engine.forwarding = False
         engine.last_activity = time.time()
+        with engine.lifecycle:
+            if (engine.turn_seq == my_turn and engine.prompt_pending
+                    and engine.pending_owner == prompt_id):
+                # 本轮异常结束（客户端死亡 / 超时 / 写回失败）：不清理会在引擎里留下
+                # "Session already has an active ACP prompt"，后续每一轮都会被拒。
+                log("轮次异常结束，引擎 prompt 仍挂起：重启引擎回收")
+                try:
+                    state["session_new"] = engine.restart(state.get("form_enabled", False))
+                except Exception as restart_exc:
+                    log("重启引擎失败: %s" % restart_exc)
         try:
             conn.close()
         except OSError:

@@ -27,10 +27,23 @@ def read(path):
         return handle.read()
 
 
+def turn_timeout_seconds():
+    """本轮最长等待（含模型长思考/长工具）；不能用一个很短的空闲超时，
+    否则引擎安静超过该时长就会把 turn 客户端踢死，本轮以「桥未返回 END」失败。"""
+    try:
+        value = int(os.environ.get("ACP_TURN_TIMEOUT_SECONDS", "900"))
+    except ValueError:
+        value = 900
+    return max(60, value)
+
+
 def connect():
     port = int(read(PORT_FILE).strip())
     token = read(TOKEN_FILE).strip()
-    return socket.create_connection(("127.0.0.1", port), timeout=30), token
+    conn = socket.create_connection(("127.0.0.1", port), timeout=30)
+    # 连上后按整轮超时等待：引擎可能长时间无 session/update（长思考、长工具、表单等待）
+    conn.settimeout(turn_timeout_seconds())
+    return conn, token
 
 
 def send(payload):
@@ -84,7 +97,7 @@ def main(argv):
             images = []
 
     conn = send({"type": "turn", "prompt": prompt, "env": env, "images": images,
-                 "timeoutSeconds": int(os.environ.get("ACP_TURN_TIMEOUT_SECONDS", "900"))})
+                 "timeoutSeconds": turn_timeout_seconds()})
     buffer = b""
     while True:
         chunk = conn.recv(65536)
