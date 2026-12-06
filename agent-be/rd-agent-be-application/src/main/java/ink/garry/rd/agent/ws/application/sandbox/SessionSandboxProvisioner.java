@@ -56,6 +56,25 @@ public class SessionSandboxProvisioner {
      */
     public String ensure(String keyPrefix, String sessionNum, AgentDTO.ConfigSnapshot snapshot,
                          Map<String, String> env, String template, Consumer<String> phase) {
+        // 预热与首问可能并发领取：加锁避免同一会话起两个沙箱、两个桥
+        org.redisson.api.RLock lock = redissonClient.getLock(keyPrefix + "prepare-lock:" + sessionNum);
+        boolean locked = false;
+        try {
+            locked = lock.tryLock(5, 60, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
+        try {
+            return ensureLocked(keyPrefix, sessionNum, snapshot, env, template, phase);
+        } finally {
+            if (locked && lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    private String ensureLocked(String keyPrefix, String sessionNum, AgentDTO.ConfigSnapshot snapshot,
+                                Map<String, String> env, String template, Consumer<String> phase) {
         RBucket<String> bucket = redissonClient.getBucket(keyPrefix + sessionNum);
         String existing = bucket.get();
         if (existing != null && sandboxContainerGateway.isAlive(existing)) {

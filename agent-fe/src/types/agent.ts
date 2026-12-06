@@ -622,3 +622,28 @@ export interface AgentPageQuery
   pageNo: number;
   pageSize: number;
 }
+/** ACP 引擎画像选项（与后端 AcpEngineProfile 对齐） */
+export const ENGINE_PROFILES: { value: string; label: string }[] = [
+  { value: 'OPENCODE', label: 'OpenCode' },
+  { value: 'CODEBUDDY', label: 'CodeBuddy' },
+  { value: 'QWEN_CODE', label: 'Qwen Code' },
+  { value: 'CLAUDE_CODE', label: 'Claude Code' },
+];
+
+/**
+ * 画像能力表（与后端 EngineCapabilityCatalog 对齐）。
+ * 新建 Agent 时没有后端能力数据，前端据此禁用开关；编辑时后端也会校验。
+ */
+export const ENGINE_CAPABILITIES: Record<string, { structuredOutput: boolean; userFormInput: boolean }> = {
+  DEFAULT: { structuredOutput: true, userFormInput: true },
+  OPENCODE: { structuredOutput: true, userFormInput: true },
+  CODEBUDDY: { structuredOutput: false, userFormInput: false },
+  QWEN_CODE: { structuredOutput: false, userFormInput: false },
+  CLAUDE_CODE: { structuredOutput: false, userFormInput: false },
+};
+
+/** 取某个引擎/画像的能力 */
+export function engineCapabilities(engine?: string | null, profile?: string | null) {
+  const key = isAcpEngine(engine) ? (profile || 'OPENCODE') : 'DEFAULT';
+  return ENGINE_CAPABILITIES[key] ?? ENGINE_CAPABILITIES.OPENCODE;
+}

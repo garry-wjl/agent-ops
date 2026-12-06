@@ -42,6 +42,19 @@ public interface AgentRunEventStore {
     Optional<String> findRunningRunId(String sessionNum);
 
     /**
+     * 登记用户取消请求（跨实例可见）；producer 侧轮询到后终止本轮。
+     *
+     * @param runId run 编号
+     */
+    void requestCancel(String runId);
+
+    /**
+     * @param runId run 编号
+     * @return 是否已有用户取消请求
+     */
+    boolean isCancelRequested(String runId);
+
+    /**
      * @param runId run 编号
      * @return 元数据，不存在则 empty
      */

@@ -257,6 +257,8 @@ export type SsePlatformEvent =
   | { event: 'user_input.required'; data: UserInputSsePayload; id?: string }
   | { event: 'user_input.accepted'; data: Record<string, unknown>; id?: string }
   | { event: 'user_input.rejected'; data: Record<string, unknown>; id?: string }
+  | { event: 'agent.plan'; data: { runId?: string; sessionId?: string; steps?: { title?: string; status?: string }[] }; id?: string }
+  | { event: 'agent.usage'; data: { runId?: string; sessionId?: string; used?: number; size?: number; cost?: string }; id?: string }
   | { event: 'error'; data: { code?: number; message: string; trace_id?: string }; id?: string };
 
 /* ============================================================

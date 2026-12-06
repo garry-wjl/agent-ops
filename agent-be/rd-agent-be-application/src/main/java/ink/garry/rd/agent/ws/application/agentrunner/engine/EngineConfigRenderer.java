@@ -24,4 +24,14 @@ public interface EngineConfigRenderer {
      * @return 相对会话工作区根的 路径 → 内容；不含运行面脚本
      */
     Map<String, String> render(EngineConfigContext context);
+
+    /**
+     * 引擎需要的额外环境变量（凭证等）。默认无。
+     *
+     * @param context 渲染入参
+     * @return 环境变量表
+     */
+    default Map<String, String> env(EngineConfigContext context) {
+        return Map.of();
+    }
 }

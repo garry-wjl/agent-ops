@@ -109,6 +109,36 @@ public class UserInputHitlService {
     }
 
     /**
+     * 取消某 run 上所有挂起的表单请求（用户主动取消本轮时调用）。
+     *
+     * @param runId run 编号
+     * @return 被唤醒的挂起请求数
+     */
+    public int cancelByRunId(String runId) {
+        if (StrUtil.isBlank(runId)) {
+            return 0;
+        }
+        int cancelled = 0;
+        for (Pending pending : pendings.values()) {
+            if (pending == null || !runId.equals(pending.getRunId())) {
+                continue;
+            }
+            Answer answer = Answer.builder()
+                    .requestId(pending.getRequestId())
+                    .action("cancel")
+                    .values(Map.of())
+                    .build();
+            if (pending.getSink().tryEmitValue(answer).isSuccess()) {
+                cancelled++;
+            }
+        }
+        if (cancelled > 0) {
+            log.info("[user-input-hitl] run cancelled, released pendings runId={} count={}", runId, cancelled);
+        }
+        return cancelled;
+    }
+
+    /**
      * 将 Answer 转为 ToolResultBlock（供 Agent 续跑）。
      */
     public static ToolResultBlock toToolResult(Pending pending, Answer answer) {

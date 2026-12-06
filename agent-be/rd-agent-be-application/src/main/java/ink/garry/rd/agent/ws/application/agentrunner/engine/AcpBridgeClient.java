@@ -10,6 +10,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.Consumer;
 
@@ -26,6 +27,11 @@ public class AcpBridgeClient {
 
     /** 桥就绪轮询间隔 */
     private static final long BRIDGE_POLL_MILLIS = 500L;
+    /** 桥启动互斥锁文件（沙箱内） */
+    private static final String LOCK_FILE = ".agentops-acp.lock";
+
+    private final com.fasterxml.jackson.databind.ObjectMapper objectMapper =
+            new com.fasterxml.jackson.databind.ObjectMapper();
 
     private final OpenSandboxExecBridge execBridge;
     private final SandboxProperties sandboxProperties;
@@ -79,13 +85,13 @@ public class AcpBridgeClient {
      * 拉起桥进程。已在运行（pidfile 指向存活进程）则跳过，避免重复起进程抢端口。
      */
     private void startBridge(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        // flock + 锁内判重：预热与首问并发时只会有一个桥，且不会删掉已就绪桥的端口文件
+        String inner = "if [ -f " + AcpWorkspaceLayout.PID_FILE
+                + " ] && kill -0 \"$(cat " + AcpWorkspaceLayout.PID_FILE + ")\" 2>/dev/null; then exit 0; fi;"
+                + " rm -f " + AcpWorkspaceLayout.PORT_FILE + ";"
+                + " " + daemonize(AcpWorkspaceLayout.BRIDGE_SCRIPT);
         String command = "cd " + quote(root)
-                + " && { if [ -f " + AcpWorkspaceLayout.PID_FILE
-                + " ] && kill -0 \"$(cat " + AcpWorkspaceLayout.PID_FILE + ")\" 2>/dev/null; then"
-                + " echo BRIDGE_ALIVE; else"
-                + " rm -f " + AcpWorkspaceLayout.PORT_FILE
-                + " && " + daemonize(AcpWorkspaceLayout.BRIDGE_SCRIPT)
-                + " fi; }";
+                + " && flock -n " + LOCK_FILE + " -c " + quote(inner) + " || true";
         try {
             execBridge.exec(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(), command);
         } catch (Exception ex) {
@@ -168,6 +174,7 @@ public class AcpBridgeClient {
                 + " && ACP_TURN_TIMEOUT_SECONDS=" + timeoutSeconds
                 + " python3 -u .agentops-acp-turn.py";
         StringBuilder buffer = new StringBuilder();
+        java.util.concurrent.atomic.AtomicBoolean ended = new java.util.concurrent.atomic.AtomicBoolean();
         try {
             execBridge.execStreaming(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(), command,
                     chunk -> {
@@ -178,6 +185,9 @@ public class AcpBridgeClient {
                                 String line = buffer.substring(0, index);
                                 buffer.delete(0, index + 1);
                                 if (!line.isBlank()) {
+                                    if (line.startsWith("END\t") || line.startsWith("ERR\t")) {
+                                        ended.set(true);
+                                    }
                                     onLine.accept(line);
                                 }
                             }
@@ -187,10 +197,102 @@ public class AcpBridgeClient {
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
                     "ACP 执行失败: " + ex.getMessage());
         }
+        // execStreaming 的回调可能晚于方法返回，等结束标记再判定
+        long deadline = System.currentTimeMillis() + 5000;
+        while (!ended.get() && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
         synchronized (buffer) {
             if (!buffer.isEmpty()) {
                 onLine.accept(buffer.toString());
             }
+        }
+        if (!ended.get()) {
+            // 轮次脚本异常退出或桥未应答：必须失败，不能产出空结果
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                    "ACP 轮次未正常结束（桥未返回 END/ERR）");
+        }
+    }
+
+    /**
+     * 取消当前轮：让桥向引擎发 session/cancel。
+     *
+     * @param instanceId 沙箱实例
+     * @param sessionNum 会话编号
+     * @param env        执行环境
+     * @param root       工作区根目录
+     */
+    public void cancel(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        runControl(instanceId, sessionNum, env, root, "--cancel", null);
+    }
+
+    /**
+     * 回推 HITL 答案。
+     *
+     * @param instanceId 沙箱实例
+     * @param sessionNum 会话编号
+     * @param env        执行环境
+     * @param root       工作区根目录
+     * @param corrId     桥侧请求编号
+     * @param action     submit / cancel
+     * @param values     表单值
+     */
+    public void reply(String instanceId, String sessionNum, Map<String, String> env, String root,
+                      String corrId, String action, Map<String, Object> values) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("corrId", corrId);
+        payload.put("action", action == null ? "submit" : action);
+        payload.put("values", values == null ? Map.of() : values);
+        try {
+            runControl(instanceId, sessionNum, env, root, "--reply",
+                    objectMapper.writeValueAsString(payload));
+        } catch (Exception ex) {
+            log.warn("[acp] 回推表单失败 corrId={}: {}", corrId, ex.getMessage());
+        }
+    }
+
+    /**
+     * 桥当前会话是否为新建（引擎侧无历史上下文）。
+     * <p>
+     * 新建时平台需要把历史回灌进本轮 prompt，否则 Agent 会失忆。
+     *
+     * @param instanceId 沙箱实例
+     * @param sessionNum 会话编号
+     * @param env        执行环境
+     * @param root       工作区根目录
+     * @return 是否新建会话；查询失败按新建处理（宁可多带一次历史）
+     */
+    public boolean sessionIsNew(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        String command = "cd " + quote(root) + " && python3 -u "
+                + AcpWorkspaceLayout.TURN_SCRIPT + " --state";
+        try {
+            OpenSandboxCommandResult result = execBridge.exec(instanceId, sessionNum, env,
+                    sandboxProperties.getTtlMinutes(), command);
+            String stdout = result.stdout() == null ? "" : result.stdout();
+            return stdout.contains("\"sessionNew\": true") || stdout.contains("\"sessionNew\":true");
+        } catch (Exception ex) {
+            log.warn("[acp] 查询会话状态失败，按新建处理: {}", ex.getMessage());
+            return true;
+        }
+    }
+
+    private void runControl(String instanceId, String sessionNum, Map<String, String> env, String root,
+                            String flag, String payload) {
+        StringBuilder command = new StringBuilder("cd ").append(quote(root))
+                .append(" && python3 -u ").append(AcpWorkspaceLayout.TURN_SCRIPT).append(' ').append(flag);
+        if (payload != null) {
+            command.append(' ').append(quote(payload));
+        }
+        try {
+            execBridge.exec(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(),
+                    command.toString());
+        } catch (Exception ex) {
+            log.warn("[acp] 控制指令 {} 失败: {}", flag, ex.getMessage());
         }
     }
 

@@ -719,6 +719,28 @@ public class AgentQueryService {
     }
 
     /** 版本快照上的引擎。解析失败或未填按 DEFAULT。 */
+    /**
+     * 引擎能力档位 → 前端可读的键值表。
+     *
+     * @param engine  引擎
+     * @param profile 画像
+     * @return 能力表
+     */
+    private static Map<String, String> capabilityMap(
+            ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine engine,
+            ink.garry.rd.agent.ws.domain.agent.valueobject.AcpEngineProfile profile) {
+        ink.garry.rd.agent.ws.domain.agent.valueobject.EngineCapability capability =
+                ink.garry.rd.agent.ws.domain.agent.valueobject.EngineCapabilityCatalog.of(engine, profile);
+        Map<String, String> map = new java.util.LinkedHashMap<>();
+        map.put("structuredOutput", capability.getStructuredOutput().name());
+        map.put("userFormInput", capability.getUserFormInput().name());
+        map.put("thinkingToggle", capability.getThinkingToggle().name());
+        map.put("longTermMemory", capability.getLongTermMemory().name());
+        map.put("modelSelect", capability.getModelSelect().name());
+        map.put("imageInput", capability.getImageInput().name());
+        return map;
+    }
+
     private static String snapshotEngine(String configSnapshot) {
         ConfigSnapshot snapshot = parseSnapshot(configSnapshot);
         return snapshot == null ? "DEFAULT" : snapshot.engineOrDefault().name();
@@ -936,6 +958,8 @@ public class AgentQueryService {
         vo.setEngine(snapshot == null ? "DEFAULT" : snapshot.engineOrDefault().name());
         vo.setEngineProfile(snapshot == null || snapshot.profileOrDefault() == null
                 ? null : snapshot.profileOrDefault().name());
+        vo.setCapabilities(snapshot == null ? Map.of() : capabilityMap(
+                snapshot.engineOrDefault(), snapshot.profileOrDefault()));
         CreationMode mode = CreationMode.valueOf(a.getCreationMode());
         vo.setAgentSource(deriveAgentSource(mode));
         vo.setCreateTime(a.getCreateTime());

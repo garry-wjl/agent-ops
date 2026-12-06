@@ -14,6 +14,7 @@ import ink.garry.rd.agent.ws.application.agentrunner.engine.OpenCodeAgentEngine;
 import ink.garry.rd.agent.ws.domain.agent.valueobject.AcpEngineProfile;
 import ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine;
 import ink.garry.rd.agent.ws.application.agentrunner.factory.AgentRunnerFactory;
+import ink.garry.rd.agent.ws.application.agentrunner.run.ActiveTimeout;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunEventStore;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunStatus;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
@@ -262,26 +263,39 @@ public class AgentRunnerService {
                                              Map<String, Object> context) {
         String runId = "RUN" + IdUtil.getSnowflakeNextIdStr();
         AtomicReference<StructuredInvokeVO> sink = new AtomicReference<>();
-        try {
-            runAgentFrames(agentNum, content, sessionNum, operatorId, targetVersion, origin, context,
-                    runId, sink)
-                    .timeout(runTimeout)
-                    .blockLast();
-        } catch (RuntimeException ex) {
-            BusinessException business = findCause(ex, BusinessException.class);
-            if (business != null) {
-                throw business;
+        BusinessException lastError = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            sink.set(null);
+            try {
+                ActiveTimeout.apply(runAgentFrames(agentNum, correctContent(content, attempt), sessionNum,
+                                operatorId, targetVersion, origin, context, runId, sink), runTimeout)
+                        .blockLast();
+            } catch (RuntimeException ex) {
+                BusinessException business = findCause(ex, BusinessException.class);
+                if (business == null) {
+                    if (findCause(ex, TimeoutException.class) != null) {
+                        throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "结构化输出超过运行时限");
+                    }
+                    throw ex;
+                }
+                lastError = business;
             }
-            if (findCause(ex, TimeoutException.class) != null) {
-                throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "结构化输出超过运行时限");
+            StructuredInvokeVO vo = sink.get();
+            if (vo != null) {
+                return vo;
             }
-            throw ex;
+            boolean schemaInvalid = lastError != null
+                    && lastError.getMessage() != null
+                    && lastError.getMessage().contains(StructuredOutputRules.SCHEMA_INVALID);
+            if (attempt == 1 || !schemaInvalid) {
+                break;
+            }
+            log.warn("[structured] 首次结果不合规，回灌错误重试一次 runId={}", runId);
         }
-        StructuredInvokeVO vo = sink.get();
-        if (vo == null) {
-            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), StructuredOutputRules.SCHEMA_INVALID);
+        if (lastError != null) {
+            throw lastError;
         }
-        return vo;
+        throw new BusinessException(BizCode.INVALID_PARAM.getCode(), StructuredOutputRules.SCHEMA_INVALID);
     }
 
     /**
@@ -563,6 +577,26 @@ public class AgentRunnerService {
                         })
                 .subscribeOn(Schedulers.boundedElastic())
                 .thenMany(Flux.empty()));
+    }
+
+    /**
+     * 校验失败重试时，把错误说明追加到用户输入，要求只输出 JSON。
+     *
+     * @param content 原始输入
+     * @param attempt 第几次尝试（0 = 原样）
+     * @return 本轮实际使用的输入
+     */
+    private static NormalizedInvokeContent correctContent(NormalizedInvokeContent content, int attempt) {
+        if (attempt == 0 || content == null) {
+            return content;
+        }
+        String text = (content.getText() == null ? "" : content.getText())
+                + "\n\n上一次输出不是合法 JSON 或不满足给定 Schema。本次只输出符合 Schema 的 JSON，"
+                + "不要包含解释、Markdown 代码块或多余文字。";
+        return NormalizedInvokeContent.builder()
+                .text(text)
+                .attachments(content.getAttachments())
+                .build();
     }
 
     private static StructuredInvokeVO.Usage toUsage(TurnTokenUsage usage) {

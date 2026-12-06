@@ -29,6 +29,7 @@ class AgentRunCursorParseTest {
                 eventStore,
                 mock(AgentRunnerService.class),
                 mock(SessionCommandService.class),
+                new AgentRunCancelRegistry(),
                 new ObjectMapper());
     }
 

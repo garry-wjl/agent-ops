@@ -933,6 +933,51 @@ curl -X POST '${base}/api/v1/open/agents/command/user-input/respond' \\
     },
     {
       method: 'POST',
+      path: '/api/v1/open/agents/command/cancel',
+      title: '取消本轮调用（用户主动取消）',
+      description:
+        'run 与 SSE 解耦：断开 SSE 不会停跑，必须显式调本接口。runId 取自 run_started 事件。只能取消秘钥归属 Agent 的 run。取消后本轮以 run_finished { status: "CANCELLED" } 收尾，已挂起的 HITL 表单一并释放；原 SSE 连接会收到 run_finished 后正常结束。run 不存在返回 4004，已结束返回 4005，跨 Agent 返回 2019。调试台：POST /api/v1/debug-console/cancel（Cookie JWT + X-Workspace-Num）。',
+      requestContentType: 'application/json',
+      responseContentType: 'application/json',
+      headers: [...AUTH_HEADERS, JSON_CONTENT_HEADER],
+      requestParams: [
+        {
+          name: 'runId',
+          location: 'body',
+          type: 'string',
+          required: true,
+          description: '要取消的 run 编号（run_started 回传，形如 RUN…）；亦接受 JSON 键 run_id',
+        },
+      ],
+      responseSummary:
+        'application/json Result：code=0 表示已受理取消（跨实例最迟 1s 内生效）。失败：4004 run 不存在或已过期、4005 run 已结束、2019 秘钥与该 Agent 不匹配。',
+      responseGroups: [
+        {
+          title: 'Result',
+          fields: RESULT_FIELDS,
+        },
+      ],
+      curl: `curl -X POST '${base}/api/v1/open/agents/command/cancel' \\
+  -H 'Authorization: Bearer ak-xxxxxxxx' \\
+  -H 'Content-Type: application/json' \\
+  -d '{ "run_id": "RUN2109…" }'`,
+      responseExample: `{
+  "code": 0,
+  "message": "success",
+  "data": null,
+  "traceId": "…"
+}
+
+# 失败示例：run 已结束
+{
+  "code": 4005,
+  "message": "调用 run 已结束",
+  "data": null,
+  "traceId": "…"
+}`,
+    },
+    {
+      method: 'POST',
       path: '/api/v1/open/agents/command/invokeJson',
       title: 'Invoke JSON（结构化输出，非流式）',
       description:

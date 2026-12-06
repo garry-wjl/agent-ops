@@ -4,11 +4,11 @@
 职责：
   1. 按 .agentops-engine.json 启动引擎的 ACP 进程；
   2. 完成 initialize 与会话建立/续接；
-  3. 监听本地端口，为每轮 turn 客户端转发帧；
-  4. 把引擎的权限/表单请求转成 Q 帧（HITL 在平台侧编排）。
+  3. 监听本地端口，按行协议接收 turn / cancel / reply 指令；
+  4. 把引擎通知转成 FRAME 行，把权限/表单请求转成 Q 行并等待回推。
 
 设计约束：
-  - 仅使用标准库，镜像内即可运行；
+  - 仅使用标准库；
   - 单会话单连接，不做多路复用；
   - session/new 与 session/load 阶段的通知一律丢弃（load 会重放历史）。
 """
@@ -23,40 +23,66 @@ import uuid
 
 ROOT = os.getcwd()
 ENGINE_FILE = ".agentops-engine.json"
+MCP_FILE = ".agentops-mcp.json"
 PORT_FILE = ".agentops-acp.port"
 PID_FILE = ".agentops-acp.pid"
 TOKEN_FILE = ".agentops-acp.token"
 SESSION_FILE = ".agentops-acp-session"
+ENV_TURN_FILE = ".agentops-env.turn"
 LOG_FILE = ".agentops-acp.log"
 PROTOCOL_VERSION = 1
 
 
 def log(message):
-    with open(os.path.join(ROOT, LOG_FILE), "a", encoding="utf-8") as handle:
-        handle.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), message))
-        handle.flush()
+    try:
+        with open(os.path.join(ROOT, LOG_FILE), "a", encoding="utf-8") as handle:
+            handle.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), message))
+            handle.flush()
+    except OSError:
+        pass
 
 
 class Engine:
     """引擎 ACP 子进程的读写封装。"""
 
     def __init__(self, command, args, env):
-        self.process = subprocess.Popen(
-            [command] + list(args),
-            cwd=ROOT,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=open(os.path.join(ROOT, LOG_FILE), "a", encoding="utf-8"),
-            env=env,
-            bufsize=1,
-            universal_newlines=True,
-        )
+        self.command = command
+        self.args = list(args)
+        self.env = dict(env)
+        self.process = None
         self.pending = {}
         self.lock = threading.Lock()
         self.next_id = 0
         self.session_id = None
         self.forwarding = False
         self.client = None
+        self.hitl = {}
+        self.last_activity = time.time()
+
+    # ---------- 进程 ----------
+
+    def start(self):
+        self.process = subprocess.Popen(
+            [self.command] + self.args,
+            cwd=ROOT,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=open(os.path.join(ROOT, LOG_FILE), "a", encoding="utf-8"),
+            env=self.env,
+            bufsize=1,
+            universal_newlines=True,
+        )
+        threading.Thread(target=self.reader, daemon=True).start()
+
+    def stop(self):
+        try:
+            if self.process is not None and self.process.poll() is None:
+                self.process.kill()
+                self.process.wait(timeout=5)
+        except Exception:
+            pass
+
+    # ---------- 协议 ----------
 
     def send(self, method, params):
         with self.lock:
@@ -92,8 +118,9 @@ class Engine:
         except OSError:
             self.client = None
 
+    # ---------- 读线程 ----------
+
     def reader(self):
-        """单线程读引擎 stdout：通知转帧，请求就地应答。"""
         for raw in self.process.stdout:
             raw = raw.strip()
             if not raw:
@@ -108,22 +135,35 @@ class Engine:
                     self.pending[message["id"]] = message
                 continue
             if "id" in message and "method" in message:
-                self.handle_request(message)
+                threading.Thread(target=self.handle_request, args=(message,), daemon=True).start()
                 continue
             self.handle_notification(message)
         log("引擎进程退出 code=%s" % self.process.poll())
-        self.write_client("ERR\t{\"code\":\"ENGINE_EXIT\",\"message\":\"engine exited\"}")
+        self.write_client("ERR\t" + json.dumps(
+            {"code": "ENGINE_EXIT", "message": "engine exited"}, ensure_ascii=False))
 
     def handle_request(self, message):
         method = message.get("method", "")
         request_id = message.get("id")
         if method in ("session/request_permission", "session/request_elicitation"):
-            # HITL 由平台侧编排；P3 阶段先拒绝，避免引擎长时间阻塞
-            self.write_client("FRAME\tQ\t" + json.dumps(message.get("params") or {}, ensure_ascii=False))
-            self.respond(request_id, {"outcome": {"outcome": "cancelled"}})
+            params = message.get("params") or {}
+            corr_id = "c" + uuid.uuid4().hex[:12]
+            event = threading.Event()
+            self.hitl[corr_id] = {"event": event, "answer": None}
+            form = build_form(method, params)
+            self.write_client("FRAME\tQ\t" + json.dumps(
+                {"kind": "form", "corrId": corr_id, "form": form}, ensure_ascii=False))
+            deadline = time.time() + int(os.environ.get("ACP_HITL_TIMEOUT_SECONDS", "1800"))
+            while time.time() < deadline and not event.wait(0.5):
+                pass
+            entry = self.hitl.pop(corr_id, None)
+            answer = (entry or {}).get("answer")
+            if answer is None or answer.get("action") == "cancel":
+                self.respond(request_id, {"outcome": {"outcome": "cancelled"}})
+            else:
+                self.respond(request_id, to_acp_answer(method, params, answer))
             return
         if method.startswith("fs/") or method.startswith("terminal/"):
-            # 文件与终端都在容器内，由引擎自行处理，不应回调客户端
             self.respond(request_id, {"error": {"code": -32601, "message": "unsupported"}})
             return
         self.respond(request_id, {})
@@ -132,99 +172,195 @@ class Engine:
         if message.get("method") != "session/update":
             return
         if not self.forwarding:
-            # session/new 与 session/load 阶段的通知一律丢弃，避免历史被重放
             return
+        self.last_activity = time.time()
         update = (message.get("params") or {}).get("update") or {}
         kind = update.get("sessionUpdate")
-        text = ""
         content = update.get("content") or {}
         if kind in ("agent_message_chunk", "agent_thought_chunk"):
-            if content.get("type") == "text":
-                text = content.get("text") or ""
+            text = content.get("text") or "" if content.get("type") == "text" else ""
             prefix = "M" if kind == "agent_message_chunk" else "T"
-            self.write_client("FRAME\t%s\t%s" % (
-                prefix, json.dumps({"text": text}, ensure_ascii=False)))
+            self.write_client("FRAME\t%s\t%s" % (prefix, json.dumps({"text": text}, ensure_ascii=False)))
         elif kind in ("tool_call", "tool_call_update"):
             self.write_client("FRAME\tC\t" + json.dumps(update, ensure_ascii=False))
-        elif kind in ("plan", "plan_update"):
+        elif kind in ("plan", "plan_update", "plan_removed"):
             self.write_client("FRAME\tP\t" + json.dumps(update, ensure_ascii=False))
         elif kind == "usage_update":
             self.write_client("FRAME\tU\t" + json.dumps(update, ensure_ascii=False))
 
 
-def load_engine_config():
-    with open(os.path.join(ROOT, ENGINE_FILE), encoding="utf-8") as handle:
-        return json.load(handle)
+def build_form(method, params):
+    """把 ACP 的权限/引导请求转成平台表单结构。"""
+    if method.endswith("request_permission"):
+        options = (params.get("options") or [])
+        fields = [{
+            "name": "outcome",
+            "label": params.get("title") or "是否允许该操作",
+            "type": "select",
+            "required": True,
+            "options": [{"label": o.get("name") or o.get("optionId"), "value": o.get("optionId")}
+                        for o in options],
+        }]
+        return {"title": params.get("title") or "需要确认", "fields": fields}
+    form = params.get("form") or {}
+    if isinstance(form, dict) and form.get("fields"):
+        return form
+    schema = params.get("schema") or {}
+    fields = []
+    for name, prop in (schema.get("properties") or {}).items():
+        fields.append({
+            "name": name,
+            "label": prop.get("title") or name,
+            "type": "text",
+            "required": name in (schema.get("required") or []),
+        })
+    return {"title": params.get("message") or "需要补充信息", "fields": fields}
 
 
-def init_session(engine):
-    engine.request("initialize", {
-        "protocolVersion": PROTOCOL_VERSION,
-        "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}},
-    })
-    session_id = read_session_id()
-    cwd = ROOT
-    if session_id:
-        try:
-            engine.request("session/resume", {"sessionId": session_id, "cwd": cwd}, timeout=30)
-            return session_id
-        except Exception:
-            log("resume 失败，尝试 load")
-        try:
-            engine.request("session/load", {"sessionId": session_id, "cwd": cwd}, timeout=60)
-            return session_id
-        except Exception:
-            log("load 失败，重建会话")
-    response = engine.request("session/new", {"cwd": cwd, "mcpServers": []})
-    session_id = (response.get("result") or {}).get("sessionId")
-    if not session_id:
-        raise RuntimeError("session/new 未返回 sessionId")
-    write_session_id(session_id)
-    return session_id
+def to_acp_answer(method, params, answer):
+    values = answer.get("values") or {}
+    if method.endswith("request_permission"):
+        chosen = values.get("outcome")
+        options = (params.get("options") or [])
+        option_id = chosen if chosen else (options[0].get("optionId") if options else None)
+        return {"outcome": {"outcome": "selected", "optionId": option_id}}
+    return {"content": values}
 
 
-def read_session_id():
-    path = os.path.join(ROOT, SESSION_FILE)
-    if not os.path.exists(path):
-        return None
-    value = open(path, encoding="utf-8").read().strip()
-    return value or None
+def read_json(path, default):
+    try:
+        with open(os.path.join(ROOT, path), encoding="utf-8") as handle:
+            return json.load(handle)
+    except Exception:
+        return default
 
 
-def write_session_id(session_id):
+def write_session(session_id):
     with open(os.path.join(ROOT, SESSION_FILE), "w", encoding="utf-8") as handle:
         handle.write(session_id)
 
 
-def handle_client(conn, engine, token, port):
-    """一轮 turn：接收请求、驱动 prompt、转发帧。"""
+def read_session():
+    try:
+        with open(os.path.join(ROOT, SESSION_FILE), encoding="utf-8") as handle:
+            return handle.read().strip() or None
+    except OSError:
+        return None
+
+
+def initialize(engine, form_enabled):
+    caps = {"fs": {"readTextFile": False, "writeTextFile": False}}
+    if form_enabled:
+        caps["elicitation"] = {"form": {}}
+    engine.request("initialize", {"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": caps})
+
+
+def open_session(engine):
+    """建立或续接会话；返回 (session_id, session_is_new)。"""
+    mcp = read_json(MCP_FILE, [])
+    existing = read_session()
+    if existing:
+        for method in ("session/resume", "session/load"):
+            try:
+                engine.request(method, {"sessionId": existing, "cwd": ROOT}, timeout=60)
+                return existing, False
+            except Exception:
+                log("%s 失败，尝试下一种" % method)
+    response = engine.request("session/new", {"cwd": ROOT, "mcpServers": mcp})
+    session_id = ((response or {}).get("result") or {}).get("sessionId")
+    if not session_id:
+        raise RuntimeError("session/new 未返回 sessionId")
+    write_session(session_id)
+    return session_id, True
+
+
+def env_fingerprint(env):
+    return "|".join("%s=%s" % (k, env[k]) for k in sorted(env))
+
+
+def handle_client(conn, engine, token, state):
     conn.settimeout(None)
-    buffer = ""
-    while "\n" not in buffer:
-        chunk = conn.recv(65536).decode("utf-8")
+    data = b""
+    while b"\n" not in data:
+        chunk = conn.recv(65536)
         if not chunk:
             conn.close()
             return
-        buffer += chunk
-    line, _ = buffer.split("\n", 1)
+        data += chunk
+    line, _, _ = data.partition(b"\n")
     try:
-        request = json.loads(line)
+        request = json.loads(line.decode("utf-8"))
     except ValueError:
         conn.close()
         return
     if request.get("token") != token:
         conn.close()
         return
-    prompt = request.get("prompt") or ""
+    engine.last_activity = time.time()
+    kind = request.get("type") or "turn"
+
+    if kind == "state":
+        conn.sendall(("INFO\t" + json.dumps(
+            {"sessionNew": bool(state.get("session_new")), "sessionId": engine.session_id},
+            ensure_ascii=False) + "\n").encode("utf-8"))
+        conn.close()
+        return
+
+    if kind == "cancel":
+        try:
+            engine.send("session/cancel", {"sessionId": engine.session_id})
+            conn.sendall(b"OK\n")
+        except Exception as exc:
+            conn.sendall(("ERR\t" + json.dumps({"code": "CANCEL_FAILED", "message": str(exc)},
+                                                 ensure_ascii=False) + "\n").encode("utf-8"))
+        conn.close()
+        return
+
+    if kind == "reply":
+        entry = engine.hitl.get(request.get("corrId"))
+        if entry:
+            entry["answer"] = {"action": request.get("action") or "submit",
+                               "values": request.get("values") or {}}
+            entry["event"].set()
+            conn.sendall(b"OK\n")
+        else:
+            conn.sendall(b"ERR\t" + json.dumps({"code": "NO_PENDING"}, ensure_ascii=False).encode("utf-8") + b"\n")
+        conn.close()
+        return
+
+    # turn
     engine.client = conn
-    engine.forwarding = True
     try:
-        prompt_id = engine.send("session/prompt", {
-            "sessionId": engine.session_id,
-            "prompt": [{"type": "text", "text": prompt}],
-        })
-        # 等待本轮响应；通知由 reader 线程实时转发
-        deadline = time.time() + request.get("timeoutSeconds", 900)
+        # 每轮 env 只落文件供工具桥读取，不改引擎进程环境
+        # （否则每轮 env 都不同，桥会重启引擎并丢掉会话）
+        env = request.get("env") or {}
+        if env:
+            with open(os.path.join(ROOT, ENV_TURN_FILE), "w", encoding="utf-8") as handle:
+                json.dump(env, handle, ensure_ascii=False)
+        # 只有引擎启动描述里的环境变量变了才重启引擎
+        static_env = {k: str(v) for k, v in (read_json(ENGINE_FILE, {}).get("env") or {}).items()}
+        fingerprint = env_fingerprint(static_env)
+        if fingerprint != state.get("env_fingerprint"):
+            if engine.process is not None and engine.process.poll() is None:
+                log("引擎启动环境变化，重启引擎")
+                engine.stop()
+            merged = dict(os.environ)
+            merged.update(static_env)
+            engine.env = merged
+            engine.start()
+            initialize(engine, state.get("form_enabled", False))
+            engine.session_id, state["session_new"] = open_session(engine)
+            state["env_fingerprint"] = fingerprint
+            if state["session_new"]:
+                engine.write_client("INFO\t" + json.dumps({"sessionNew": True}, ensure_ascii=False))
+
+        content = [{"type": "text", "text": request.get("prompt") or ""}]
+        for image in request.get("images") or []:
+            content.append({"type": "image", "mimeType": image.get("mimeType"),
+                            "data": image.get("data")})
+        engine.forwarding = True
+        prompt_id = engine.send("session/prompt", {"sessionId": engine.session_id, "prompt": content})
+        deadline = time.time() + int(request.get("timeoutSeconds", 900))
         response = None
         while time.time() < deadline:
             with engine.lock:
@@ -234,54 +370,93 @@ def handle_client(conn, engine, token, port):
             if engine.process.poll() is not None:
                 break
             time.sleep(0.05)
+        if response is not None and response.get("error"):
+            err = response.get("error") or {}
+            log("session/prompt 失败: %s" % json.dumps(err, ensure_ascii=False)[:500])
+            engine.forwarding = False
+            conn.sendall(("ERR\t" + json.dumps(
+                {"code": "PROMPT_FAILED", "message": str(err.get("message") or err)},
+                ensure_ascii=False) + "\n").encode("utf-8"))
+            return
+        if response is None:
+            log("session/prompt 超时或引擎退出")
+            engine.forwarding = False
+            conn.sendall(("ERR\t" + json.dumps(
+                {"code": "PROMPT_TIMEOUT", "message": "引擎未在限定时间内返回"},
+                ensure_ascii=False) + "\n").encode("utf-8"))
+            return
         result = (response or {}).get("result") or {}
-        stop_reason = result.get("stopReason", "end_turn")
-        usage = result.get("usage") or {}
         engine.forwarding = False
-        conn.sendall(("END\t" + json.dumps({"stopReason": stop_reason, "usage": usage},
-                                          ensure_ascii=False) + "\n").encode("utf-8"))
-    except Exception as exc:  # 单轮失败不影响桥存活
+        conn.sendall(("END\t" + json.dumps(
+            {"stopReason": result.get("stopReason", "end_turn"), "usage": result.get("usage") or {}},
+            ensure_ascii=False) + "\n").encode("utf-8"))
+    except Exception as exc:
         log("turn 失败: %s" % exc)
         try:
             conn.sendall(("ERR\t" + json.dumps({"code": "TURN_FAILED", "message": str(exc)},
-                                              ensure_ascii=False) + "\n").encode("utf-8"))
+                                                 ensure_ascii=False) + "\n").encode("utf-8"))
         except OSError:
             pass
     finally:
         engine.client = None
         engine.forwarding = False
+        engine.last_activity = time.time()
         try:
             conn.close()
         except OSError:
             pass
 
 
+def cleanup():
+    for name in (PORT_FILE, PID_FILE):
+        try:
+            os.remove(os.path.join(ROOT, name))
+        except OSError:
+            pass
+
+
 def main():
-    config = load_engine_config()
+    config = read_json(ENGINE_FILE, {})
     env = dict(os.environ)
-    env.update(config.get("env") or {})
+    env.update({k: str(v) for k, v in (config.get("env") or {}).items()})
     token = uuid.uuid4().hex
     with open(os.path.join(ROOT, TOKEN_FILE), "w", encoding="utf-8") as handle:
         handle.write(token)
     with open(os.path.join(ROOT, PID_FILE), "w", encoding="utf-8") as handle:
         handle.write(str(os.getpid()))
 
+    idle_timeout = int(config.get("idleTimeoutSeconds") or 0)
+    form_enabled = bool(config.get("userFormInput"))
+    state = {"env_fingerprint": env_fingerprint({k: str(v) for k, v in (config.get("env") or {}).items()}),
+             "form_enabled": form_enabled,
+             "session_new": False}
+
     engine = Engine(config.get("command"), config.get("args") or [], env)
-    threading.Thread(target=engine.reader, daemon=True).start()
-    engine.session_id = init_session(engine)
+    engine.start()
+    initialize(engine, form_enabled)
+    engine.session_id, state["session_new"] = open_session(engine)
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("127.0.0.1", 0))
     server.listen(4)
+    server.settimeout(5)
     port = server.getsockname()[1]
     with open(os.path.join(ROOT, PORT_FILE), "w", encoding="utf-8") as handle:
         handle.write(str(port))
-    log("BRIDGE_READY port=%s session=%s" % (port, engine.session_id))
+    log("BRIDGE_READY port=%s session=%s sessionNew=%s" % (port, engine.session_id, state["session_new"]))
 
     while True:
-        conn, _ = server.accept()
-        threading.Thread(target=handle_client, args=(conn, engine, token, port), daemon=True).start()
+        try:
+            conn, _ = server.accept()
+        except socket.timeout:
+            if idle_timeout > 0 and not engine.hitl and time.time() - engine.last_activity > idle_timeout:
+                log("空闲 %ss，桥退出" % idle_timeout)
+                cleanup()
+                engine.stop()
+                return
+            continue
+        threading.Thread(target=handle_client, args=(conn, engine, token, state), daemon=True).start()
 
 
 if __name__ == "__main__":
