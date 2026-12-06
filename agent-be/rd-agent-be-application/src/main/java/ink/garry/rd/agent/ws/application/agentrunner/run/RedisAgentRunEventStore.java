@@ -30,6 +30,7 @@ import org.springframework.stereotype.Component;
  *   <li>{@code agent:run:{runId}:meta} — Hash 元数据</li>
  *   <li>{@code agent:run:{runId}:events} — Stream 事件，ID 为 {@code {seq}-0}</li>
  *   <li>{@code agent:session:{sessionNum}:running_run} — 进行中 run 索引</li>
+ *   <li>{@code agent:run:{runId}:cancel} — 用户取消请求标志</li>
  * </ul>
  * 轮询只读取游标之后的一页，写入用一次 pipeline 完成。单条 run 只保留最近
  * {@link #EVENT_CAP} 条，更早的事件被裁掉后无法续传。
@@ -42,6 +43,7 @@ public class RedisAgentRunEventStore implements AgentRunEventStore {
     private static final String META_KEY = "agent:run:%s:meta";
     private static final String EVENTS_KEY = "agent:run:%s:events";
     private static final String RUNNING_KEY = "agent:session:%s:running_run";
+    private static final String CANCEL_KEY = "agent:run:%s:cancel";
     /** meta 字段：新 run 用序号作为 Stream ID，读取可以按序号定位 */
     private static final String STREAM_ID_MODE = "streamIdMode";
     private static final String STREAM_ID_SEQ = "seq";
@@ -146,6 +148,7 @@ public class RedisAgentRunEventStore implements AgentRunEventStore {
         meta.put("status", status.name());
         meta.expire(ttlAfterFinish);
         redissonClient.getStream(eventsKey(runId)).expire(ttlAfterFinish);
+        redissonClient.getBucket(cancelKey(runId)).delete();
         if (sessionNum != null) {
             RBucket<String> running = redissonClient.getBucket(runningKey(sessionNum));
             String current = running.get();
@@ -154,6 +157,23 @@ public class RedisAgentRunEventStore implements AgentRunEventStore {
             }
         }
         log.info("[AgentRunEventStore] complete runId={} status={}", runId, status);
+    }
+
+    @Override
+    public void requestCancel(String runId) {
+        if (runId == null || runId.isBlank()) {
+            return;
+        }
+        redissonClient.<String>getBucket(cancelKey(runId)).set("1", ttlRunning);
+        log.info("[AgentRunEventStore] cancel requested runId={}", runId);
+    }
+
+    @Override
+    public boolean isCancelRequested(String runId) {
+        if (runId == null || runId.isBlank()) {
+            return false;
+        }
+        return redissonClient.getBucket(cancelKey(runId)).isExists();
     }
 
     @Override
@@ -279,5 +299,9 @@ public class RedisAgentRunEventStore implements AgentRunEventStore {
 
     private static String runningKey(String sessionNum) {
         return RUNNING_KEY.formatted(sessionNum);
+    }
+
+    private static String cancelKey(String runId) {
+        return CANCEL_KEY.formatted(runId);
     }
 }

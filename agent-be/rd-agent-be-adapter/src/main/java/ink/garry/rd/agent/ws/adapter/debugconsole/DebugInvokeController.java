@@ -8,7 +8,9 @@ import ink.garry.rd.agent.ws.application.debugconsole.AgentInvokeService;
 import ink.garry.rd.agent.ws.application.agentrunner.InvokeContentNormalizer;
 import ink.garry.rd.agent.ws.application.agentrunner.NormalizedInvokeContent;
 import ink.garry.rd.agent.ws.application.agentrunner.hitl.UserInputHitlService;
+import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunCancelService;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunCoordinator;
+import ink.garry.rd.agent.ws.client.agentrunner.RunCancelParam;
 import ink.garry.rd.agent.ws.client.agentrunner.UserInputRespondParam;
 import ink.garry.rd.agent.ws.client.agentrunner.StructuredInvokeVO;
 import ink.garry.rd.agent.ws.client.common.BizCode;
@@ -37,6 +39,7 @@ import reactor.core.publisher.Flux;
 public class DebugInvokeController extends BaseController {
 
     private final AgentRunCoordinator agentRunCoordinator;
+    private final AgentRunCancelService agentRunCancelService;
     private final InvokeContentNormalizer invokeContentNormalizer;
     private final UserInputHitlService userInputHitlService;
     private final AgentInvokeService agentInvokeService;
@@ -105,6 +108,18 @@ public class DebugInvokeController extends BaseController {
     @PostMapping("/user-input/respond")
     public Result<Void> respondUserInput(@RequestBody UserInputRespondParam param) {
         userInputHitlService.respond(param);
+        return Result.ok();
+    }
+
+    /**
+     * 用户主动取消本轮：run 与 HTTP 解耦，断开 SSE 不会停跑，须显式取消。
+     *
+     * @param param 取消参数（runId）
+     * @return 无数据
+     */
+    @PostMapping("/cancel")
+    public Result<Void> cancel(@Valid @RequestBody RunCancelParam param) {
+        agentRunCancelService.cancelForWorkspace(param.getRunId(), getCurrentWorkspaceNum());
         return Result.ok();
     }
 

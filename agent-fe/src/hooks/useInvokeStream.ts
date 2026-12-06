@@ -24,6 +24,8 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invokeStream } from '@/utils/sse';
+// 直接引 api 模块：走 services  barrel 会连带拉起 stores/workspace，纯函数单测环境无 localStorage
+import { debugConsoleApi } from '@/services/debugConsole/api';
 import type {
   AgentContentBlock,
   AgentScopeEvent,
@@ -374,6 +376,23 @@ export function useInvokeStream() {
     abortRef.current = null;
     flushFinal({ loading: false, resuming: false, pendingUserInput: undefined });
   }, [flushFinal]);
+
+  /**
+   * 用户主动取消本轮：run 与 SSE 解耦，只断流不会停跑，
+   * 因此先调取消接口（按 runId），再断开本地流。
+   */
+  const cancel = useCallback(async () => {
+    const runId = runIdRef.current;
+    abort();
+    if (!runId) return;
+    try {
+      await debugConsoleApi.cancelRun(runId);
+    } catch (err) {
+      if (import.meta.env.DEV) {
+        console.warn('[useInvokeStream] 取消本轮失败', err);
+      }
+    }
+  }, [abort]);
 
   useEffect(
     () => () => {
@@ -759,5 +778,5 @@ export function useInvokeStream() {
     setState((prev) => ({ ...prev, segments: next }));
   }, []);
 
-  return { ...state, start, abort, reset, commitUserForm, rollbackUserForm };
+  return { ...state, start, abort, cancel, reset, commitUserForm, rollbackUserForm };
 }

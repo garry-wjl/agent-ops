@@ -1195,7 +1195,7 @@ export default function ConsolePage() {
             agentNum={agentNum}
             mode={mode}
             onSubmit={handleSend}
-            onCancel={() => stream.abort()}
+            onCancel={() => void stream.cancel()}
           />
         </div>
       </footer>

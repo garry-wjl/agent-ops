@@ -18,13 +18,16 @@ import ink.garry.rd.agent.ws.infra.common.util.WorkspaceContext;
 import ink.garry.rd.agent.ws.infra.common.util.WorkspaceContextHolder;
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.context.request.RequestAttributes;
 import org.springframework.web.context.request.RequestContextHolder;
+import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -40,10 +43,15 @@ public class AgentRunCoordinator {
     private final AgentRunEventStore eventStore;
     private final AgentRunnerService agentRunnerService;
     private final SessionCommandService sessionCommandService;
+    private final AgentRunCancelRegistry cancelRegistry;
     private final ObjectMapper objectMapper;
 
     @Value("${app.agent-run.poll-interval:50ms}")
     private Duration pollInterval = Duration.ofMillis(50);
+
+    /** 跨实例取消标志轮询间隔 */
+    @Value("${app.agent-run.cancel-poll-interval:1s}")
+    private Duration cancelPollInterval = Duration.ofSeconds(1);
 
     /** 盖住模型单次 5 分钟、最多 3 次重试，避免一轮永远停在 RUNNING。 */
     @Value("${app.agent-run.run-timeout:16m}")
@@ -158,12 +166,51 @@ public class AgentRunCoordinator {
                         if (requestAttributes != null) {
                             RequestContextHolder.setRequestAttributes(requestAttributes);
                         }
+                        if (eventStore.isCancelRequested(runId)) {
+                            // 装配前就已被取消：不再启动模型，直接按取消收尾
+                            finishRun(runId, seq, AgentRunStatus.CANCELLED);
+                            return;
+                        }
                         Flux<AgentInvokeFrame> frames = agentRunnerService.runAgentFrames(
                                 agentNum, content, sessionNum, operatorId, targetVersion,
                                 origin, context, runId);
+                        AtomicBoolean cancelled = new AtomicBoolean(false);
+                        AtomicReference<Disposable> subRef = new AtomicReference<>();
+                        AtomicReference<Disposable> watcherRef = new AtomicReference<>();
+                        Runnable cancelLocal = () -> {
+                            cancelled.set(true);
+                            Disposable sub = subRef.get();
+                            if (sub != null) {
+                                sub.dispose();
+                            }
+                        };
+                        cancelRegistry.register(runId, cancelLocal);
+                        // 跨实例取消：轮询 Redis 标志，命中即走本地取消
+                        watcherRef.set(Flux.interval(cancelPollInterval, Schedulers.parallel())
+                                .subscribe(tick -> {
+                                    try {
+                                        if (eventStore.isCancelRequested(runId)) {
+                                            cancelRegistry.cancel(runId);
+                                            return;
+                                        }
+                                        // run 已终态（本轮已收尾）时停掉轮询，避免悬挂任务
+                                        AgentRunEventStore.AgentRunMeta meta =
+                                                eventStore.getMeta(runId).orElse(null);
+                                        if (meta == null || meta.status().terminal()) {
+                                            cancelRegistry.unregister(runId);
+                                            Disposable self = watcherRef.getAndSet(null);
+                                            if (self != null) {
+                                                self.dispose();
+                                            }
+                                        }
+                                    } catch (RuntimeException ex) {
+                                        log.warn("[AgentRunCoordinator] cancel poll failed runId={}: {}",
+                                                runId, ex.toString());
+                                    }
+                                }));
                         // 与 HTTP 解耦：独立订阅，客户端断开不停跑。
                         // 限时用 parallel，避免计时任务也排进被占住的 boundedElastic。
-                        AgentRunFrameWriter.subscribe(
+                        Disposable sub = AgentRunFrameWriter.subscribe(
                                 ActiveTimeout.apply(frames, runTimeout),
                                 Schedulers.parallel(),
                                 Schedulers.boundedElastic(),
@@ -172,12 +219,25 @@ public class AgentRunCoordinator {
                                     SerializedFrame sf = serializeFrame(frame);
                                     eventStore.append(runId, s, sf.event(), sf.data());
                                 },
-                                status -> finishRun(runId, seq, status),
+                                status -> {
+                                    cancelRegistry.unregister(runId);
+                                    Disposable watcher = watcherRef.getAndSet(null);
+                                    if (watcher != null) {
+                                        watcher.dispose();
+                                    }
+                                    finishRun(runId, seq,
+                                            cancelled.get() ? AgentRunStatus.CANCELLED : status);
+                                },
                                 err -> log.warn("[AgentRunCoordinator] run failed runId={}: {}",
                                         runId, err.toString()));
+                        subRef.set(sub);
+                        if (eventStore.isCancelRequested(runId)) {
+                            cancelLocal.run();
+                        }
                     } catch (RuntimeException err) {
                         log.warn("[AgentRunCoordinator] launch failed runId={}: {}",
                                 runId, err.toString());
+                        cancelRegistry.unregister(runId);
                         finishRun(runId, seq, AgentRunStatus.FAILED);
                     } finally {
                         WorkspaceContextHolder.clear();
