@@ -109,6 +109,31 @@ public class OpenCodeToolBridgeService {
     }
 
     /**
+     * 生成沙箱内本地 MCP 脚本读取的工具清单（name/description/parameters）。
+     * <p>
+     * ACP 通道与 OpenCode 原生通道共用同一份 stdio MCP 脚本，清单缺失时工具不可用。
+     *
+     * @param snapshot       配置快照
+     * @param inboundHeaders 入站头
+     * @return JSON 数组文本；无可用 FunctionCall 工具时返回空串
+     */
+    public String fcToolsJson(AgentDTO.ConfigSnapshot snapshot, Map<String, String> inboundHeaders) {
+        List<AgentTool> tools = buildBoundFunctionTools(snapshot, inboundHeaders);
+        if (CollUtil.isEmpty(tools)) {
+            return "";
+        }
+        List<Map<String, Object>> schemas = new ArrayList<>();
+        for (AgentTool tool : tools) {
+            Map<String, Object> one = new LinkedHashMap<>();
+            one.put("name", tool.getName());
+            one.put("description", tool.getDescription() == null ? "" : tool.getDescription());
+            one.put("parameters", tool.getParameters() == null ? Map.of() : tool.getParameters());
+            schemas.add(one);
+        }
+        return JSON.toJSONString(schemas);
+    }
+
+    /**
      * 解析快照上可暴露给 OpenCode 的 FC 工具列表（含 EXISTING_API）。
      */
     public List<AgentTool> buildBoundFunctionTools(AgentDTO.ConfigSnapshot snapshot,

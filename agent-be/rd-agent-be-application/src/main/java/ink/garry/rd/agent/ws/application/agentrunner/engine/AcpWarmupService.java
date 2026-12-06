@@ -34,6 +34,7 @@ public class AcpWarmupService {
     private final AcpBridgeClient bridgeClient;
     private final AcpScriptRepository scriptRepository;
     private final SessionSandboxProvisioner sandboxProvisioner;
+    private final AgentEngineProperties agentEngineProperties;
     private final SandboxProperties sandboxProperties;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -85,6 +86,7 @@ public class AcpWarmupService {
         config.put("args", profileConfig.getArgs());
         Map<String, String> merged = new HashMap<>(profileConfig.getEnv());
         merged.putAll(env);
+        AcpAgentEngine.appendBridgeRuntimeEnv(merged, agentEngineProperties);
         config.put("env", merged);
         config.put("idleTimeoutSeconds", properties.getBridgeIdleTimeout().toSeconds());
         config.put("startupTimeoutSeconds", properties.getBridgeStartTimeout().toSeconds());
