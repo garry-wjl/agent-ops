@@ -45,6 +45,22 @@ public class SessionReadGatewayImpl implements SessionReadGateway {
     }
 
     @Override
+    public List<Message> listRecentMessages(String sessionNum, Integer limit) {
+        int safeLimit = limit == null || limit <= 0 ? 50 : Math.min(limit, 200);
+        List<Message> desc = messageMapper.selectList(new LambdaQueryWrapper<MessageEntity>()
+                        .eq(MessageEntity::getSessionNum, sessionNum)
+                        .eq(MessageEntity::getDeleted, 0)
+                        .orderByDesc(MessageEntity::getCreateTime)
+                        .last("LIMIT " + safeLimit))
+                .stream()
+                .map(MessageEntity::toDomain)
+                .peek(m -> m.setMessageRepository(messageRepository))
+                .collect(java.util.stream.Collectors.toCollection(java.util.ArrayList::new));
+        java.util.Collections.reverse(desc);
+        return desc;
+    }
+
+    @Override
     public List<Message> listMessages(String sessionNum, Integer limit) {
         int safeLimit = limit == null || limit <= 0 ? 50 : Math.min(limit, 200);
         return messageMapper.selectList(new LambdaQueryWrapper<MessageEntity>()

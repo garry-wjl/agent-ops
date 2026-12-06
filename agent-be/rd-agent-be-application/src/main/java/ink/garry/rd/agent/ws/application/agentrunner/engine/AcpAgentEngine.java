@@ -99,8 +99,14 @@ public class AcpAgentEngine {
         return Flux.create(emitter -> {
             AtomicReference<String> instanceRef = new AtomicReference<>();
             Map<String, String> envRef = new LinkedHashMap<>();
+            java.util.concurrent.atomic.AtomicBoolean finished = new java.util.concurrent.atomic.AtomicBoolean();
             String root = sandboxProperties.resolveWorkspaceRoot();
-            emitter.onDispose(() -> cancelQuietly(instanceRef.get(), sessionNum, envRef, root));
+            // 只有未正常收尾（客户端断开/超时/异常）才取消引擎；正常完成不取消
+            emitter.onDispose(() -> {
+                if (!finished.get()) {
+                    cancelQuietly(instanceRef.get(), sessionNum, envRef, root);
+                }
+            });
             try {
                 if (snapshot == null || snapshot.getModelId() == null || snapshot.getModelId().isBlank()) {
                     throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "ACP 引擎需要选择已启用的模型");
@@ -117,10 +123,13 @@ public class AcpAgentEngine {
                 Map<String, String> env = new LinkedHashMap<>(HeaderEnvInjector.resolve(snapshot, inbound));
                 env.put("PYTHONUNBUFFERED", "1");
                 env.put("AGENTOPS_SESSION_NUM", sessionNum);
-                if (runId != null && !runId.isBlank()) {
-                    env.put("AGENTOPS_RUN_ID", runId);
-                }
                 envRef.putAll(env);
+                // 每轮变化的值只写 .agentops-env.turn，不进引擎进程环境：
+                // 否则引擎启动环境每轮都变，会触发桥重启引擎并丢会话
+                Map<String, String> turnEnv = new LinkedHashMap<>(env);
+                if (runId != null && !runId.isBlank()) {
+                    turnEnv.put("AGENTOPS_RUN_ID", runId);
+                }
 
                 String template = profileConfig.getTemplate() == null || profileConfig.getTemplate().isBlank()
                         ? sandboxProperties.getOpencodeTemplate() : profileConfig.getTemplate();
@@ -142,7 +151,7 @@ public class AcpAgentEngine {
                             credential, prompt, schema)));
                 }
                 files.put(AcpWorkspaceLayout.ENGINE_FILE, engineConfig(profileConfig, snapshot, env));
-                files.put(AcpWorkspaceLayout.ENV_TURN_FILE, turnEnv(env, credential, sessionNum));
+                files.put(AcpWorkspaceLayout.ENV_TURN_FILE, turnEnv(turnEnv, credential, sessionNum));
                 files.put(MCP_FILE, mcpServers(snapshot, inbound));
                 files.put(IMAGES_FILE, images(content));
 
@@ -162,8 +171,13 @@ public class AcpAgentEngine {
 
                 AcpFrameTranslator translator = new AcpFrameTranslator(snapshot.getName(), runId, sessionNum);
                 AtomicReference<Boolean> firstFrame = new AtomicReference<>(false);
+                AtomicReference<String> bridgeError = new AtomicReference<>();
                 bridgeClient.runTurn(instanceId, sessionNum, env, root,
                         properties.getTurnTimeout().toSeconds(), line -> {
+                            if (line.startsWith("ERR\t")) {
+                                bridgeError.set(line.substring("ERR\t".length()));
+                                return;
+                            }
                             if (firstFrame.compareAndSet(false, true)) {
                                 phase(sessionNum, runId, "acp_first_frame", t0);
                             }
@@ -175,6 +189,11 @@ public class AcpAgentEngine {
                                 emitter.next(frame);
                             }
                         });
+                if (bridgeError.get() != null) {
+                    // 桥/引擎报错必须显式失败，不能静默产出空结果
+                    throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                            "ACP 引擎执行失败: " + bridgeError.get());
+                }
                 for (AgentInvokeFrame frame : translator.onEnd()) {
                     emitter.next(frame);
                 }
@@ -182,6 +201,7 @@ public class AcpAgentEngine {
                 if (sink != null) {
                     log.warn("[acp] 结构化输出未在 ACP 通道产出，sessionNum={}", sessionNum);
                 }
+                finished.set(true);
                 emitter.complete();
             } catch (BusinessException ex) {
                 emitter.error(ex);
@@ -271,12 +291,23 @@ public class AcpAgentEngine {
     private String withHistory(String sessionNum, String prompt) {
         try {
             List<ink.garry.rd.agent.ws.domain.session.Message> messages =
-                    sessionReadGateway.listMessages(sessionNum, HISTORY_LIMIT);
+                    sessionReadGateway.listRecentMessages(sessionNum, HISTORY_LIMIT + 1);
             if (messages == null || messages.isEmpty()) {
                 return prompt;
             }
+            // 本轮用户消息在运行前已落库，回灌时要剔除，否则 prompt 里会重复一遍
+            List<ink.garry.rd.agent.ws.domain.session.Message> history = new ArrayList<>(messages);
+            if (!history.isEmpty()) {
+                ink.garry.rd.agent.ws.domain.session.Message last = history.get(history.size() - 1);
+                if (last.getRole() != null && "USER".equalsIgnoreCase(last.getRole().name())) {
+                    history.remove(history.size() - 1);
+                }
+            }
+            if (history.isEmpty()) {
+                return prompt;
+            }
             StringBuilder prefix = new StringBuilder("以下是本会话此前的对话记录，请据此保持上下文连贯：\n");
-            for (ink.garry.rd.agent.ws.domain.session.Message message : messages) {
+            for (ink.garry.rd.agent.ws.domain.session.Message message : history) {
                 if (message == null || message.getContent() == null || message.getContent().isBlank()) {
                     continue;
                 }
@@ -289,7 +320,7 @@ public class AcpAgentEngine {
             if (prefix.length() <= 40) {
                 return prompt;
             }
-            log.info("[acp] 上下文重建 sessionNum={} messages={}", sessionNum, messages.size());
+            log.info("[acp] 上下文重建 sessionNum={} messages={}", sessionNum, history.size());
             return prefix.append("\n---\n\n").append(prompt).toString();
         } catch (Exception ex) {
             log.warn("[acp] 上下文重建失败，按无历史运行: {}", ex.getMessage());

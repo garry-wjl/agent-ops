@@ -139,7 +139,7 @@ class Engine:
                 continue
             self.handle_notification(message)
         log("引擎进程退出 code=%s" % self.process.poll())
-        self.write_client("ERR\\t" + json.dumps(
+        self.write_client("ERR\t" + json.dumps(
             {"code": "ENGINE_EXIT", "message": "engine exited"}, ensure_ascii=False))
 
     def handle_request(self, message):
@@ -151,7 +151,7 @@ class Engine:
             event = threading.Event()
             self.hitl[corr_id] = {"event": event, "answer": None}
             form = build_form(method, params)
-            self.write_client("FRAME\\tQ\\t" + json.dumps(
+            self.write_client("FRAME\tQ\t" + json.dumps(
                 {"kind": "form", "corrId": corr_id, "form": form}, ensure_ascii=False))
             deadline = time.time() + int(os.environ.get("ACP_HITL_TIMEOUT_SECONDS", "1800"))
             while time.time() < deadline and not event.wait(0.5):
@@ -180,13 +180,13 @@ class Engine:
         if kind in ("agent_message_chunk", "agent_thought_chunk"):
             text = content.get("text") or "" if content.get("type") == "text" else ""
             prefix = "M" if kind == "agent_message_chunk" else "T"
-            self.write_client("FRAME\\t%s\\t%s" % (prefix, json.dumps({"text": text}, ensure_ascii=False)))
+            self.write_client("FRAME\t%s\t%s" % (prefix, json.dumps({"text": text}, ensure_ascii=False)))
         elif kind in ("tool_call", "tool_call_update"):
-            self.write_client("FRAME\\tC\\t" + json.dumps(update, ensure_ascii=False))
+            self.write_client("FRAME\tC\t" + json.dumps(update, ensure_ascii=False))
         elif kind in ("plan", "plan_update", "plan_removed"):
-            self.write_client("FRAME\\tP\\t" + json.dumps(update, ensure_ascii=False))
+            self.write_client("FRAME\tP\t" + json.dumps(update, ensure_ascii=False))
         elif kind == "usage_update":
-            self.write_client("FRAME\\tU\\t" + json.dumps(update, ensure_ascii=False))
+            self.write_client("FRAME\tU\t" + json.dumps(update, ensure_ascii=False))
 
 
 def build_form(method, params):
@@ -311,7 +311,7 @@ def handle_client(conn, engine, token, state):
             engine.send("session/cancel", {"sessionId": engine.session_id})
             conn.sendall(b"OK\n")
         except Exception as exc:
-            conn.sendall(("ERR\\t" + json.dumps({"code": "CANCEL_FAILED", "message": str(exc)},
+            conn.sendall(("ERR\t" + json.dumps({"code": "CANCEL_FAILED", "message": str(exc)},
                                                  ensure_ascii=False) + "\n").encode("utf-8"))
         conn.close()
         return
@@ -324,31 +324,35 @@ def handle_client(conn, engine, token, state):
             entry["event"].set()
             conn.sendall(b"OK\n")
         else:
-            conn.sendall(b"ERR\\t" + json.dumps({"code": "NO_PENDING"}, ensure_ascii=False).encode("utf-8") + b"\n")
+            conn.sendall(b"ERR\t" + json.dumps({"code": "NO_PENDING"}, ensure_ascii=False).encode("utf-8") + b"\n")
         conn.close()
         return
 
     # turn
     engine.client = conn
     try:
+        # 每轮 env 只落文件供工具桥读取，不改引擎进程环境
+        # （否则每轮 env 都不同，桥会重启引擎并丢掉会话）
         env = request.get("env") or {}
         if env:
             with open(os.path.join(ROOT, ENV_TURN_FILE), "w", encoding="utf-8") as handle:
                 json.dump(env, handle, ensure_ascii=False)
-            fingerprint = env_fingerprint(env)
-            if fingerprint != state.get("env_fingerprint"):
-                if engine.process is not None and engine.process.poll() is None:
-                    log("env 变化，重启引擎")
-                    engine.stop()
-                merged = dict(engine.env)
-                merged.update({k: str(v) for k, v in env.items()})
-                engine.env = merged
-                engine.start()
-                initialize(engine, state.get("form_enabled", False))
-                engine.session_id, state["session_new"] = open_session(engine)
-                state["env_fingerprint"] = fingerprint
-                if state["session_new"]:
-                    engine.write_client("INFO\\t" + json.dumps({"sessionNew": True}, ensure_ascii=False))
+        # 只有引擎启动描述里的环境变量变了才重启引擎
+        static_env = {k: str(v) for k, v in (read_json(ENGINE_FILE, {}).get("env") or {}).items()}
+        fingerprint = env_fingerprint(static_env)
+        if fingerprint != state.get("env_fingerprint"):
+            if engine.process is not None and engine.process.poll() is None:
+                log("引擎启动环境变化，重启引擎")
+                engine.stop()
+            merged = dict(os.environ)
+            merged.update(static_env)
+            engine.env = merged
+            engine.start()
+            initialize(engine, state.get("form_enabled", False))
+            engine.session_id, state["session_new"] = open_session(engine)
+            state["env_fingerprint"] = fingerprint
+            if state["session_new"]:
+                engine.write_client("INFO\t" + json.dumps({"sessionNew": True}, ensure_ascii=False))
 
         content = [{"type": "text", "text": request.get("prompt") or ""}]
         for image in request.get("images") or []:
@@ -366,15 +370,30 @@ def handle_client(conn, engine, token, state):
             if engine.process.poll() is not None:
                 break
             time.sleep(0.05)
+        if response is not None and response.get("error"):
+            err = response.get("error") or {}
+            log("session/prompt 失败: %s" % json.dumps(err, ensure_ascii=False)[:500])
+            engine.forwarding = False
+            conn.sendall(("ERR\t" + json.dumps(
+                {"code": "PROMPT_FAILED", "message": str(err.get("message") or err)},
+                ensure_ascii=False) + "\n").encode("utf-8"))
+            return
+        if response is None:
+            log("session/prompt 超时或引擎退出")
+            engine.forwarding = False
+            conn.sendall(("ERR\t" + json.dumps(
+                {"code": "PROMPT_TIMEOUT", "message": "引擎未在限定时间内返回"},
+                ensure_ascii=False) + "\n").encode("utf-8"))
+            return
         result = (response or {}).get("result") or {}
         engine.forwarding = False
-        conn.sendall(("END\\t" + json.dumps(
+        conn.sendall(("END\t" + json.dumps(
             {"stopReason": result.get("stopReason", "end_turn"), "usage": result.get("usage") or {}},
             ensure_ascii=False) + "\n").encode("utf-8"))
     except Exception as exc:
         log("turn 失败: %s" % exc)
         try:
-            conn.sendall(("ERR\\t" + json.dumps({"code": "TURN_FAILED", "message": str(exc)},
+            conn.sendall(("ERR\t" + json.dumps({"code": "TURN_FAILED", "message": str(exc)},
                                                  ensure_ascii=False) + "\n").encode("utf-8"))
         except OSError:
             pass
@@ -408,7 +427,8 @@ def main():
 
     idle_timeout = int(config.get("idleTimeoutSeconds") or 0)
     form_enabled = bool(config.get("userFormInput"))
-    state = {"env_fingerprint": env_fingerprint(config.get("env") or {}), "form_enabled": form_enabled,
+    state = {"env_fingerprint": env_fingerprint({k: str(v) for k, v in (config.get("env") or {}).items()}),
+             "form_enabled": form_enabled,
              "session_new": False}
 
     engine = Engine(config.get("command"), config.get("args") or [], env)

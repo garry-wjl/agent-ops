@@ -31,6 +31,15 @@ public interface SessionReadGateway {
     List<Message> listMessages(String sessionNum, Integer limit);
 
     /**
+     * 拉取指定会话最近若干条消息（按时间正序返回，最后一条最新）。
+     *
+     * @param sessionNum 会话业务编号
+     * @param limit      最大条数
+     * @return 消息列表（正序）
+     */
+    List<Message> listRecentMessages(String sessionNum, Integer limit);
+
+    /**
      * 通用分页结果记录：总数 + 列表。
      */
     record PageResult<T>(Long total, List<T> list) {}

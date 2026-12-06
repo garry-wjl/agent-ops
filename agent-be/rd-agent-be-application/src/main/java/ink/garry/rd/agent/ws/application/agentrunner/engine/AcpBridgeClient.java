@@ -27,6 +27,8 @@ public class AcpBridgeClient {
 
     /** 桥就绪轮询间隔 */
     private static final long BRIDGE_POLL_MILLIS = 500L;
+    /** 桥启动互斥锁文件（沙箱内） */
+    private static final String LOCK_FILE = ".agentops-acp.lock";
 
     private final com.fasterxml.jackson.databind.ObjectMapper objectMapper =
             new com.fasterxml.jackson.databind.ObjectMapper();
@@ -83,13 +85,13 @@ public class AcpBridgeClient {
      * 拉起桥进程。已在运行（pidfile 指向存活进程）则跳过，避免重复起进程抢端口。
      */
     private void startBridge(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        // flock + 锁内判重：预热与首问并发时只会有一个桥，且不会删掉已就绪桥的端口文件
+        String inner = "if [ -f " + AcpWorkspaceLayout.PID_FILE
+                + " ] && kill -0 \"$(cat " + AcpWorkspaceLayout.PID_FILE + ")\" 2>/dev/null; then exit 0; fi;"
+                + " rm -f " + AcpWorkspaceLayout.PORT_FILE + ";"
+                + " " + daemonize(AcpWorkspaceLayout.BRIDGE_SCRIPT);
         String command = "cd " + quote(root)
-                + " && { if [ -f " + AcpWorkspaceLayout.PID_FILE
-                + " ] && kill -0 \"$(cat " + AcpWorkspaceLayout.PID_FILE + ")\" 2>/dev/null; then"
-                + " echo BRIDGE_ALIVE; else"
-                + " rm -f " + AcpWorkspaceLayout.PORT_FILE
-                + " && " + daemonize(AcpWorkspaceLayout.BRIDGE_SCRIPT)
-                + " fi; }";
+                + " && flock -n " + LOCK_FILE + " -c " + quote(inner) + " || true";
         try {
             execBridge.exec(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(), command);
         } catch (Exception ex) {
@@ -172,6 +174,7 @@ public class AcpBridgeClient {
                 + " && ACP_TURN_TIMEOUT_SECONDS=" + timeoutSeconds
                 + " python3 -u .agentops-acp-turn.py";
         StringBuilder buffer = new StringBuilder();
+        java.util.concurrent.atomic.AtomicBoolean ended = new java.util.concurrent.atomic.AtomicBoolean();
         try {
             execBridge.execStreaming(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(), command,
                     chunk -> {
@@ -182,6 +185,9 @@ public class AcpBridgeClient {
                                 String line = buffer.substring(0, index);
                                 buffer.delete(0, index + 1);
                                 if (!line.isBlank()) {
+                                    if (line.startsWith("END\t") || line.startsWith("ERR\t")) {
+                                        ended.set(true);
+                                    }
                                     onLine.accept(line);
                                 }
                             }
@@ -191,10 +197,25 @@ public class AcpBridgeClient {
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
                     "ACP 执行失败: " + ex.getMessage());
         }
+        // execStreaming 的回调可能晚于方法返回，等结束标记再判定
+        long deadline = System.currentTimeMillis() + 5000;
+        while (!ended.get() && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
         synchronized (buffer) {
             if (!buffer.isEmpty()) {
                 onLine.accept(buffer.toString());
             }
+        }
+        if (!ended.get()) {
+            // 轮次脚本异常退出或桥未应答：必须失败，不能产出空结果
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                    "ACP 轮次未正常结束（桥未返回 END/ERR）");
         }
     }
 

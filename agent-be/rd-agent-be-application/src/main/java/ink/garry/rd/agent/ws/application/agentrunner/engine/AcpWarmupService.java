@@ -69,7 +69,7 @@ public class AcpWarmupService {
             files.put(AcpWorkspaceLayout.BRIDGE_SCRIPT, scriptRepository.bridgeScript());
             files.put(AcpWorkspaceLayout.TURN_SCRIPT, scriptRepository.turnScript());
             files.put(AcpWorkspaceLayout.ENGINE_FILE, engineConfig(profileConfig, snapshot, env));
-            files.put(AcpWorkspaceLayout.PROMPT_FILE, "");
+            // 不写 prompt 文件：预热与首问并发时会把首问的 prompt 覆盖成空
             files.put(MCP_FILE, "[]");
             bridgeClient.pushWorkspace(instanceId, sessionNum, env, root, files);
             bridgeClient.ensureBridge(instanceId, sessionNum, env, root);
