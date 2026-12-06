@@ -160,18 +160,25 @@ public class AcpBridgeClient {
 
     /**
      * 跑一轮：逐行回调桥输出的帧。
+     * <p>
+     * 时间语义在容器内的 turn 脚本与桥里执行：这里只下发心跳、空闲与最大时长配置。
      *
-     * @param instanceId     沙箱实例
-     * @param sessionNum     会话编号
-     * @param env            执行环境
-     * @param root           工作区根目录
-     * @param timeoutSeconds 本轮超时（秒）
-     * @param onLine         行回调
+     * @param instanceId 沙箱实例
+     * @param sessionNum 会话编号
+     * @param env        执行环境
+     * @param root       工作区根目录
+     * @param onLine     行回调
      */
     public void runTurn(String instanceId, String sessionNum, Map<String, String> env, String root,
-                        long timeoutSeconds, Consumer<String> onLine) {
+                        Consumer<String> onLine) {
+        long heartbeat = Math.max(5, acpRunProperties.getTurnHeartbeatInterval().toSeconds());
+        long readTimeout = Math.max(60, heartbeat * 3);
         String command = "cd " + quote(root)
-                + " && ACP_TURN_TIMEOUT_SECONDS=" + timeoutSeconds
+                + " && ACP_TURN_READ_TIMEOUT_SECONDS=" + readTimeout
+                + " ACP_TURN_IDLE_TIMEOUT_SECONDS=" + Math.max(0, acpRunProperties.getTurnIdleTimeout().toSeconds())
+                + " ACP_TURN_MAX_DURATION_SECONDS=" + Math.max(60, acpRunProperties.getTurnMaxDuration().toSeconds())
+                + " ACP_TURN_HEARTBEAT_INTERVAL_SECONDS=" + heartbeat
+                + " ACP_HITL_TIMEOUT_SECONDS=" + Math.max(60, acpRunProperties.getHitlTimeout().toSeconds())
                 + " python3 -u .agentops-acp-turn.py";
         StringBuilder buffer = new StringBuilder();
         java.util.concurrent.atomic.AtomicBoolean ended = new java.util.concurrent.atomic.AtomicBoolean();

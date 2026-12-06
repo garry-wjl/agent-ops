@@ -175,10 +175,13 @@ public class AcpAgentEngine {
                 AcpFrameTranslator translator = new AcpFrameTranslator(snapshot.getName(), runId, sessionNum);
                 AtomicReference<Boolean> firstFrame = new AtomicReference<>(false);
                 AtomicReference<String> bridgeError = new AtomicReference<>();
-                bridgeClient.runTurn(instanceId, sessionNum, env, root,
-                        properties.getTurnTimeout().toSeconds(), line -> {
+                bridgeClient.runTurn(instanceId, sessionNum, env, root, line -> {
                             if (line.startsWith("ERR\t")) {
                                 bridgeError.set(line.substring("ERR\t".length()));
+                                return;
+                            }
+                            // 桥的保活心跳：本轮仍活着；具体是否计入活动由上层时间语义决定
+                            if (line.startsWith("PING\t")) {
                                 return;
                             }
                             if (firstFrame.compareAndSet(false, true)) {
@@ -458,6 +461,8 @@ public class AcpAgentEngine {
             merged.putAll(env);
             config.put("env", merged);
             config.put("idleTimeoutSeconds", properties.getBridgeIdleTimeout().toSeconds());
+            config.put("startupTimeoutSeconds", properties.getBridgeStartTimeout().toSeconds());
+            config.put("heartbeatIntervalSeconds", properties.getTurnHeartbeatInterval().toSeconds());
             config.put("userFormInput", Boolean.TRUE.equals(snapshot.getEnableUserFormInput()));
             return objectMapper.writeValueAsString(config);
         } catch (Exception ex) {

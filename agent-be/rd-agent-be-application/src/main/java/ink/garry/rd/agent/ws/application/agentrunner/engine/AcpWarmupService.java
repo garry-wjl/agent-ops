@@ -87,6 +87,8 @@ public class AcpWarmupService {
         merged.putAll(env);
         config.put("env", merged);
         config.put("idleTimeoutSeconds", properties.getBridgeIdleTimeout().toSeconds());
+        config.put("startupTimeoutSeconds", properties.getBridgeStartTimeout().toSeconds());
+        config.put("heartbeatIntervalSeconds", properties.getTurnHeartbeatInterval().toSeconds());
         config.put("userFormInput", Boolean.TRUE.equals(snapshot.getEnableUserFormInput()));
         return objectMapper.writeValueAsString(config);
     }

@@ -35,11 +35,22 @@ public class AcpRunProperties {
     /** 桥启动等待上限；覆盖引擎冷启动（本地模拟器下会明显变长） */
     private Duration bridgeStartTimeout = Duration.ofSeconds(60);
 
-    /** 桥空闲退出时长；必须大于 hitlTimeout，且存在未决表单请求时不参与计时 */
+    /** 桥空闲退出时长；仅在无进行中轮次时生效，且存在未决表单请求时不参与计时 */
     private Duration bridgeIdleTimeout = Duration.ofMinutes(32);
 
-    /** 单轮活跃超时 */
-    private Duration turnTimeout = Duration.ofMinutes(16);
+    /**
+     * 单轮空闲判死时长；0 表示关闭。
+     * <p>
+     * 长任务期间桥会持续发 PING，空闲判死只用于发现"桥活着但引擎彻底无响应"；
+     * 默认关闭，避免长工具（可能数小时无输出）被误杀。
+     */
+    private Duration turnIdleTimeout = Duration.ZERO;
+
+    /** 单轮绝对时长上限（兜底，到点按失败收尾） */
+    private Duration turnMaxDuration = Duration.ofHours(24);
+
+    /** 轮次保活心跳间隔；桥按该间隔向轮次客户端发 PING */
+    private Duration turnHeartbeatInterval = Duration.ofSeconds(10);
 
     /** 表单追问等待超时 */
     private Duration hitlTimeout = Duration.ofMinutes(30);

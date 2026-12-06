@@ -52,12 +52,19 @@ class Engine:
         self.process = None
         self.pending = {}
         self.lock = threading.Lock()
+        self.write_lock = threading.Lock()
         self.next_id = 0
         self.session_id = None
         self.forwarding = False
         self.client = None
         self.hitl = {}
         self.last_activity = time.time()
+        # 启动期请求超时（initialize / session 建立）；由 engine 配置可覆盖
+        self.startup_timeout = 60
+        # 表单等待时长；每轮 TURN 请求会覆盖
+        self.hitl_timeout = 1800
+        # 轮次心跳间隔；每轮 TURN 请求会覆盖
+        self.turn_heartbeat = 10
         # 引擎进程代号：重启后代号 +1，旧读线程据此静默退出，不向当前 turn 误报 ENGINE_EXIT
         self.generation = 0
         # 是否有一个 session/prompt 还没收到响应（异常结束会留下"active prompt"，使后续轮次永久失败）
@@ -123,13 +130,16 @@ class Engine:
             self.process.stdin.flush()
         return request_id
 
-    def request(self, method, params, timeout=60):
+    def request(self, method, params, timeout=None):
+        timeout = self.startup_timeout if timeout is None else timeout
         request_id = self.send(method, params)
         deadline = time.time() + timeout
         while time.time() < deadline:
             with self.lock:
                 if request_id in self.pending:
                     return self.pending.pop(request_id)
+            if self.process is None or self.process.poll() is not None:
+                break
             time.sleep(0.02)
         raise RuntimeError("ACP 请求超时: " + method)
 
@@ -144,7 +154,8 @@ class Engine:
         if client is None:
             return
         try:
-            client.sendall((line + "\n").encode("utf-8"))
+            with self.write_lock:
+                client.sendall((line + "\n").encode("utf-8"))
         except OSError:
             self.client = None
 
@@ -187,11 +198,15 @@ class Engine:
             event = threading.Event()
             self.hitl[corr_id] = {"event": event, "answer": None}
             form = build_form(method, params)
+            self.last_activity = time.time()
             self.write_client("FRAME\tQ\t" + json.dumps(
                 {"kind": "form", "corrId": corr_id, "form": form}, ensure_ascii=False))
-            deadline = time.time() + int(os.environ.get("ACP_HITL_TIMEOUT_SECONDS", "1800"))
+            deadline = time.time() + int(self.hitl_timeout)
             while time.time() < deadline and not event.wait(0.5):
-                pass
+                # 客户端已断开或引擎已退出：不再空等，避免线程悬挂
+                if self.client is None or self.process is None or self.process.poll() is not None:
+                    break
+            self.last_activity = time.time()
             entry = self.hitl.pop(corr_id, None)
             answer = (entry or {}).get("answer")
             if answer is None or answer.get("action") == "cancel":
@@ -298,7 +313,7 @@ def open_session(engine):
     if existing:
         for method in ("session/resume", "session/load"):
             try:
-                engine.request(method, {"sessionId": existing, "cwd": ROOT}, timeout=60)
+                engine.request(method, {"sessionId": existing, "cwd": ROOT})
                 return existing, False
             except Exception:
                 log("%s 失败，尝试下一种" % method)
@@ -366,6 +381,15 @@ def handle_client(conn, engine, token, state):
 
     # turn
     engine.client = conn
+    heartbeat = max(5, int(request.get("heartbeatIntervalSeconds") or engine.turn_heartbeat))
+    ping_stop = threading.Event()
+
+    def ping_loop():
+        # 独立线程保活：引擎重启/session 载入期间主线程没机会发心跳
+        while not ping_stop.wait(heartbeat):
+            engine.write_client("PING\t{}")
+
+    threading.Thread(target=ping_loop, daemon=True).start()
     my_turn = None
     prompt_id = None
     try:
@@ -399,6 +423,11 @@ def handle_client(conn, engine, token, state):
             content.append({"type": "image", "mimeType": image.get("mimeType"),
                             "data": image.get("data")})
 
+        # 本轮时间语义：空闲判死可选（0=关闭），最大时长兜底；心跳只用于保活，不算任务活动
+        idle_timeout = max(0, int(request.get("timeoutSeconds") or 0))
+        max_duration = max(60, int(request.get("maxDurationSeconds") or 86400))
+        engine.hitl_timeout = max(60, int(request.get("hitlTimeoutSeconds") or engine.hitl_timeout))
+
         # 串行化轮次切换：上一轮异常结束（客户端被杀/断流）时，引擎侧可能还挂着
         # active prompt，直接发新一轮会被拒绝，先重启引擎把残留轮次回收掉。
         with engine.lifecycle:
@@ -418,9 +447,10 @@ def handle_client(conn, engine, token, state):
             prompt_id = engine.send("session/prompt",
                                     {"sessionId": engine.session_id, "prompt": content})
             engine.pending_owner = prompt_id
-        deadline = time.time() + int(request.get("timeoutSeconds", 900))
+        started = time.time()
         response = None
-        while time.time() < deadline:
+        failure = None
+        while True:
             if engine.generation != my_generation:
                 # 引擎已被别的轮次重启，本轮的 prompt 已作废
                 break
@@ -430,7 +460,21 @@ def handle_client(conn, engine, token, state):
                     break
             if engine.process.poll() is not None:
                 break
+            if engine.client is None:
+                log("turn 客户端已断开，放弃本轮")
+                break
+            now = time.time()
+            if max_duration > 0 and now - started > max_duration:
+                failure = {"code": "PROMPT_MAX_DURATION", "message": "超过轮次最大时长"}
+                break
+            if idle_timeout > 0 and not engine.hitl and now - engine.last_activity > idle_timeout:
+                failure = {"code": "PROMPT_IDLE_TIMEOUT", "message": "引擎长时间无输出"}
+                break
             time.sleep(0.05)
+        if failure is not None:
+            engine.forwarding = False
+            engine.write_client("ERR\t" + json.dumps(failure, ensure_ascii=False))
+            return
         if response is not None and engine.pending_owner == prompt_id:
             engine.prompt_pending = False
             engine.pending_owner = None
@@ -438,22 +482,22 @@ def handle_client(conn, engine, token, state):
             err = response.get("error") or {}
             log("session/prompt 失败: %s" % json.dumps(err, ensure_ascii=False)[:500])
             engine.forwarding = False
-            conn.sendall(("ERR\t" + json.dumps(
+            engine.write_client("ERR\t" + json.dumps(
                 {"code": "PROMPT_FAILED", "message": str(err.get("message") or err)},
-                ensure_ascii=False) + "\n").encode("utf-8"))
+                ensure_ascii=False))
             return
         if response is None:
             log("session/prompt 超时或引擎退出")
             engine.forwarding = False
-            conn.sendall(("ERR\t" + json.dumps(
+            engine.write_client("ERR\t" + json.dumps(
                 {"code": "PROMPT_TIMEOUT", "message": "引擎未在限定时间内返回"},
-                ensure_ascii=False) + "\n").encode("utf-8"))
+                ensure_ascii=False))
             return
         result = (response or {}).get("result") or {}
         engine.forwarding = False
-        conn.sendall(("END\t" + json.dumps(
+        engine.write_client("END\t" + json.dumps(
             {"stopReason": result.get("stopReason", "end_turn"), "usage": result.get("usage") or {}},
-            ensure_ascii=False) + "\n").encode("utf-8"))
+            ensure_ascii=False))
     except Exception as exc:
         log("turn 失败: %s" % exc)
         try:
@@ -462,6 +506,7 @@ def handle_client(conn, engine, token, state):
         except OSError:
             pass
     finally:
+        ping_stop.set()
         engine.client = None
         engine.forwarding = False
         engine.last_activity = time.time()
@@ -508,6 +553,8 @@ def main():
              "session_new": False}
 
     engine = Engine(config.get("command"), config.get("args") or [], env)
+    engine.startup_timeout = max(15, int(config.get("startupTimeoutSeconds") or 60))
+    engine.turn_heartbeat = max(5, int(config.get("heartbeatIntervalSeconds") or 10))
     engine.start()
     initialize(engine, form_enabled)
     engine.session_id, state["session_new"] = open_session(engine)
@@ -526,7 +573,8 @@ def main():
         try:
             conn, _ = server.accept()
         except socket.timeout:
-            if idle_timeout > 0 and not engine.hitl and time.time() - engine.last_activity > idle_timeout:
+            if idle_timeout > 0 and not engine.hitl and not engine.forwarding \
+                    and time.time() - engine.last_activity > idle_timeout:
                 log("空闲 %ss，桥退出" % idle_timeout)
                 cleanup()
                 engine.stop()

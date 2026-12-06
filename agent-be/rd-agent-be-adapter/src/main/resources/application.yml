@@ -103,9 +103,12 @@ app:
       enabled: ${ACP_ENABLED:false}
       # 未声明 transports 的能力走该通道；P3 交付前保持 NATIVE_HTTP
       default-transport: ${ACP_DEFAULT_TRANSPORT:NATIVE_HTTP}
-      bridge-start-timeout: ${ACP_BRIDGE_START_TIMEOUT:60s}
+      bridge-start-timeout: ${ACP_BRIDGE_START_TIMEOUT:180s}
       bridge-idle-timeout: ${ACP_BRIDGE_IDLE_TIMEOUT:32m}
-      turn-timeout: ${ACP_TURN_TIMEOUT:16m}
+      # 单轮空闲判死；0=关闭。长任务期间靠桥 PING 保活，仅保留最大时长兜底
+      turn-idle-timeout: ${ACP_TURN_IDLE_TIMEOUT:0s}
+      turn-max-duration: ${ACP_TURN_MAX_DURATION:24h}
+      turn-heartbeat-interval: ${ACP_TURN_HEARTBEAT_INTERVAL:10s}
       hitl-timeout: ${ACP_HITL_TIMEOUT:30m}
       profiles:
         opencode:
