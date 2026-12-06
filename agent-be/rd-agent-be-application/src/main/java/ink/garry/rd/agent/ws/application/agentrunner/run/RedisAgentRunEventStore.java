@@ -47,8 +47,8 @@ public class RedisAgentRunEventStore implements AgentRunEventStore {
     /** meta 字段：新 run 用序号作为 Stream ID，读取可以按序号定位 */
     private static final String STREAM_ID_MODE = "streamIdMode";
     private static final String STREAM_ID_SEQ = "seq";
-    /** 单条 run 在 Redis 中保留的事件上限，压住过大的环境变量 */
-    static final int EVENT_CAP = 50_000;
+    /** 单条 run 在 Redis 中保留的事件上限（硬上限）；更大的配置会被压到这个值 */
+    static final int EVENT_CAP = 1_000_000;
     /** 一次轮询最多返回的事件数 */
     static final int READ_BATCH = 200;
 
@@ -58,15 +58,15 @@ public class RedisAgentRunEventStore implements AgentRunEventStore {
     @Value("${app.agent-run.ttl-after-finish:45m}")
     private Duration ttlAfterFinish;
 
-    /** 运行中 key 最长存活（防泄漏） */
-    @Value("${app.agent-run.ttl-running:2h}")
-    private Duration ttlRunning;
+    /** 运行中 key 最长存活（防泄漏）；长任务可跨小时，默认 24h */
+    @Value("${app.agent-run.ttl-running:24h}")
+    private Duration ttlRunning = Duration.ofHours(24);
 
     /**
      * 配置的保留条数。大于 {@link #EVENT_CAP} 时按上限保留，运行本身不因此中断。
      */
-    @Value("${app.agent-run.max-events:50000}")
-    private long maxEvents;
+    @Value("${app.agent-run.max-events:200000}")
+    private long maxEvents = 200_000L;
 
     @Override
     public void createRun(String runId, String sessionNum, String agentNum) {
@@ -210,6 +210,23 @@ public class RedisAgentRunEventStore implements AgentRunEventStore {
                 meta.get("agentNum"),
                 status,
                 lastSeq));
+    }
+
+    @Override
+    public void touch(String runId) {
+        if (runId == null || runId.isBlank()) {
+            return;
+        }
+        RMap<String, String> meta = redissonClient.getMap(metaKey(runId));
+        String sessionNum = meta.get("sessionNum");
+        if (sessionNum == null) {
+            return;
+        }
+        meta.expire(ttlRunning);
+        redissonClient.getStream(eventsKey(runId)).expire(ttlRunning);
+        if (!sessionNum.isBlank()) {
+            redissonClient.getBucket(runningKey(sessionNum)).expire(ttlRunning);
+        }
     }
 
     @Override

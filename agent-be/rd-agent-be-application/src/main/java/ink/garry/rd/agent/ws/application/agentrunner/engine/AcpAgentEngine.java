@@ -9,6 +9,7 @@ import ink.garry.rd.agent.ws.application.agentrunner.hitl.RequestUserInputTool;
 import ink.garry.rd.agent.ws.application.agentrunner.hitl.UserInputHitlService;
 import ink.garry.rd.agent.ws.application.agentrunner.sandbox.HeaderEnvInjector;
 import ink.garry.rd.agent.ws.application.tool.factory.ToolRunnerFactory;
+import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxKeepAliveService;
 import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxProvisioner;
 import ink.garry.rd.agent.ws.application.tool.ToolQueryService;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
@@ -65,11 +66,14 @@ public class AcpAgentEngine {
     private static final int IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 
     private final SessionSandboxProvisioner sandboxProvisioner;
+    private final SessionSandboxKeepAliveService sandboxKeepAlive;
+    private final OpenCodeToolBridgeService toolBridgeService;
     private final ModelCredentialResolver modelCredentialResolver;
     private final List<EngineConfigRenderer> renderers;
     private final AcpBridgeClient bridgeClient;
     private final AcpScriptRepository scriptRepository;
     private final AcpRunProperties properties;
+    private final AgentEngineProperties agentEngineProperties;
     private final SandboxProperties sandboxProperties;
     private final ToolQueryService toolQueryService;
     private final ToolRunnerFactory toolRunnerFactory;
@@ -101,6 +105,7 @@ public class AcpAgentEngine {
             Map<String, String> envRef = new LinkedHashMap<>();
             java.util.concurrent.atomic.AtomicBoolean finished = new java.util.concurrent.atomic.AtomicBoolean();
             String root = sandboxProperties.resolveWorkspaceRoot();
+            reactor.core.Disposable keepAlive = null;
             // 只有未正常收尾（客户端断开/超时/异常）才取消引擎；正常完成不取消
             emitter.onDispose(() -> {
                 if (!finished.get()) {
@@ -137,6 +142,8 @@ public class AcpAgentEngine {
                 String instanceId = sandboxProvisioner.ensure(SANDBOX_KEY_PREFIX, sessionNum, snapshot,
                         env, template, null);
                 instanceRef.set(instanceId);
+                // 长任务期间容器必须持续续期，否则 10 分钟窗口到期后流被截断
+                keepAlive = sandboxKeepAlive.start(SANDBOX_KEY_PREFIX + sessionNum, instanceId);
                 phase(sessionNum, runId, "acp_sandbox_ready", t0);
 
                 String prompt = OpenCodeAgentEngine.buildPrompt(snapshot, content,
@@ -155,7 +162,14 @@ public class AcpAgentEngine {
                 }
                 files.put(AcpWorkspaceLayout.ENGINE_FILE, engineConfig(profileConfig, snapshot, engineEnv));
                 files.put(AcpWorkspaceLayout.ENV_TURN_FILE, turnEnv(turnEnv, credential, sessionNum));
-                files.put(MCP_FILE, mcpServers(snapshot, inbound));
+                // 本地 FunctionCall MCP：脚本与工具清单必须一起落盘，否则引擎启动 MCP 会失败
+                String fcToolsJson = fcToolsJson(snapshot, inbound);
+                boolean includeFc = !fcToolsJson.isBlank();
+                files.put(MCP_FILE, mcpServers(snapshot, inbound, includeFc));
+                if (includeFc) {
+                    files.put(OpenCodeAgentEngine.FC_TOOLS_FILE, fcToolsJson);
+                    files.put(OpenCodeAgentEngine.FC_MCP_SCRIPT, OpenCodeAgentEngine.fcMcpScript());
+                }
                 files.put(IMAGES_FILE, images(content));
 
                 bridgeClient.pushWorkspace(instanceId, sessionNum, env, root, files);
@@ -175,10 +189,14 @@ public class AcpAgentEngine {
                 AcpFrameTranslator translator = new AcpFrameTranslator(snapshot.getName(), runId, sessionNum);
                 AtomicReference<Boolean> firstFrame = new AtomicReference<>(false);
                 AtomicReference<String> bridgeError = new AtomicReference<>();
-                bridgeClient.runTurn(instanceId, sessionNum, env, root,
-                        properties.getTurnTimeout().toSeconds(), line -> {
+                bridgeClient.runTurn(instanceId, sessionNum, env, root, line -> {
                             if (line.startsWith("ERR\t")) {
                                 bridgeError.set(line.substring("ERR\t".length()));
+                                return;
+                            }
+                            // 桥的保活心跳：本轮仍在推进，转成活动帧供活跃超时与 run TTL 使用
+                            if (line.startsWith("PING\t")) {
+                                emitter.next(AgentInvokeFrame.activity());
                                 return;
                             }
                             if (firstFrame.compareAndSet(false, true)) {
@@ -211,6 +229,10 @@ public class AcpAgentEngine {
             } catch (Exception ex) {
                 emitter.error(new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
                         "ACP 执行失败: " + ex.getMessage()));
+            } finally {
+                if (keepAlive != null) {
+                    keepAlive.dispose();
+                }
             }
         });
     }
@@ -403,12 +425,24 @@ public class AcpAgentEngine {
                         "引擎画像 " + profile + " 缺少配置渲染器"));
     }
 
+    private String fcToolsJson(AgentDTO.ConfigSnapshot snapshot, Map<String, String> inbound) {
+        try {
+            return toolBridgeService.fcToolsJson(snapshot, inbound);
+        } catch (Exception ex) {
+            log.warn("[acp] 工具清单构建失败，按无 FunctionCall 工具运行: {}", ex.getMessage());
+            return "";
+        }
+    }
+
     /**
      * 平台工具 → ACP mcpServers。
      * <p>
      * 远程 MCP 直连；FunctionCall 工具由本地 stdio MCP 脚本承载（与 HTTP 通道同一份脚本）。
+     *
+     * @param includeFc 是否存在可用的本地 FunctionCall 工具
      */
-    private String mcpServers(AgentDTO.ConfigSnapshot snapshot, Map<String, String> inbound) {
+    private String mcpServers(AgentDTO.ConfigSnapshot snapshot, Map<String, String> inbound,
+                              boolean includeFc) {
         List<Map<String, Object>> servers = new ArrayList<>();
         boolean fcIncluded = false;
         try {
@@ -431,7 +465,7 @@ public class AcpAgentEngine {
                         one.put("headers", endpoint.headers());
                     }
                     servers.add(one);
-                } else if (!fcIncluded) {
+                } else if (includeFc && !fcIncluded) {
                     Map<String, Object> local = new LinkedHashMap<>();
                     local.put("name", OpenCodeAgentEngine.FC_MCP_NAME);
                     local.put("command", "python3");
@@ -456,14 +490,39 @@ public class AcpAgentEngine {
             config.put("args", profileConfig.getArgs());
             Map<String, String> merged = new HashMap<>(profileConfig.getEnv());
             merged.putAll(env);
+            appendBridgeRuntimeEnv(merged, agentEngineProperties);
             config.put("env", merged);
             config.put("idleTimeoutSeconds", properties.getBridgeIdleTimeout().toSeconds());
+            config.put("startupTimeoutSeconds", properties.getBridgeStartTimeout().toSeconds());
+            config.put("heartbeatIntervalSeconds", properties.getTurnHeartbeatInterval().toSeconds());
             config.put("userFormInput", Boolean.TRUE.equals(snapshot.getEnableUserFormInput()));
             return objectMapper.writeValueAsString(config);
         } catch (Exception ex) {
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
                     "引擎启动描述生成失败: " + ex.getMessage());
         }
+    }
+
+    /**
+     * 补齐桥与本地 MCP 子进程需要的运行时环境。
+     * <p>
+     * 引擎进程是本地 MCP 的父进程，环境在这里注入后子进程才能回调 agent-be 工具桥。
+     * 这些值来自服务配置、跨轮稳定；调用方已显式声明的同名变量优先。
+     *
+     * @param env       引擎启动环境（会被就地修改）
+     * @param engineProps 工具桥配置
+     */
+    static void appendBridgeRuntimeEnv(Map<String, String> env, AgentEngineProperties engineProps) {
+        String base = engineProps.getBridgeBaseUrl();
+        if (base != null && !base.isBlank()) {
+            env.putIfAbsent("AGENTOPS_BRIDGE_BASE_URL", base.trim().replaceAll("/+$", ""));
+        }
+        String token = engineProps.getBridgeToken();
+        if (token != null && !token.isBlank()) {
+            env.putIfAbsent("AGENTOPS_BRIDGE_TOKEN", token.trim());
+        }
+        env.putIfAbsent("AGENTOPS_TOOL_TIMEOUT_SECONDS",
+                String.valueOf(Math.max(30, engineProps.getToolTimeout().toSeconds())));
     }
 
     /** 每轮环境变量，桥写入 .agentops-env.turn 供工具桥读取。 */

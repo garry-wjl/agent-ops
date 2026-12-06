@@ -25,14 +25,30 @@ class AcpRuntimeScriptsTest {
             "../rd-agent-be-infra/src/main/resources/agentengine");
 
     @Test
-    @DisplayName("turn 客户端按整轮超时等待，不用 30s 空闲超时踢死长轮次")
+    @DisplayName("turn 客户端用读超时发现失联，长任务靠心跳保活而不是总时长")
     void turnScript_waitsWholeTurn() throws Exception {
         Path tpl = ENGINE_DIR.resolve("acp-turn.py.tpl");
         Assumptions.assumeTrue(Files.exists(tpl), "脚本模板不在预期路径，跳过");
         String script = Files.readString(tpl, StandardCharsets.UTF_8);
 
-        assertThat(script).contains("def turn_timeout_seconds():");
-        assertThat(script).contains("conn.settimeout(turn_timeout_seconds())");
+        assertThat(script).contains("def turn_read_timeout():");
+        assertThat(script).contains("conn.settimeout(turn_read_timeout())");
+        assertThat(script).contains("ACP_TURN_READ_TIMEOUT_SECONDS");
+        assertThat(script).contains("\"maxDurationSeconds\"");
+        assertThat(script).contains("TURN_READ_TIMEOUT");
+    }
+
+    @Test
+    @DisplayName("桥在轮次进行中发心跳、按最大时长兜底，不被空闲退出的 32m 误杀")
+    void bridgeScript_keepsLongTurnAlive() throws Exception {
+        Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");
+        Assumptions.assumeTrue(Files.exists(tpl), "脚本模板不在预期路径，跳过");
+        String script = Files.readString(tpl, StandardCharsets.UTF_8);
+
+        assertThat(script).contains("PING\\t{}");
+        assertThat(script).contains("maxDurationSeconds");
+        assertThat(script).contains("hitlTimeoutSeconds");
+        assertThat(script).contains("not engine.forwarding");
     }
 
     @Test

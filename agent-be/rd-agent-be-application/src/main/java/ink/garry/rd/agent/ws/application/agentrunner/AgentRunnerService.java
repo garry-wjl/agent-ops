@@ -136,9 +136,13 @@ public class AgentRunnerService {
                 && AgentEngine.fromLegacy(agent.getConfigSnapshot().getEngine()) == AgentEngine.ACP;
     }
 
-    /** 结构化输出同步调用的最长等待，与流式 run 超时一致。 */
-    @Value("${app.agent-run.run-timeout:16m}")
-    private Duration runTimeout = Duration.ofMinutes(16);
+    /** 结构化输出同步调用：活跃超时（多久无输出判死），与流式 run 一致。 */
+    @Value("${app.agent-run.run-idle-timeout:16m}")
+    private Duration runIdleTimeout = Duration.ofMinutes(16);
+
+    /** 结构化输出同步调用的单轮绝对上限。 */
+    @Value("${app.agent-run.run-max-duration:24h}")
+    private Duration runMaxDuration = Duration.ofHours(24);
 
     /**
      * 求本轮通道。通道由画像的声明表决定，不按引擎名判定。
@@ -268,7 +272,8 @@ public class AgentRunnerService {
             sink.set(null);
             try {
                 ActiveTimeout.apply(runAgentFrames(agentNum, correctContent(content, attempt), sessionNum,
-                                operatorId, targetVersion, origin, context, runId, sink), runTimeout)
+                                operatorId, targetVersion, origin, context, runId, sink),
+                                runIdleTimeout, runMaxDuration)
                         .blockLast();
             } catch (RuntimeException ex) {
                 BusinessException business = findCause(ex, BusinessException.class);

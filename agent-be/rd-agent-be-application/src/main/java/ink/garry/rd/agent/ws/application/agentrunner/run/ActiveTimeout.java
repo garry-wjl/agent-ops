@@ -27,23 +27,47 @@ public final class ActiveTimeout {
     }
 
     /**
-     * 套用活跃超时。
+     * 套用活跃超时（无最大时长兜底）。
      *
      * @param source 原始帧流
-     * @param idle   允许的最长无输出时长（HITL 期间不计）
+     * @param idle   允许的最长无输出时长（HITL 期间不计）；0 或负数表示关闭
      * @return 带超时的帧流
      */
     public static Flux<AgentInvokeFrame> apply(Flux<AgentInvokeFrame> source, Duration idle) {
+        return apply(source, idle, Duration.ZERO);
+    }
+
+    /**
+     * 套用活跃超时 + 最大时长兜底。
+     *
+     * @param source      原始帧流
+     * @param idle        允许的最长无输出时长（HITL 期间不计）；0 或负数表示关闭
+     * @param maxDuration 单轮绝对上限；0 或负数表示不限制
+     * @return 带超时的帧流
+     */
+    public static Flux<AgentInvokeFrame> apply(Flux<AgentInvokeFrame> source,
+                                               Duration idle,
+                                               Duration maxDuration) {
         ActiveTimeout clock = new ActiveTimeout();
         Flux<AgentInvokeFrame> guarded = source
                 .doOnNext(frame -> clock.onFrame(frame))
                 .doOnSubscribe(sub -> clock.lastActivity.set(System.currentTimeMillis()));
-        Mono<Long> expired = Flux.interval(TICK, Schedulers.parallel())
-                .filter(tick -> clock.idleMillis() > idle.toMillis())
-                .next()
-                .flatMap(tick -> Mono.<Long>error(new TimeoutException(
-                        "运行超时：" + idle.toSeconds() + "s 内无输出")));
-        return guarded.takeUntilOther(expired);
+
+        Flux<Long> expired = null;
+        if (idle != null && idle.toMillis() > 0) {
+            expired = Flux.interval(TICK, Schedulers.parallel())
+                    .filter(tick -> clock.idleMillis() > idle.toMillis())
+                    .next()
+                    .flatMapMany(tick -> Flux.<Long>error(new TimeoutException(
+                            "运行超时：" + idle.toSeconds() + "s 内无输出")));
+        }
+        if (maxDuration != null && maxDuration.toMillis() > 0) {
+            Flux<Long> maxExpired = Mono.delay(maxDuration)
+                    .flatMapMany(ignored -> Flux.<Long>error(new TimeoutException(
+                            "运行超过最大时长：" + maxDuration.toSeconds() + "s")));
+            expired = expired == null ? maxExpired : Flux.merge(expired, maxExpired);
+        }
+        return expired == null ? guarded : guarded.takeUntilOther(expired);
     }
 
     private void onFrame(AgentInvokeFrame frame) {

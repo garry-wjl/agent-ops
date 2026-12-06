@@ -11,6 +11,7 @@ import ink.garry.rd.agent.ws.application.agentrunner.hitl.RequestUserInputTool;
 import ink.garry.rd.agent.ws.application.agentrunner.hitl.UserInputHitlService;
 import ink.garry.rd.agent.ws.application.agentrunner.sandbox.HeaderEnvInjector;
 import ink.garry.rd.agent.ws.application.sandbox.SandboxQueryService;
+import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxKeepAliveService;
 import ink.garry.rd.agent.ws.application.skill.SkillQueryService;
 import ink.garry.rd.agent.ws.client.sandbox.dto.SandboxDetailDTO;
 import ink.garry.rd.agent.ws.application.tool.ToolQueryService;
@@ -117,6 +118,8 @@ public class OpenCodeAgentEngine {
     private SandboxProperties sandboxProperties;
     @Resource
     private SandboxQueryService sandboxQueryService;
+    @Resource
+    private SessionSandboxKeepAliveService sandboxKeepAlive;
     @Resource
     private RedissonClient redissonClient;
     @Resource
@@ -281,9 +284,12 @@ public class OpenCodeAgentEngine {
         timing.phase("invoke_start");
         TurnStream turn;
         String instanceId = null;
+        reactor.core.Disposable keepAlive = null;
         try {
             awaitPrefetchWarmup(sessionNum, timing);
             instanceId = ensureSandbox(sessionNum, snapshot, env, credential, timing);
+            // 长任务期间容器必须持续续期，否则 10 分钟窗口到期后流被截断
+            keepAlive = sandboxKeepAlive.start(SANDBOX_KEY + sessionNum, instanceId);
             String root = sandboxProperties.resolveWorkspaceRoot();
             String prompt = buildPrompt(snapshot, content, thinkingOn);
             prepareWorkspace(instanceId, sessionNum, root, workspaceNum, snapshot, credential, prompt, schema,
@@ -311,6 +317,9 @@ public class OpenCodeAgentEngine {
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
                     "OpenCode 执行失败: " + ex.getMessage());
         } finally {
+            if (keepAlive != null) {
+                keepAlive.dispose();
+            }
             invoking.delete();
         }
         if (schema != null && turn.structured() == null && parseJsonOrNull(turn.text()) == null) {
@@ -353,6 +362,11 @@ public class OpenCodeAgentEngine {
                         if ("Z".equals(line)) {
                             finished[0] = true;
                             return;
+                        }
+                        if ("H".equals(line)) {
+                            // OpenCode server 心跳：长工具期间维持 run 活跃
+                            emitter.next(AgentInvokeFrame.activity());
+                            continue;
                         }
                         applyStreamLine(line, state, failure, hitl, emitter, timing);
                     }
@@ -1460,6 +1474,8 @@ public class OpenCodeAgentEngine {
         if (token != null && !token.isBlank()) {
             env.put("AGENTOPS_BRIDGE_TOKEN", token.trim());
         }
+        env.put("AGENTOPS_TOOL_TIMEOUT_SECONDS",
+                String.valueOf(Math.max(30, agentEngineProperties.getToolTimeout().toSeconds())));
     }
 
     private List<Map<String, Object>> fcToolSchemas(List<AgentTool> tools) {
@@ -1485,6 +1501,10 @@ public class OpenCodeAgentEngine {
                 token = os.environ.get("AGENTOPS_BRIDGE_TOKEN") or ""
                 session_num = os.environ.get("AGENTOPS_SESSION_NUM") or ""
                 run_id = os.environ.get("AGENTOPS_RUN_ID") or ""
+                try:
+                    tool_timeout = int(os.environ.get("AGENTOPS_TOOL_TIMEOUT_SECONDS") or 120)
+                except ValueError:
+                    tool_timeout = 120
 
                 def reply(msg):
                     sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\\n")
@@ -1508,7 +1528,7 @@ public class OpenCodeAgentEngine {
                             "X-Agent-Engine-Token": token,
                         },
                     )
-                    with urllib.request.urlopen(req, timeout=120) as resp:
+                    with urllib.request.urlopen(req, timeout=tool_timeout) as resp:
                         payload = json.loads(resp.read().decode() or "{}")
                     data = payload.get("data") or {}
                     return data.get("content") or payload.get("message") or ""
@@ -1903,6 +1923,10 @@ public class OpenCodeAgentEngine {
                         event = json.loads(line[5:].strip())
                         kind = event.get("type") or ""
                         data = event_body(event)
+                        if kind == "server.heartbeat":
+                            # 服务端心跳：长工具期间唯一的活动信号，转成平台活动帧
+                            emit("H")
+                            continue
                         if not first_delta_marked and kind in (
                             "session.text.delta", "message.part.updated", "session.reasoning.delta",
                             "form.created",

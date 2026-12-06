@@ -102,7 +102,8 @@ class AgentRunResumeIntegrationTest {
                 agentRunnerService,
                 mock(SessionCommandService.class),
                 cancelRegistry,
-                new ObjectMapper());
+                new ObjectMapper(),
+                reactor.core.scheduler.Schedulers.boundedElastic());
         ReflectionTestUtils.setField(coordinator, "cancelPollInterval", Duration.ofMillis(100));
         ReflectionTestUtils.setField(coordinator, "pollInterval", Duration.ofMillis(40));
     }
@@ -595,9 +596,8 @@ class AgentRunResumeIntegrationTest {
     @Test
     @DisplayName("超出保留条数只裁掉头部：跟上的游标继续读，落后的游标过期，配置上限被压住")
     void listAfter_trimmedHeadExpiresStaleCursor() {
-        assertThat((int) ReflectionTestUtils.invokeMethod(eventStore, "eventLimit"))
-                .isEqualTo(RedisAgentRunEventStore.EVENT_CAP);
-        ReflectionTestUtils.setField(eventStore, "maxEvents", 80_000L);
+        assertThat((int) ReflectionTestUtils.invokeMethod(eventStore, "eventLimit")).isEqualTo(50_000);
+        ReflectionTestUtils.setField(eventStore, "maxEvents", 2_000_000L);
         assertThat((int) ReflectionTestUtils.invokeMethod(eventStore, "eventLimit"))
                 .isEqualTo(RedisAgentRunEventStore.EVENT_CAP);
         ReflectionTestUtils.setField(eventStore, "maxEvents", 5L);

@@ -61,6 +61,18 @@ public interface AgentRunEventStore {
     Optional<AgentRunMeta> getMeta(String runId);
 
     /**
+     * 续期运行中 run 的存储 TTL。
+     * <p>
+     * 长任务期间可能长时间没有业务帧，仅靠 append 续期会让 meta/stream 过期；
+     * 引擎心跳到达时调用本方法延长保留期。
+     *
+     * @param runId run 编号
+     */
+    default void touch(String runId) {
+        // 默认无操作，便于测试替身
+    }
+
+    /**
      * 读取 seq &gt; afterSeq 的已缓冲事件（按 seq 升序）。
      * 新 run 每次最多返回一页；要续的序号已被裁掉时抛出游标过期。
      *

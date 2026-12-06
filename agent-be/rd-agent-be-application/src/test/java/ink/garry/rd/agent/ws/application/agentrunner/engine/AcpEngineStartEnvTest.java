@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.HashMap;
 import java.util.Map;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
@@ -26,6 +28,23 @@ class AcpEngineStartEnvTest {
 
         assertThat(env).containsOnlyKeys("PYTHONUNBUFFERED", "AGENTOPS_SESSION_NUM");
         assertThat(env.get("AGENTOPS_SESSION_NUM")).isEqualTo("SES1");
+    }
+
+    @Test
+    @DisplayName("桥与本地 MCP 所需的工具桥配置注入引擎环境，显式值优先")
+    void appendBridgeRuntimeEnv_injectsToolBridgeConfig() {
+        AgentEngineProperties props = new AgentEngineProperties();
+        props.setBridgeBaseUrl("https://be.example.com/");
+        props.setBridgeToken("tok");
+        props.setToolTimeout(Duration.ofMinutes(30));
+
+        Map<String, String> env = new HashMap<>();
+        env.put("AGENTOPS_BRIDGE_TOKEN", "explicit");
+        AcpAgentEngine.appendBridgeRuntimeEnv(env, props);
+
+        assertThat(env).containsEntry("AGENTOPS_BRIDGE_BASE_URL", "https://be.example.com")
+                .containsEntry("AGENTOPS_BRIDGE_TOKEN", "explicit")
+                .containsEntry("AGENTOPS_TOOL_TIMEOUT_SECONDS", "1800");
     }
 
     @Test
