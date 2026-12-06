@@ -9,6 +9,7 @@ import ink.garry.rd.agent.ws.application.agentrunner.hitl.RequestUserInputTool;
 import ink.garry.rd.agent.ws.application.agentrunner.hitl.UserInputHitlService;
 import ink.garry.rd.agent.ws.application.agentrunner.sandbox.HeaderEnvInjector;
 import ink.garry.rd.agent.ws.application.tool.factory.ToolRunnerFactory;
+import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxKeepAliveService;
 import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxProvisioner;
 import ink.garry.rd.agent.ws.application.tool.ToolQueryService;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
@@ -65,6 +66,7 @@ public class AcpAgentEngine {
     private static final int IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 
     private final SessionSandboxProvisioner sandboxProvisioner;
+    private final SessionSandboxKeepAliveService sandboxKeepAlive;
     private final ModelCredentialResolver modelCredentialResolver;
     private final List<EngineConfigRenderer> renderers;
     private final AcpBridgeClient bridgeClient;
@@ -101,6 +103,7 @@ public class AcpAgentEngine {
             Map<String, String> envRef = new LinkedHashMap<>();
             java.util.concurrent.atomic.AtomicBoolean finished = new java.util.concurrent.atomic.AtomicBoolean();
             String root = sandboxProperties.resolveWorkspaceRoot();
+            reactor.core.Disposable keepAlive = null;
             // 只有未正常收尾（客户端断开/超时/异常）才取消引擎；正常完成不取消
             emitter.onDispose(() -> {
                 if (!finished.get()) {
@@ -137,6 +140,8 @@ public class AcpAgentEngine {
                 String instanceId = sandboxProvisioner.ensure(SANDBOX_KEY_PREFIX, sessionNum, snapshot,
                         env, template, null);
                 instanceRef.set(instanceId);
+                // 长任务期间容器必须持续续期，否则 10 分钟窗口到期后流被截断
+                keepAlive = sandboxKeepAlive.start(SANDBOX_KEY_PREFIX + sessionNum, instanceId);
                 phase(sessionNum, runId, "acp_sandbox_ready", t0);
 
                 String prompt = OpenCodeAgentEngine.buildPrompt(snapshot, content,
@@ -180,8 +185,9 @@ public class AcpAgentEngine {
                                 bridgeError.set(line.substring("ERR\t".length()));
                                 return;
                             }
-                            // 桥的保活心跳：本轮仍活着；具体是否计入活动由上层时间语义决定
+                            // 桥的保活心跳：本轮仍在推进，转成活动帧供活跃超时与 run TTL 使用
                             if (line.startsWith("PING\t")) {
+                                emitter.next(AgentInvokeFrame.activity());
                                 return;
                             }
                             if (firstFrame.compareAndSet(false, true)) {
@@ -214,6 +220,10 @@ public class AcpAgentEngine {
             } catch (Exception ex) {
                 emitter.error(new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
                         "ACP 执行失败: " + ex.getMessage()));
+            } finally {
+                if (keepAlive != null) {
+                    keepAlive.dispose();
+                }
             }
         });
     }

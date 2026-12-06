@@ -38,4 +38,20 @@ class ActiveTimeoutTest {
                 Mono.delay(Duration.ofSeconds(3)).map(ignored -> AgentInvokeFrame.agent(null)));
         assertThat(ActiveTimeout.apply(frames, Duration.ofSeconds(1)).count().block()).isEqualTo(2L);
     }
+
+    @Test
+    void idleCanBeDisabledWhileMaxDurationStillGuards() {
+        assertThatThrownBy(() -> ActiveTimeout.apply(
+                Flux.never(), Duration.ZERO, Duration.ofMillis(200)).blockLast())
+                .hasCauseInstanceOf(TimeoutException.class);
+    }
+
+    @Test
+    void activityFramesKeepRunAlive() {
+        Flux<AgentInvokeFrame> frames = Flux.interval(Duration.ofMillis(300))
+                .take(6)
+                .map(i -> AgentInvokeFrame.activity());
+        assertThat(ActiveTimeout.apply(frames, Duration.ofSeconds(1), Duration.ofMinutes(1))
+                .count().block()).isEqualTo(6L);
+    }
 }

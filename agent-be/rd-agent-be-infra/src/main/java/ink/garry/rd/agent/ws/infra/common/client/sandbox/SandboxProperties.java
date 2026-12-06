@@ -102,6 +102,12 @@ public class SandboxProperties {
      */
     private long ttlMinutes = 10L;
 
+    /** 长任务期间续期间隔（秒），默认 60。 */
+    private int keepAliveIntervalSeconds = 60;
+
+    /** 每次续期把容器到期时间推后的分钟数，默认 60。 */
+    private int renewalMinutes = 60;
+
     /** SDK HTTP 请求超时（秒），默认 30。 */
     private int requestTimeoutSeconds = 30;
 

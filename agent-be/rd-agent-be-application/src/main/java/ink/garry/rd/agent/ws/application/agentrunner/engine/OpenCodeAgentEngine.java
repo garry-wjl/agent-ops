@@ -11,6 +11,7 @@ import ink.garry.rd.agent.ws.application.agentrunner.hitl.RequestUserInputTool;
 import ink.garry.rd.agent.ws.application.agentrunner.hitl.UserInputHitlService;
 import ink.garry.rd.agent.ws.application.agentrunner.sandbox.HeaderEnvInjector;
 import ink.garry.rd.agent.ws.application.sandbox.SandboxQueryService;
+import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxKeepAliveService;
 import ink.garry.rd.agent.ws.application.skill.SkillQueryService;
 import ink.garry.rd.agent.ws.client.sandbox.dto.SandboxDetailDTO;
 import ink.garry.rd.agent.ws.application.tool.ToolQueryService;
@@ -117,6 +118,8 @@ public class OpenCodeAgentEngine {
     private SandboxProperties sandboxProperties;
     @Resource
     private SandboxQueryService sandboxQueryService;
+    @Resource
+    private SessionSandboxKeepAliveService sandboxKeepAlive;
     @Resource
     private RedissonClient redissonClient;
     @Resource
@@ -281,9 +284,12 @@ public class OpenCodeAgentEngine {
         timing.phase("invoke_start");
         TurnStream turn;
         String instanceId = null;
+        reactor.core.Disposable keepAlive = null;
         try {
             awaitPrefetchWarmup(sessionNum, timing);
             instanceId = ensureSandbox(sessionNum, snapshot, env, credential, timing);
+            // 长任务期间容器必须持续续期，否则 10 分钟窗口到期后流被截断
+            keepAlive = sandboxKeepAlive.start(SANDBOX_KEY + sessionNum, instanceId);
             String root = sandboxProperties.resolveWorkspaceRoot();
             String prompt = buildPrompt(snapshot, content, thinkingOn);
             prepareWorkspace(instanceId, sessionNum, root, workspaceNum, snapshot, credential, prompt, schema,
@@ -311,6 +317,9 @@ public class OpenCodeAgentEngine {
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
                     "OpenCode 执行失败: " + ex.getMessage());
         } finally {
+            if (keepAlive != null) {
+                keepAlive.dispose();
+            }
             invoking.delete();
         }
         if (schema != null && turn.structured() == null && parseJsonOrNull(turn.text()) == null) {

@@ -87,13 +87,15 @@ app:
   # Agent invoke 断线续传：Redis Stream 缓冲 + Last-Event-ID
   agent-run:
     ttl-after-finish: ${AGENT_RUN_TTL_AFTER_FINISH:45m}
-    ttl-running: ${AGENT_RUN_TTL_RUNNING:2h}
-    # 单条 run 最多保留 5 万条；更大的 AGENT_RUN_MAX_EVENTS 会被压到这个上限。
-    max-events: ${AGENT_RUN_MAX_EVENTS:50000}
+    ttl-running: ${AGENT_RUN_TTL_RUNNING:24h}
+    # 单条 run 最多保留 20 万条（硬上限 100 万）；长任务的重连窗口依赖该缓冲
+    max-events: ${AGENT_RUN_MAX_EVENTS:200000}
     # OpenCode 等引擎按帧推送时，50ms 轮询比 200ms 更贴输出节奏
     poll-interval: ${AGENT_RUN_POLL_INTERVAL:50ms}
-    # 模型单次超时 5 分钟、最多 3 次；到点仍未收尾则把 run 标为 FAILED
-    run-timeout: ${AGENT_RUN_TIMEOUT:16m}
+    # 活跃超时：多久无帧（含引擎心跳）判死；长任务期间由心跳续命
+    run-idle-timeout: ${AGENT_RUN_IDLE_TIMEOUT:16m}
+    # 单轮绝对上限兜底
+    run-max-duration: ${AGENT_RUN_MAX_DURATION:24h}
   # OpenCode 沙箱工具桥（沙箱须能访问 bridge-base-url；勿填仅本机可达地址）
   agent-engine:
     bridge-token: ${APP_AGENT_ENGINE_BRIDGE_TOKEN:agentops-bridge-dev}
@@ -201,6 +203,9 @@ sandbox:
   workspace-root: ${SANDBOX_WORKSPACE_ROOT:}
   # 容器存活 / Redis 映射 / 滑动续期窗口（分钟），默认 10
   ttl-minutes: ${SANDBOX_TTL_MINUTES:10}
+  # 长任务期间续期：每 60s 把容器到期时间推后 60 分钟
+  keep-alive-interval-seconds: ${SANDBOX_KEEP_ALIVE_INTERVAL_SECONDS:60}
+  renewal-minutes: ${SANDBOX_RENEWAL_MINUTES:60}
   request-timeout-seconds: ${SANDBOX_REQUEST_TIMEOUT_SECONDS:30}
   # E2B 领取/就绪超时（秒），需小于 request-timeout，避免 manager 长时间不返回
   e2b-claim-timeout-seconds: ${SANDBOX_E2B_CLAIM_TIMEOUT_SECONDS:25}

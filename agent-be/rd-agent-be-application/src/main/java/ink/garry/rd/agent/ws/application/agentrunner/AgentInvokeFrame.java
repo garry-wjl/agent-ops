@@ -20,10 +20,12 @@ public final class AgentInvokeFrame {
     private final Object userInputStatusPayload;
     private final AgentPlanEvent plan;
     private final AgentUsageEvent usage;
+    /** 保活/活动标记帧：只参与活跃超时与 TTL 续期，不下发 SSE、不落事件流 */
+    private final boolean activity;
 
     private AgentInvokeFrame(String sseEventName, Event agentEvent, SandboxStatusEvent sandboxStatus,
                              UserInputRequiredEvent userInputRequired, Object userInputStatusPayload,
-                             AgentPlanEvent plan, AgentUsageEvent usage) {
+                             AgentPlanEvent plan, AgentUsageEvent usage, boolean activity) {
         this.sseEventName = sseEventName;
         this.agentEvent = agentEvent;
         this.sandboxStatus = sandboxStatus;
@@ -31,34 +33,44 @@ public final class AgentInvokeFrame {
         this.userInputStatusPayload = userInputStatusPayload;
         this.plan = plan;
         this.usage = usage;
+        this.activity = activity;
     }
 
     public static AgentInvokeFrame agent(Event event) {
-        return new AgentInvokeFrame(null, event, null, null, null, null, null);
+        return new AgentInvokeFrame(null, event, null, null, null, null, null, false);
     }
 
     public static AgentInvokeFrame sandboxStatus(SandboxStatusEvent status) {
-        return new AgentInvokeFrame(SandboxStatusEvent.SSE_EVENT, null, status, null, null, null, null);
+        return new AgentInvokeFrame(SandboxStatusEvent.SSE_EVENT, null, status, null, null, null, null, false);
     }
 
     public static AgentInvokeFrame userInputRequired(UserInputRequiredEvent event) {
-        return new AgentInvokeFrame(UserInputRequiredEvent.SSE_EVENT, null, null, event, null, null, null);
+        return new AgentInvokeFrame(UserInputRequiredEvent.SSE_EVENT, null, null, event, null, null, null, false);
     }
 
     public static AgentInvokeFrame userInputAccepted(Object payload) {
-        return new AgentInvokeFrame(UserInputRequiredEvent.SSE_ACCEPTED, null, null, null, payload, null, null);
+        return new AgentInvokeFrame(UserInputRequiredEvent.SSE_ACCEPTED, null, null, null, payload, null, null, false);
     }
 
     public static AgentInvokeFrame userInputRejected(Object payload) {
-        return new AgentInvokeFrame(UserInputRequiredEvent.SSE_REJECTED, null, null, null, payload, null, null);
+        return new AgentInvokeFrame(UserInputRequiredEvent.SSE_REJECTED, null, null, null, payload, null, null, false);
     }
 
     public static AgentInvokeFrame plan(AgentPlanEvent event) {
-        return new AgentInvokeFrame(AgentPlanEvent.SSE_EVENT, null, null, null, null, event, null);
+        return new AgentInvokeFrame(AgentPlanEvent.SSE_EVENT, null, null, null, null, event, null, false);
     }
 
     public static AgentInvokeFrame usage(AgentUsageEvent event) {
-        return new AgentInvokeFrame(AgentUsageEvent.SSE_EVENT, null, null, null, null, null, event);
+        return new AgentInvokeFrame(AgentUsageEvent.SSE_EVENT, null, null, null, null, null, event, false);
+    }
+
+    /**
+     * 引擎/桥的保活心跳：让上层活跃超时与 run TTL 知道本轮仍在跑。
+     *
+     * @return 活动标记帧
+     */
+    public static AgentInvokeFrame activity() {
+        return new AgentInvokeFrame(null, null, null, null, null, null, null, true);
     }
 
     public boolean isAgentEvent() {

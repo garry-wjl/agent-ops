@@ -53,9 +53,17 @@ public class AgentRunCoordinator {
     @Value("${app.agent-run.cancel-poll-interval:1s}")
     private Duration cancelPollInterval = Duration.ofSeconds(1);
 
-    /** 盖住模型单次 5 分钟、最多 3 次重试，避免一轮永远停在 RUNNING。 */
-    @Value("${app.agent-run.run-timeout:16m}")
-    private Duration runTimeout = Duration.ofMinutes(16);
+    /**
+     * 活跃超时：多久没有新帧（含引擎心跳）判定为卡死；0 表示关闭。
+     * <p>
+     * 长任务期间引擎/桥会周期性产生活动帧，不会因单个工具久跑而被误杀。
+     */
+    @Value("${app.agent-run.run-idle-timeout:16m}")
+    private Duration runIdleTimeout = Duration.ofMinutes(16);
+
+    /** 单轮绝对上限兜底；0 表示不限制。 */
+    @Value("${app.agent-run.run-max-duration:24h}")
+    private Duration runMaxDuration = Duration.ofHours(24);
 
     /**
      * 开跑或续传。
@@ -211,10 +219,15 @@ public class AgentRunCoordinator {
                         // 与 HTTP 解耦：独立订阅，客户端断开不停跑。
                         // 限时用 parallel，避免计时任务也排进被占住的 boundedElastic。
                         Disposable sub = AgentRunFrameWriter.subscribe(
-                                ActiveTimeout.apply(frames, runTimeout),
+                                ActiveTimeout.apply(frames, runIdleTimeout, runMaxDuration),
                                 Schedulers.parallel(),
                                 Schedulers.boundedElastic(),
                                 frame -> {
+                                    if (frame.isActivity()) {
+                                        // 活动心跳不落事件流，只续 Redis 运行期 TTL
+                                        eventStore.touch(runId);
+                                        return;
+                                    }
                                     long s = seq.incrementAndGet();
                                     SerializedFrame sf = serializeFrame(frame);
                                     eventStore.append(runId, s, sf.event(), sf.data());
