@@ -72,6 +72,7 @@ public class AcpAgentEngine {
     private final AcpBridgeClient bridgeClient;
     private final AcpScriptRepository scriptRepository;
     private final AcpRunProperties properties;
+    private final AgentEngineProperties agentEngineProperties;
     private final SandboxProperties sandboxProperties;
     private final ToolQueryService toolQueryService;
     private final ToolRunnerFactory toolRunnerFactory;
@@ -469,6 +470,8 @@ public class AcpAgentEngine {
             config.put("args", profileConfig.getArgs());
             Map<String, String> merged = new HashMap<>(profileConfig.getEnv());
             merged.putAll(env);
+            merged.putIfAbsent("AGENTOPS_TOOL_TIMEOUT_SECONDS",
+                    String.valueOf(Math.max(30, agentEngineProperties.getToolTimeout().toSeconds())));
             config.put("env", merged);
             config.put("idleTimeoutSeconds", properties.getBridgeIdleTimeout().toSeconds());
             config.put("startupTimeoutSeconds", properties.getBridgeStartTimeout().toSeconds());

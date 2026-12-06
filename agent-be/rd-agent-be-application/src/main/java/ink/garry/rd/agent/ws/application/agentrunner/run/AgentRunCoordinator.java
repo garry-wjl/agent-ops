@@ -30,6 +30,7 @@ import org.springframework.web.context.request.RequestContextHolder;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
 /**
@@ -45,6 +46,8 @@ public class AgentRunCoordinator {
     private final SessionCommandService sessionCommandService;
     private final AgentRunCancelRegistry cancelRegistry;
     private final ObjectMapper objectMapper;
+    /** 长任务执行调度器（生产为虚拟线程）；阻塞式引擎 exec 与事件追加都在这里跑 */
+    private final Scheduler agentRunScheduler;
 
     @Value("${app.agent-run.poll-interval:50ms}")
     private Duration pollInterval = Duration.ofMillis(50);
@@ -221,7 +224,7 @@ public class AgentRunCoordinator {
                         Disposable sub = AgentRunFrameWriter.subscribe(
                                 ActiveTimeout.apply(frames, runIdleTimeout, runMaxDuration),
                                 Schedulers.parallel(),
-                                Schedulers.boundedElastic(),
+                                agentRunScheduler,
                                 frame -> {
                                     if (frame.isActivity()) {
                                         // 活动心跳不落事件流，只续 Redis 运行期 TTL
@@ -257,7 +260,7 @@ public class AgentRunCoordinator {
                         RequestContextHolder.resetRequestAttributes();
                     }
                 })
-                .subscribeOn(Schedulers.boundedElastic())
+                .subscribeOn(agentRunScheduler)
                 .subscribe();
     }
 

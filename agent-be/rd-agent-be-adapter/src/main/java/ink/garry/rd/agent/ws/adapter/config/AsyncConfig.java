@@ -3,8 +3,12 @@ package ink.garry.rd.agent.ws.adapter.config;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+import reactor.core.scheduler.Scheduler;
+import reactor.core.scheduler.Schedulers;
 
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * 异步线程池：SSE 订阅、领域事件处理、Agent invoke 等场景。
@@ -22,6 +26,24 @@ public class AsyncConfig {
         exec.setKeepAliveSeconds(60);
         exec.initialize();
         return exec;
+    }
+
+    /**
+     * Agent 长任务执行器：每个 run 会独占一个线程直到结束（可能数小时）。
+     * <p>
+     * 用虚拟线程避免 4~5 小时任务占满 boundedElastic，饿死 SSE 轮询与其他 run。
+     */
+    @Bean(name = "agentRunExecutor", destroyMethod = "close")
+    public ExecutorService agentRunExecutor() {
+        return Executors.newVirtualThreadPerTaskExecutor();
+    }
+
+    /**
+     * Reactor 调度器包装：供 AgentRunCoordinator 承载阻塞式引擎 exec 与事件追加。
+     */
+    @Bean(name = "agentRunScheduler", destroyMethod = "")
+    public Scheduler agentRunScheduler(ExecutorService agentRunExecutor) {
+        return Schedulers.fromExecutorService(agentRunExecutor);
     }
 
     /**

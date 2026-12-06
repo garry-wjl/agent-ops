@@ -13,6 +13,7 @@ import io.agentscope.core.message.ToolUseBlock;
 import lombok.Builder;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
@@ -30,6 +31,10 @@ import java.util.concurrent.ConcurrentHashMap;
 public class UserInputHitlService {
 
     private static final Duration DEFAULT_TIMEOUT = Duration.ofMinutes(30);
+
+    /** 等待用户填表的时长；长任务可配置到小时级 */
+    @Value("${app.agent-run.hitl-timeout:30m}")
+    private Duration hitlTimeout = DEFAULT_TIMEOUT;
 
     private final ConcurrentHashMap<String, Pending> pendings = new ConcurrentHashMap<>();
 
@@ -63,7 +68,7 @@ public class UserInputHitlService {
                     "表单请求不存在或已失效: " + requestId));
         }
         return pending.sink.asMono()
-                .timeout(DEFAULT_TIMEOUT)
+                .timeout(hitlTimeout)
                 .doFinally(sig -> pendings.remove(requestId));
     }
 

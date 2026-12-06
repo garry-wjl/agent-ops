@@ -17,6 +17,10 @@ spring:
     active: ${SPRING_PROFILES_ACTIVE:dev}
   lifecycle:
     timeout-per-shutdown-phase: 60s
+  mvc:
+    async:
+      # 工具桥等异步请求不设框架超时；长任务由业务侧超时与取消兜底
+      request-timeout: -1
   datasource:
     url: jdbc:mysql://${DB_HOST:127.0.0.1}:${DB_PORT:3306}/rd_agent?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
     username: ${DB_USER:root}
@@ -96,10 +100,14 @@ app:
     run-idle-timeout: ${AGENT_RUN_IDLE_TIMEOUT:16m}
     # 单轮绝对上限兜底
     run-max-duration: ${AGENT_RUN_MAX_DURATION:24h}
+    # 用户填表等待上限；长任务可跨小时
+    hitl-timeout: ${AGENT_RUN_HITL_TIMEOUT:4h}
   # OpenCode 沙箱工具桥（沙箱须能访问 bridge-base-url；勿填仅本机可达地址）
   agent-engine:
     bridge-token: ${APP_AGENT_ENGINE_BRIDGE_TOKEN:agentops-bridge-dev}
     bridge-base-url: ${APP_AGENT_ENGINE_BRIDGE_BASE_URL:}
+    # 沙箱回拨工具桥的最长等待；沙箱内 MCP 脚本读取同一值
+    tool-timeout: ${APP_AGENT_ENGINE_TOOL_TIMEOUT:4h}
     # ACP 引擎接入：默认关闭，关闭时全部流量走原有 HTTP 通道
     acp:
       enabled: ${ACP_ENABLED:false}
@@ -111,7 +119,7 @@ app:
       turn-idle-timeout: ${ACP_TURN_IDLE_TIMEOUT:0s}
       turn-max-duration: ${ACP_TURN_MAX_DURATION:24h}
       turn-heartbeat-interval: ${ACP_TURN_HEARTBEAT_INTERVAL:10s}
-      hitl-timeout: ${ACP_HITL_TIMEOUT:30m}
+      hitl-timeout: ${ACP_HITL_TIMEOUT:4h}
       profiles:
         opencode:
           command: ${ACP_OPENCODE_COMMAND:opencode}

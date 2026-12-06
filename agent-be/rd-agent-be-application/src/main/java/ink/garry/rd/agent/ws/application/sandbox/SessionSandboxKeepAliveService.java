@@ -41,8 +41,8 @@ public class SessionSandboxKeepAliveService {
             return Disposables.disposed();
         }
         Duration interval = Duration.ofSeconds(Math.max(1, sandboxProperties.getKeepAliveIntervalSeconds()));
-        // 立即续期一次，避免容器恰好在轮次开始时到期
-        return Flux.interval(Duration.ZERO, interval, Schedulers.parallel())
+        // 立即续期一次，避免容器恰好在轮次开始时到期；renew 是阻塞 HTTP，不能占 parallel
+        return Flux.interval(Duration.ZERO, interval, Schedulers.boundedElastic())
                 .subscribe(tick -> renewOnce(bindKey, instanceId),
                         err -> log.warn("[sandbox-keepalive] stop instanceId={} err={}",
                                 instanceId, err.toString()));
