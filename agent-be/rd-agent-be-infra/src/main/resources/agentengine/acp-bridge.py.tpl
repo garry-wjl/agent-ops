@@ -299,6 +299,13 @@ def handle_client(conn, engine, token, state):
     engine.last_activity = time.time()
     kind = request.get("type") or "turn"
 
+    if kind == "state":
+        conn.sendall(("INFO\t" + json.dumps(
+            {"sessionNew": bool(state.get("session_new")), "sessionId": engine.session_id},
+            ensure_ascii=False) + "\n").encode("utf-8"))
+        conn.close()
+        return
+
     if kind == "cancel":
         try:
             engine.send("session/cancel", {"sessionId": engine.session_id})

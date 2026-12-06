@@ -2,6 +2,8 @@ package ink.garry.rd.agent.ws.client.agent;
 
 import lombok.Data;
 
+import java.util.Map;
+
 import java.time.LocalDateTime;
 import java.util.List;
 

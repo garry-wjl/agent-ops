@@ -58,6 +58,11 @@ public class AcpAgentEngine {
     static final String SANDBOX_KEY_PREFIX = "acp:sandbox:";
 
     private static final String MCP_FILE = ".agentops-mcp.json";
+    private static final String IMAGES_FILE = ".agentops-images.json";
+    /** 上下文重建时回灌的历史轮数上限 */
+    private static final int HISTORY_LIMIT = 10;
+    /** 单张图片字节上限（4MB），超限不进 prompt，避免上下文爆炸 */
+    private static final int IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 
     private final SessionSandboxProvisioner sandboxProvisioner;
     private final ModelCredentialResolver modelCredentialResolver;
@@ -69,6 +74,8 @@ public class AcpAgentEngine {
     private final ToolQueryService toolQueryService;
     private final ToolRunnerFactory toolRunnerFactory;
     private final UserInputHitlService userInputHitlService;
+    private final ink.garry.rd.agent.ws.domain.session.gateway.SessionReadGateway sessionReadGateway;
+    private final ink.garry.rd.agent.ws.domain.attachment.gateway.OssObjectGateway ossObjectGateway;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     /**
@@ -137,12 +144,23 @@ public class AcpAgentEngine {
                 files.put(AcpWorkspaceLayout.ENGINE_FILE, engineConfig(profileConfig, snapshot, env));
                 files.put(AcpWorkspaceLayout.ENV_TURN_FILE, turnEnv(env, credential, sessionNum));
                 files.put(MCP_FILE, mcpServers(snapshot, inbound));
+                files.put(IMAGES_FILE, images(content));
 
                 bridgeClient.pushWorkspace(instanceId, sessionNum, env, root, files);
                 bridgeClient.ensureBridge(instanceId, sessionNum, env, root);
                 phase(sessionNum, runId, "acp_bridge_ready", t0);
 
-                AcpFrameTranslator translator = new AcpFrameTranslator(snapshot.getName());
+                // 引擎侧会话是新建的（沙箱重建/续接失败）时，回灌最近历史，避免 Agent 失忆
+                if (bridgeClient.sessionIsNew(instanceId, sessionNum, env, root)) {
+                    String rebuilt = withHistory(sessionNum, prompt);
+                    if (!rebuilt.equals(prompt)) {
+                        bridgeClient.pushWorkspace(instanceId, sessionNum, env, root,
+                                Map.of(AcpWorkspaceLayout.PROMPT_FILE, rebuilt));
+                        phase(sessionNum, runId, "acp_context_rebuilt", t0);
+                    }
+                }
+
+                AcpFrameTranslator translator = new AcpFrameTranslator(snapshot.getName(), runId, sessionNum);
                 AtomicReference<Boolean> firstFrame = new AtomicReference<>(false);
                 bridgeClient.runTurn(instanceId, sessionNum, env, root,
                         properties.getTurnTimeout().toSeconds(), line -> {
@@ -238,6 +256,88 @@ public class AcpAgentEngine {
                     "requestId", pending.getRequestId(), "action", answer.getAction())));
         } catch (Exception ex) {
             log.warn("[acp] 表单处理失败: {}", ex.getMessage());
+        }
+    }
+
+    /**
+     * 上下文重建：把最近若干轮历史拼成本轮 prompt 的前缀。
+     * <p>
+     * 只回灌文本，不回灌工具调用明细，避免 token 爆炸与语义污染。
+     *
+     * @param sessionNum 会话编号
+     * @param prompt     本轮 prompt
+     * @return 带历史前缀的 prompt；无历史时原样返回
+     */
+    private String withHistory(String sessionNum, String prompt) {
+        try {
+            List<ink.garry.rd.agent.ws.domain.session.Message> messages =
+                    sessionReadGateway.listMessages(sessionNum, HISTORY_LIMIT);
+            if (messages == null || messages.isEmpty()) {
+                return prompt;
+            }
+            StringBuilder prefix = new StringBuilder("以下是本会话此前的对话记录，请据此保持上下文连贯：\n");
+            for (ink.garry.rd.agent.ws.domain.session.Message message : messages) {
+                if (message == null || message.getContent() == null || message.getContent().isBlank()) {
+                    continue;
+                }
+                String role = message.getRole() == null ? "user" : message.getRole().name().toLowerCase();
+                if (!"user".equals(role) && !"assistant".equals(role)) {
+                    continue;
+                }
+                prefix.append(role).append(": ").append(message.getContent().trim()).append('\n');
+            }
+            if (prefix.length() <= 40) {
+                return prompt;
+            }
+            log.info("[acp] 上下文重建 sessionNum={} messages={}", sessionNum, messages.size());
+            return prefix.append("\n---\n\n").append(prompt).toString();
+        } catch (Exception ex) {
+            log.warn("[acp] 上下文重建失败，按无历史运行: {}", ex.getMessage());
+            return prompt;
+        }
+    }
+
+    /**
+     * 图片附件 → ACP image 内容块（base64）。
+     * <p>
+     * 只处理图片；文档类附件仍由平台既有能力处理，不进 prompt。
+     *
+     * @param content 本轮输入
+     * @return JSON 数组：[{mimeType, data}]
+     */
+    private String images(NormalizedInvokeContent content) {
+        List<Map<String, Object>> images = new ArrayList<>();
+        if (content == null || !content.hasAttachments()) {
+            return "[]";
+        }
+        for (NormalizedInvokeContent.AttachmentRef ref : content.getAttachments()) {
+            if (ref == null || ref.getFileId() == null) {
+                continue;
+            }
+            boolean isImage = ref.getKind() == null
+                    || ref.getKind() == ink.garry.rd.agent.ws.domain.attachment.valueobject.AttachmentKind.IMAGE;
+            if (!isImage) {
+                continue;
+            }
+            try {
+                byte[] bytes = ossObjectGateway.downloadBytes(ref.getFileId());
+                if (bytes == null || bytes.length == 0 || bytes.length > IMAGE_MAX_BYTES) {
+                    log.warn("[acp] 跳过图片附件 fileId={} size={}", ref.getFileId(),
+                            bytes == null ? 0 : bytes.length);
+                    continue;
+                }
+                Map<String, Object> one = new LinkedHashMap<>();
+                one.put("mimeType", ref.getMimeType() == null ? "image/png" : ref.getMimeType());
+                one.put("data", java.util.Base64.getEncoder().encodeToString(bytes));
+                images.add(one);
+            } catch (Exception ex) {
+                log.warn("[acp] 图片附件读取失败 fileId={}: {}", ref.getFileId(), ex.getMessage());
+            }
+        }
+        try {
+            return objectMapper.writeValueAsString(images);
+        } catch (Exception ex) {
+            return "[]";
         }
     }
 

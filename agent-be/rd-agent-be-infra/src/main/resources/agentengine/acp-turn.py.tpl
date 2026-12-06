@@ -19,7 +19,7 @@ PORT_FILE = ".agentops-acp.port"
 TOKEN_FILE = ".agentops-acp.token"
 PROMPT_FILE = ".agentops-prompt.txt"
 ENV_TURN_FILE = ".agentops-env.turn"
-IMAGE_DIR = ".agentops-images"
+IMAGE_FILE = ".agentops-images.json"
 
 
 def read(path):
@@ -50,6 +50,12 @@ def main(argv):
         index = argv.index("--reply")
         reply_payload = json.loads(argv[index + 1])
 
+    if "--state" in argv:
+        conn = send({"type": "state"})
+        print(conn.recv(65536).decode("utf-8", "ignore").strip())
+        conn.close()
+        return 0
+
     if mode == "cancel":
         conn = send({"type": "cancel"})
         print(conn.recv(65536).decode("utf-8", "ignore").strip())
@@ -69,13 +75,13 @@ def main(argv):
     except Exception:
         env = {}
     images = []
-    image_dir = os.path.join(ROOT, IMAGE_DIR)
-    if os.path.isdir(image_dir):
-        for name in sorted(os.listdir(image_dir)):
-            path = os.path.join(image_dir, name)
-            with open(path, "rb") as handle:
-                import base64
-                images.append({"mimeType": guess_mime(name), "data": base64.b64encode(handle.read()).decode()})
+    images_file = os.path.join(ROOT, IMAGE_FILE)
+    if os.path.exists(images_file):
+        try:
+            with open(images_file, encoding="utf-8") as handle:
+                images = json.load(handle) or []
+        except Exception:
+            images = []
 
     conn = send({"type": "turn", "prompt": prompt, "env": env, "images": images,
                  "timeoutSeconds": int(os.environ.get("ACP_TURN_TIMEOUT_SECONDS", "900"))})

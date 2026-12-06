@@ -92,6 +92,10 @@ interface ChatMessage {
   usageLabel?: string;
   /** 会话沙箱状态（Sandbox.Status） */
   sandboxPhase?: string;
+  /** 执行计划（agent.plan） */
+  planSteps?: { title: string; status: string }[];
+  /** 流式上下文用量（agent.usage） */
+  contextUsage?: { used?: number; size?: number; cost?: string };
   /**
    * 本轮 HITL 用户表单（挂在助手消息上，进入对话记录）。
    * pending 可填；submitted/cancelled 只读回放。
@@ -430,9 +434,13 @@ export default function ConsolePage() {
               ? `${(stream.totalLatencyMs / 1000).toFixed(1)}s`
               : undefined,
           usageLabel: stream.loading
-            ? undefined
+            ? stream.contextUsage?.used
+              ? `${stream.contextUsage.used} / ${stream.contextUsage.size ?? '-'} ctx`
+              : undefined
             : formatUsageLabel(stream.usage),
           sandboxPhase: stream.sandboxPhase,
+          planSteps: stream.planSteps,
+          contextUsage: stream.contextUsage,
           // 段里已有同 requestId 的 user_form 时不再保留底部浮层卡片
           userForm: dropUserFormIfSegmented(stream.segments, last.userForm),
         };
@@ -1490,7 +1498,7 @@ function AssistantMessage(props: {
           />
         ) : msg.status === 'streaming' && !msg.userForm ? (
           // 已发请求但首帧未到 — 显示 timeline 风格脉冲占位,与后续段衔接自然
-          <StreamingPlaceholder sandboxPhase={msg.sandboxPhase} />
+          <StreamingPlaceholder sandboxPhase={msg.sandboxPhase} planSteps={msg.planSteps} />
         ) : !msg.segments?.length ? (
           // 历史回放降级：thinking → 正文 → 工具链（BE 持久化未保留交错顺序）
           // 此分支必然非 streaming(上层已分流),streaming 参数固定 false
@@ -1577,7 +1585,13 @@ function ActionButton(props: {
  * 视觉上沿用 timeline(贯穿竖线 + 圆点),圆点带脉冲动画并附"Agent 正在处理中"文案。
  * 首帧到达后,AssistantMessage 会切换到 AssistantSegmentList,timeline 结构保持连贯。
  */
-function StreamingPlaceholder({ sandboxPhase }: { sandboxPhase?: string }) {
+function StreamingPlaceholder({
+  sandboxPhase,
+  planSteps,
+}: {
+  sandboxPhase?: string;
+  planSteps?: { title: string; status: string }[];
+}) {
   const label =
     sandboxPhase === 'PREPARING'
       ? '沙箱准备中…'
@@ -1593,6 +1607,25 @@ function StreamingPlaceholder({ sandboxPhase }: { sandboxPhase?: string }) {
         <span className="agent-timeline-dot agent-timeline-dot-pulse" />
         <span style={{ color: COLOR.textMuted, fontSize: 13 }}>{label}</span>
       </div>
+      {planSteps?.length ? (
+        <div style={{ marginTop: 8, paddingLeft: 4 }}>
+          <div style={{ fontSize: 12, color: COLOR.textMuted, marginBottom: 4 }}>执行计划</div>
+          {planSteps.map((step, index) => (
+            <div
+              key={`${index}-${step.title}`}
+              style={{
+                fontSize: 13,
+                color: step.status === 'completed' ? COLOR.textMuted : undefined,
+                textDecoration: step.status === 'completed' ? 'line-through' : undefined,
+                marginBottom: 2,
+              }}
+            >
+              {step.status === 'completed' ? '✓ ' : step.status === 'in_progress' ? '▸ ' : '· '}
+              {step.title}
+            </div>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }

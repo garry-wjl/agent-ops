@@ -66,6 +66,23 @@ export interface UseInvokeStreamState {
   pendingUserInput?: PendingUserInput;
   /** user_input.rejected 时的说明（可选） */
   userInputRejectedMessage?: string;
+  /** 本轮执行计划（event: agent.plan） */
+  planSteps?: PlanStep[];
+  /** 流式上下文用量（event: agent.usage） */
+  contextUsage?: ContextUsage;
+}
+
+/** 计划步骤 */
+export interface PlanStep {
+  title: string;
+  status: string;
+}
+
+/** 流式用量 */
+export interface ContextUsage {
+  used?: number;
+  size?: number;
+  cost?: string;
 }
 
 const initial: UseInvokeStreamState = {
@@ -607,6 +624,32 @@ export function useInvokeStream() {
                 ...prev,
                 pendingUserInput: undefined,
                 userInputRejectedMessage: msg,
+                lastEventId: parsed.id ?? prev.lastEventId,
+              }));
+              return;
+            }
+            if (parsed.event === 'agent.plan') {
+              const steps: PlanStep[] = Array.isArray(parsed.data?.steps)
+                ? parsed.data.steps.map((step) => ({
+                    title: step?.title ?? '',
+                    status: step?.status ?? 'pending',
+                  }))
+                : [];
+              setState((prev) => ({
+                ...prev,
+                planSteps: steps,
+                lastEventId: parsed.id ?? prev.lastEventId,
+              }));
+              return;
+            }
+            if (parsed.event === 'agent.usage') {
+              setState((prev) => ({
+                ...prev,
+                contextUsage: {
+                  used: parsed.data?.used,
+                  size: parsed.data?.size,
+                  cost: parsed.data?.cost,
+                },
                 lastEventId: parsed.id ?? prev.lastEventId,
               }));
               return;

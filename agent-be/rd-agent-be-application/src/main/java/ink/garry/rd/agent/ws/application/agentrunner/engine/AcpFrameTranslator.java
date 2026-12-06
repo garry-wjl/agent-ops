@@ -2,6 +2,8 @@ package ink.garry.rd.agent.ws.application.agentrunner.engine;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import ink.garry.rd.agent.ws.application.agentrunner.AgentInvokeFrame;
+import ink.garry.rd.agent.ws.client.agentrunner.AgentPlanEvent;
+import ink.garry.rd.agent.ws.client.agentrunner.AgentUsageEvent;
 import io.agentscope.core.agent.Event;
 import io.agentscope.core.agent.EventType;
 import io.agentscope.core.message.ContentBlock;
@@ -52,11 +54,27 @@ public class AcpFrameTranslator {
     /** 本轮用量原始 JSON，来自 END 帧；空表示引擎未上报 */
     private String rawUsage;
 
+    /** 运行编号，用于计划/用量事件归因 */
+    private final String runId;
+    /** 会话编号，用于计划/用量事件归因 */
+    private final String sessionId;
+
     /**
      * @param agentName Agent 名称，可空
      */
     public AcpFrameTranslator(String agentName) {
+        this(agentName, null, null);
+    }
+
+    /**
+     * @param agentName Agent 名称，可空
+     * @param runId     运行编号，可空
+     * @param sessionId 会话编号，可空
+     */
+    public AcpFrameTranslator(String agentName, String runId, String sessionId) {
         this.agentName = agentName;
+        this.runId = runId;
+        this.sessionId = sessionId;
     }
 
     /**
@@ -88,6 +106,10 @@ public class AcpFrameTranslator {
                     return onTool(payload);
                 case "Q":
                     return List.of();
+                case "P":
+                    return onPlan(payload);
+                case "U":
+                    return onUsage(payload);
                 default:
                     return List.of();
             }
@@ -233,6 +255,61 @@ public class AcpFrameTranslator {
             return usage == null ? null : objectMapper.writeValueAsString(usage);
         } catch (Exception ex) {
             return null;
+        }
+    }
+
+    /**
+     * 计划帧：ACP {@code plan} / {@code plan_update} → {@code agent.plan}。
+     */
+    @SuppressWarnings("unchecked")
+    private List<AgentInvokeFrame> onPlan(String payload) {
+        try {
+            Map<String, Object> update = objectMapper.readValue(payload, Map.class);
+            Object entries = update.get("entries");
+            List<AgentPlanEvent.Step> steps = new ArrayList<>();
+            if (entries instanceof List<?> list) {
+                for (Object item : list) {
+                    if (item instanceof Map<?, ?> map) {
+                        steps.add(AgentPlanEvent.Step.builder()
+                                .title(String.valueOf(map.get("content")))
+                                .status(String.valueOf(map.get("status") == null ? "pending" : map.get("status")))
+                                .build());
+                    }
+                }
+            }
+            return List.of(AgentInvokeFrame.plan(AgentPlanEvent.builder()
+                    .runId(runId).sessionId(sessionId).steps(steps).build()));
+        } catch (Exception ex) {
+            return List.of();
+        }
+    }
+
+    /**
+     * 用量帧：ACP {@code usage_update} → {@code agent.usage}。
+     */
+    @SuppressWarnings("unchecked")
+    private List<AgentInvokeFrame> onUsage(String payload) {
+        try {
+            Map<String, Object> update = objectMapper.readValue(payload, Map.class);
+            Object used = update.get("used");
+            Object size = update.get("size");
+            String cost = null;
+            Object costNode = update.get("cost");
+            if (costNode instanceof Map<?, ?> map) {
+                Object amount = map.get("amount");
+                Object currency = map.get("currency");
+                if (amount != null) {
+                    cost = amount + (currency == null ? "" : " " + currency);
+                }
+            }
+            return List.of(AgentInvokeFrame.usage(AgentUsageEvent.builder()
+                    .runId(runId).sessionId(sessionId)
+                    .used(used instanceof Number n ? n.intValue() : null)
+                    .size(size instanceof Number n ? n.intValue() : null)
+                    .cost(cost)
+                    .build()));
+        } catch (Exception ex) {
+            return List.of();
         }
     }
 

@@ -235,6 +235,31 @@ public class AcpBridgeClient {
         }
     }
 
+    /**
+     * 桥当前会话是否为新建（引擎侧无历史上下文）。
+     * <p>
+     * 新建时平台需要把历史回灌进本轮 prompt，否则 Agent 会失忆。
+     *
+     * @param instanceId 沙箱实例
+     * @param sessionNum 会话编号
+     * @param env        执行环境
+     * @param root       工作区根目录
+     * @return 是否新建会话；查询失败按新建处理（宁可多带一次历史）
+     */
+    public boolean sessionIsNew(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        String command = "cd " + quote(root) + " && python3 -u "
+                + AcpWorkspaceLayout.TURN_SCRIPT + " --state";
+        try {
+            OpenSandboxCommandResult result = execBridge.exec(instanceId, sessionNum, env,
+                    sandboxProperties.getTtlMinutes(), command);
+            String stdout = result.stdout() == null ? "" : result.stdout();
+            return stdout.contains("\"sessionNew\": true") || stdout.contains("\"sessionNew\":true");
+        } catch (Exception ex) {
+            log.warn("[acp] 查询会话状态失败，按新建处理: {}", ex.getMessage());
+            return true;
+        }
+    }
+
     private void runControl(String instanceId, String sessionNum, Map<String, String> env, String root,
                             String flag, String payload) {
         StringBuilder command = new StringBuilder("cd ").append(quote(root))

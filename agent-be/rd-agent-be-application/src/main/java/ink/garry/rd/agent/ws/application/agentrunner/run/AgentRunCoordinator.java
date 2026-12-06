@@ -266,6 +266,14 @@ public class AgentRunCoordinator {
                         frame.getSseEventName(),
                         objectMapper.writeValueAsString(frame.getUserInputRequired()));
             }
+            if (frame.isPlan()) {
+                return new SerializedFrame(frame.getSseEventName(),
+                        objectMapper.writeValueAsString(frame.getPlan()));
+            }
+            if (frame.isUsage()) {
+                return new SerializedFrame(frame.getSseEventName(),
+                        objectMapper.writeValueAsString(frame.getUsage()));
+            }
             if (frame.isUserInputStatus()) {
                 return new SerializedFrame(
                         frame.getSseEventName(),
