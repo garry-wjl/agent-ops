@@ -96,6 +96,21 @@ class AcpRuntimeScriptsTest {
     }
 
     @Test
+    @DisplayName("Skill 指纹变化时重启引擎并强制新建会话，绕过引擎进程级技能缓存")
+    void bridgeScript_restartsEngineWhenSkillsChange() throws Exception {
+        Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");
+        Assumptions.assumeTrue(Files.exists(tpl), "脚本模板不在预期路径，跳过");
+        String script = Files.readString(tpl, StandardCharsets.UTF_8);
+
+        assertThat(script).contains("SKILLS_STAMP_FILE = \".agentops-skills.sha\"");
+        assertThat(script).contains("def read_skills_stamp():");
+        assertThat(script).contains("skills_stamp = read_skills_stamp()");
+        assertThat(script).contains("skills_changed = skills_stamp != state.get(\"skills_stamp\", \"\")");
+        assertThat(script).contains("force_new_extra=skills_changed");
+        assertThat(script).contains("state[\"skills_stamp\"] = read_skills_stamp()");
+    }
+
+    @Test
     @DisplayName("桥启动即写脚本指纹，平台据此淘汰旧桥让热修生效")
     void bridgeScript_recordsRunningHash() throws Exception {
         Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");

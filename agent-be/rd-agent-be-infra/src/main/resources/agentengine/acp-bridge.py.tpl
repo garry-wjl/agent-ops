@@ -29,6 +29,7 @@ PORT_FILE = ".agentops-acp.port"
 PID_FILE = ".agentops-acp.pid"
 TOKEN_FILE = ".agentops-acp.token"
 RUNNING_HASH_FILE = ".agentops-acp.running.sha"
+SKILLS_STAMP_FILE = ".agentops-skills.sha"
 SESSION_FILE = ".agentops-acp-session"
 SESSION_MCP_FILE = ".agentops-acp-session.mcp"
 ENV_TURN_FILE = ".agentops-env.turn"
@@ -318,6 +319,15 @@ def read_session_mcp():
         return None
 
 
+def read_skills_stamp():
+    """读取 Skill 文件树指纹；缺失返回空串（视作无技能挂载）。"""
+    try:
+        with open(os.path.join(ROOT, SKILLS_STAMP_FILE), encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
 def write_running_hash():
     """记录当前脚本指纹；平台据此判断已运行的桥是否需要因升级重启。"""
     try:
@@ -392,16 +402,21 @@ def load_static_env():
     return {k: str(v) for k, v in (read_json(ENGINE_FILE, {}).get("env") or {}).items()}
 
 
-def restart_engine(engine, state, static_env, fingerprint, mcp_fp):
-    """按最新启动环境与 MCP 配置重启引擎，返回本次是否新建会话。"""
+def restart_engine(engine, state, static_env, fingerprint, mcp_fp, force_new_extra=False):
+    """按最新启动环境与 MCP 配置重启引擎，返回本次是否新建会话。
+
+    force_new_extra=True 时无条件重建会话：Skill 目录只在引擎进程启动时扫描，
+    旧会话属于已退出进程，续接它既看不到新技能也没有意义。
+    """
     if engine.process is not None and engine.process.poll() is None:
         engine.stop()
     merged = dict(os.environ)
     merged.update(static_env)
     engine.env = merged
     engine.start()
+    state["skills_stamp"] = read_skills_stamp()
     initialize(engine, state.get("form_enabled", False))
-    force_new = mcp_fp is not None and mcp_fp != state.get("mcp_fingerprint")
+    force_new = force_new_extra or (mcp_fp is not None and mcp_fp != state.get("mcp_fingerprint"))
     engine.session_id, session_new = open_session(engine, force_new=force_new)
     # 旧进程已回收，残留 prompt 与归属一并清掉
     engine.prompt_pending = False
@@ -417,18 +432,24 @@ def reconcile_session(engine, state):
 
     预热会先用空 MCP 建会话；首轮工具落盘后必须在这里重建，否则
     resume/load 不会补注册 mcpServers，FunctionCall 本地 MCP 永远不可见。
+    Skill 文件树变化同样必须重启引擎进程：引擎只在进程启动时扫描技能目录，
+    仅重建会话（甚至 /new）都不会重扫，技能及其附件会一直不可见。
     """
     static_env = load_static_env()
     fingerprint = env_fingerprint(static_env)
     mcp = read_mcp_optional()
     mcp_fp = mcp_fingerprint(mcp) if mcp is not None else None
+    skills_stamp = read_skills_stamp()
     env_changed = fingerprint != state.get("env_fingerprint")
     mcp_changed = mcp_fp is not None and mcp_fp != state.get("mcp_fingerprint")
-    if not env_changed and not mcp_changed:
+    skills_changed = skills_stamp != state.get("skills_stamp", "")
+    if not env_changed and not mcp_changed and not skills_changed:
         return False
-    log("引擎配置变化，重启对齐 env=%s mcp=%s" % (env_changed, mcp_changed))
+    log("引擎配置变化，重启对齐 env=%s mcp=%s skills=%s"
+        % (env_changed, mcp_changed, skills_changed))
     with engine.lifecycle:
-        return restart_engine(engine, state, static_env, fingerprint, mcp_fp)
+        return restart_engine(engine, state, static_env, fingerprint, mcp_fp,
+                              force_new_extra=skills_changed)
 
 
 def session_mcp_mismatch():
@@ -672,6 +693,8 @@ def main():
     engine.startup_timeout = max(15, int(config.get("startupTimeoutSeconds") or 60))
     engine.turn_heartbeat = max(5, int(config.get("heartbeatIntervalSeconds") or 10))
     engine.start()
+    # 记录本次引擎进程启动时看到的技能指纹；之后只有变化才重启（技能扫描是进程级缓存）
+    state["skills_stamp"] = read_skills_stamp()
     initialize(engine, form_enabled)
     # 续接会话不会补注册 mcpServers：若会话建立时的 MCP 指纹缺失或与当前
     # 配置不符，必须重建会话，否则重启后 FunctionCall 工具仍然不可见。
