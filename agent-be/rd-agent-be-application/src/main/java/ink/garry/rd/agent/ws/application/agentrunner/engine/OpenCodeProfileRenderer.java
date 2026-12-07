@@ -37,6 +37,11 @@ public class OpenCodeProfileRenderer implements EngineConfigRenderer {
     }
 
     @Override
+    public List<String> skillPrefixes() {
+        return List.of(OpenCodeAgentEngine.SKILL_DIR);
+    }
+
+    @Override
     public Map<String, String> render(EngineConfigContext context) {
         Map<String, String> files = new LinkedHashMap<>();
         try {

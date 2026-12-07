@@ -30,6 +30,13 @@ public final class AcpWorkspaceLayout {
     public static final String ENV_TURN_FILE = ".agentops-env.turn";
     /** 配置面：Skill 落盘目录 */
     public static final String SKILLS_DIR = ".agentops-skills";
+    /**
+     * 运行面：Skill 文件树指纹。
+     * <p>
+     * 引擎（如 OpenCode）在进程启动时扫描 Skill 目录并永久缓存，仅重建会话不会重扫；
+     * 桥据此判断技能是否在引擎启动后发生变化，必要时重启引擎。
+     */
+    public static final String SKILLS_STAMP_FILE = ".agentops-skills.sha";
 
     /**
      * 工作区文件的二进制内容前缀：值为该前缀 + Base64 串，落盘时必须解码为原始字节。
@@ -75,6 +82,7 @@ public final class AcpWorkspaceLayout {
                 || PORT_FILE.equals(name)
                 || TOKEN_FILE.equals(name)
                 || SESSION_FILE.equals(name)
+                || SKILLS_STAMP_FILE.equals(name)
                 || LOG_FILE.equals(name);
     }
 

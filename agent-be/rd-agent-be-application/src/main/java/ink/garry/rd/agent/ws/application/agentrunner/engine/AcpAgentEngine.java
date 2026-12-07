@@ -33,8 +33,11 @@ import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.FluxSink;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -171,6 +174,9 @@ public class AcpAgentEngine {
                     files.put(OpenCodeAgentEngine.FC_MCP_SCRIPT, OpenCodeAgentEngine.fcMcpScript());
                 }
                 files.put(IMAGES_FILE, images(content));
+                // Skill 文件树指纹：引擎只在进程启动时扫描技能目录并缓存，桥据此决定是否重启引擎
+                files.put(AcpWorkspaceLayout.SKILLS_STAMP_FILE,
+                        skillStamp(files, renderer.skillPrefixes()));
 
                 bridgeClient.pushWorkspace(instanceId, sessionNum, env, root, files);
                 bridgeClient.ensureBridge(instanceId, sessionNum, env, root);
@@ -252,6 +258,50 @@ public class AcpAgentEngine {
         env.put("PYTHONUNBUFFERED", "1");
         env.put("AGENTOPS_SESSION_NUM", sessionNum);
         return env;
+    }
+
+    /**
+     * 计算 Skill 文件树指纹（路径 + 内容，按路径排序后 SHA-256）。
+     * <p>
+     * 无匹配文件时返回空串：既表示"本次不挂载技能"，也让桥在无技能时保持稳定，
+     * 不会因为指纹文件缺失而反复重启引擎。
+     *
+     * @param files    本轮工作区文件表
+     * @param prefixes Skill 目录前缀
+     * @return 十六进制指纹；无 Skill 文件时为空串
+     */
+    static String skillStamp(Map<String, String> files, List<String> prefixes) {
+        if (files == null || files.isEmpty() || prefixes == null || prefixes.isEmpty()) {
+            return "";
+        }
+        List<String> paths = new ArrayList<>(files.keySet());
+        paths.sort(String::compareTo);
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            boolean matched = false;
+            for (String path : paths) {
+                boolean skillFile = false;
+                for (String prefix : prefixes) {
+                    if (prefix != null && !prefix.isEmpty() && path.startsWith(prefix)) {
+                        skillFile = true;
+                        break;
+                    }
+                }
+                if (!skillFile) {
+                    continue;
+                }
+                matched = true;
+                digest.update(path.getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) 0);
+                digest.update(String.valueOf(files.get(path))
+                        .getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) '\n');
+            }
+            return matched ? HexFormat.of().formatHex(digest.digest()) : "";
+        } catch (Exception ex) {
+            log.warn("[acp] Skill 指纹计算失败，按无技能处理: {}", ex.getMessage());
+            return "";
+        }
     }
 
     /**

@@ -2,6 +2,7 @@ package ink.garry.rd.agent.ws.application.agentrunner.engine;
 
 import ink.garry.rd.agent.ws.domain.agent.valueobject.AcpEngineProfile;
 
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -33,5 +34,17 @@ public interface EngineConfigRenderer {
      */
     default Map<String, String> env(EngineConfigContext context) {
         return Map.of();
+    }
+
+    /**
+     * 渲染结果中属于 Skill 文件树的路径前缀。
+     * <p>
+     * 这类文件在引擎进程启动时被扫描并缓存，预热必须提前落盘，内容变化必须重启引擎。
+     * 默认无 Skill 目录（指令文件型引擎）。
+     *
+     * @return 相对会话工作区根的路径前缀
+     */
+    default List<String> skillPrefixes() {
+        return List.of();
     }
 }
