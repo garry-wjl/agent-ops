@@ -29,7 +29,9 @@ class AgentRunCursorParseTest {
                 eventStore,
                 mock(AgentRunnerService.class),
                 mock(SessionCommandService.class),
-                new ObjectMapper());
+                new AgentRunCancelRegistry(),
+                new ObjectMapper(),
+                reactor.core.scheduler.Schedulers.boundedElastic());
     }
 
     @Test

@@ -2,6 +2,8 @@ package ink.garry.rd.agent.ws.client.agent;
 
 import lombok.Data;
 
+import java.util.Map;
+
 import java.time.LocalDateTime;
 import java.util.List;
 
@@ -36,8 +38,12 @@ public class AgentVO {
     private String agentSource;
     /** 创建方式 CONFIG / A2A（保留：前端 CSS 类名 / 排序 / 跳转分流仍依赖原始 mode） */
     private String creationMode;
-    /** 执行引擎 DEFAULT / OPENCODE；历史数据为空时按 DEFAULT */
+    /** 执行引擎 DEFAULT / ACP；历史数据为空时按 DEFAULT */
     private String engine;
+    /** ACP 引擎画像；仅 engine=ACP 时有意义，空值视为 OPENCODE */
+    private String engineProfile;
+    /** 该引擎画像的能力档位（structuredOutput / userFormInput / thinkingToggle 等），前端据此禁用开关 */
+    private Map<String, String> capabilities;
     /** 创建时间（v2.1 新增） */
     private LocalDateTime createTime;
     /** 最后更新时间；A2A 即最近 Nacos 同步覆盖时间 */

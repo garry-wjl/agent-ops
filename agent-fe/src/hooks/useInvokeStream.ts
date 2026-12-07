@@ -24,6 +24,8 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invokeStream } from '@/utils/sse';
+// 直接引 api 模块：走 services  barrel 会连带拉起 stores/workspace，纯函数单测环境无 localStorage
+import { debugConsoleApi } from '@/services/debugConsole/api';
 import type {
   AgentContentBlock,
   AgentScopeEvent,
@@ -66,6 +68,23 @@ export interface UseInvokeStreamState {
   pendingUserInput?: PendingUserInput;
   /** user_input.rejected 时的说明（可选） */
   userInputRejectedMessage?: string;
+  /** 本轮执行计划（event: agent.plan） */
+  planSteps?: PlanStep[];
+  /** 流式上下文用量（event: agent.usage） */
+  contextUsage?: ContextUsage;
+}
+
+/** 计划步骤 */
+export interface PlanStep {
+  title: string;
+  status: string;
+}
+
+/** 流式用量 */
+export interface ContextUsage {
+  used?: number;
+  size?: number;
+  cost?: string;
 }
 
 const initial: UseInvokeStreamState = {
@@ -358,6 +377,23 @@ export function useInvokeStream() {
     flushFinal({ loading: false, resuming: false, pendingUserInput: undefined });
   }, [flushFinal]);
 
+  /**
+   * 用户主动取消本轮：run 与 SSE 解耦，只断流不会停跑，
+   * 因此先调取消接口（按 runId），再断开本地流。
+   */
+  const cancel = useCallback(async () => {
+    const runId = runIdRef.current;
+    abort();
+    if (!runId) return;
+    try {
+      await debugConsoleApi.cancelRun(runId);
+    } catch (err) {
+      if (import.meta.env.DEV) {
+        console.warn('[useInvokeStream] 取消本轮失败', err);
+      }
+    }
+  }, [abort]);
+
   useEffect(
     () => () => {
       if (tickIdRef.current != null) cancelAnimationFrame(tickIdRef.current);
@@ -611,6 +647,32 @@ export function useInvokeStream() {
               }));
               return;
             }
+            if (parsed.event === 'agent.plan') {
+              const steps: PlanStep[] = Array.isArray(parsed.data?.steps)
+                ? parsed.data.steps.map((step) => ({
+                    title: step?.title ?? '',
+                    status: step?.status ?? 'pending',
+                  }))
+                : [];
+              setState((prev) => ({
+                ...prev,
+                planSteps: steps,
+                lastEventId: parsed.id ?? prev.lastEventId,
+              }));
+              return;
+            }
+            if (parsed.event === 'agent.usage') {
+              setState((prev) => ({
+                ...prev,
+                contextUsage: {
+                  used: parsed.data?.used,
+                  size: parsed.data?.size,
+                  cost: parsed.data?.cost,
+                },
+                lastEventId: parsed.id ?? prev.lastEventId,
+              }));
+              return;
+            }
             if (parsed.event === 'Sandbox.Status') {
               const phase = parsed.data?.phase;
               const message = parsed.data?.message;
@@ -716,5 +778,5 @@ export function useInvokeStream() {
     setState((prev) => ({ ...prev, segments: next }));
   }, []);
 
-  return { ...state, start, abort, reset, commitUserForm, rollbackUserForm };
+  return { ...state, start, abort, cancel, reset, commitUserForm, rollbackUserForm };
 }

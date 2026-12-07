@@ -69,7 +69,9 @@ export interface ConfigSnapshot {
   creationMode: CreationMode;
   agentType: AgentType;
   /** 执行引擎。空值视为默认引擎 */
-  engine?: 'DEFAULT' | 'OPENCODE';
+  engine?: AgentEngine | LegacyAgentEngine;
+  /** ACP 引擎画像（OPENCODE / CODEBUDDY / ...）；仅 engine=ACP 时有意义 */
+  engineProfile?: string;
   systemPrompt?: string;
   userPrompt?: string;
   /**
@@ -202,7 +204,9 @@ export interface AgentVO {
   agentSource: 'MANUAL' | 'NACOS';
   creationMode: CreationMode;
   /** 执行引擎。空值视为默认引擎 */
-  engine?: 'DEFAULT' | 'OPENCODE';
+  engine?: AgentEngine | LegacyAgentEngine;
+  /** ACP 引擎画像（OPENCODE / CODEBUDDY / ...）；仅 engine=ACP 时有意义 */
+  engineProfile?: string;
   /** v2.6 新增：CONFIG 模式当前在线版本号；A2A 恒为 undefined。详情页基本信息卡片需展示 */
   currentVersionNum?: string;
   createTime: string;
@@ -332,7 +336,9 @@ export interface AgentDebugVersionVO {
   /** 该版本是否开启结构化输出 */
   enableStructuredOutput?: boolean;
   /** 执行引擎。空值视为默认引擎 */
-  engine?: 'DEFAULT' | 'OPENCODE';
+  engine?: AgentEngine | LegacyAgentEngine;
+  /** ACP 引擎画像（OPENCODE / CODEBUDDY / ...）；仅 engine=ACP 时有意义 */
+  engineProfile?: string;
 }
 
 /**
@@ -387,7 +393,9 @@ export interface SandboxSpecParam {
  */
 export interface AgentCreateParam {
   /** 执行引擎。空值视为默认引擎 */
-  engine?: 'DEFAULT' | 'OPENCODE';
+  engine?: AgentEngine | LegacyAgentEngine;
+  /** ACP 引擎画像（OPENCODE / CODEBUDDY / ...）；仅 engine=ACP 时有意义 */
+  engineProfile?: string;
   name: string;
   description?: string;
   /** 业务标签（可空，CONFIG / A2A 共用） */
@@ -551,6 +559,60 @@ export interface VersionDiffVO {
   patches: JsonPatchOp[];
 }
 
+/**
+ * 执行引擎。
+ * <p>DEFAULT = 进程内 Harness；ACP = 沙箱内 ACP 智能体（具体 CLI 由 engineProfile 决定）。
+ */
+export type AgentEngine = 'DEFAULT' | 'ACP';
+
+/**
+ * 历史引擎取值，仅用于兼容灰度期旧后端返回，业务判断一律先归一。
+ */
+export type LegacyAgentEngine = 'OPENCODE';
+
+/**
+ * 归一引擎取值：历史 OPENCODE 视为 ACP。
+ *
+ * @param engine 后端返回的引擎值
+ * @returns 归一后的引擎
+ */
+export function normalizeEngine(engine?: string | null): AgentEngine {
+  return engine === 'ACP' || engine === 'OPENCODE' ? 'ACP' : 'DEFAULT';
+}
+
+/**
+ * 是否 ACP 引擎。
+ *
+ * @param engine 后端返回的引擎值
+ * @returns 是否为 ACP
+ */
+export function isAcpEngine(engine?: string | null): boolean {
+  return normalizeEngine(engine) === 'ACP';
+}
+
+/**
+ * 引擎展示名。ACP 有画像时展示画像名，兼容旧数据回退为技法名。
+ *
+ * @param engine  引擎值
+ * @param profile 引擎画像
+ * @returns 展示文案
+ */
+export function engineLabel(engine?: string | null, profile?: string | null): string {
+  if (!isAcpEngine(engine)) {
+    return '默认引擎';
+  }
+  if (!profile) {
+    return 'ACP 引擎';
+  }
+  const labels: Record<string, string> = {
+    OPENCODE: 'OpenCode',
+    CODEBUDDY: 'CodeBuddy',
+    QWEN_CODE: 'Qwen Code',
+    CLAUDE_CODE: 'Claude Code',
+  };
+  return labels[profile] ?? profile;
+}
+
 export interface AgentPageQuery
   extends Partial<{
     creationMode: CreationMode;
@@ -559,4 +621,29 @@ export interface AgentPageQuery
   }> {
   pageNo: number;
   pageSize: number;
+}
+/** ACP 引擎画像选项（与后端 AcpEngineProfile 对齐） */
+export const ENGINE_PROFILES: { value: string; label: string }[] = [
+  { value: 'OPENCODE', label: 'OpenCode' },
+  { value: 'CODEBUDDY', label: 'CodeBuddy' },
+  { value: 'QWEN_CODE', label: 'Qwen Code' },
+  { value: 'CLAUDE_CODE', label: 'Claude Code' },
+];
+
+/**
+ * 画像能力表（与后端 EngineCapabilityCatalog 对齐）。
+ * 新建 Agent 时没有后端能力数据，前端据此禁用开关；编辑时后端也会校验。
+ */
+export const ENGINE_CAPABILITIES: Record<string, { structuredOutput: boolean; userFormInput: boolean }> = {
+  DEFAULT: { structuredOutput: true, userFormInput: true },
+  OPENCODE: { structuredOutput: true, userFormInput: true },
+  CODEBUDDY: { structuredOutput: false, userFormInput: false },
+  QWEN_CODE: { structuredOutput: false, userFormInput: false },
+  CLAUDE_CODE: { structuredOutput: false, userFormInput: false },
+};
+
+/** 取某个引擎/画像的能力 */
+export function engineCapabilities(engine?: string | null, profile?: string | null) {
+  const key = isAcpEngine(engine) ? (profile || 'OPENCODE') : 'DEFAULT';
+  return ENGINE_CAPABILITIES[key] ?? ENGINE_CAPABILITIES.OPENCODE;
 }

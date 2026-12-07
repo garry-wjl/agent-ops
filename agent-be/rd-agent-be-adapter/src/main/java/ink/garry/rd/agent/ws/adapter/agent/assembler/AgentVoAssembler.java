@@ -52,6 +52,7 @@ public class AgentVoAssembler {
         vo.setAgentSource(d.getAgentSource());
         vo.setCreationMode(d.getCreationMode());
         vo.setEngine(d.getEngine() == null || d.getEngine().isBlank() ? "DEFAULT" : d.getEngine());
+        vo.setEngineProfile(d.getEngineProfile());
         vo.setCreateTime(d.getCreateTime());
         vo.setUpdateTime(d.getUpdateTime());
         return vo;

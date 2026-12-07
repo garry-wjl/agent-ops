@@ -30,6 +30,7 @@ import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RBucket;
 import org.redisson.api.RedissonClient;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 /**
@@ -53,6 +54,10 @@ public class OpenCodeToolBridgeService {
     private RedissonClient redissonClient;
     @Resource
     private SandboxProperties sandboxProperties;
+
+    /** 单次 FunctionCall 工具最长等待；与沙箱内 MCP 脚本的 AGENTOPS_TOOL_TIMEOUT_SECONDS 对齐 */
+    @Value("${app.agent-engine.tool-timeout:4h}")
+    private Duration toolTimeout = Duration.ofHours(4);
 
     /**
      * 执行已绑定的 FunctionCall（按 LLM 函数名）。
@@ -78,8 +83,10 @@ public class OpenCodeToolBridgeService {
         AgentDTO agent = agentQueryService.loadAgentForDebug(
                 session.getAgentNum(), session.getAgentVersionNum());
         if (agent == null || agent.getConfigSnapshot() == null
-                || !"OPENCODE".equalsIgnoreCase(agent.getConfigSnapshot().getEngine())) {
-            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "非 OpenCode 会话");
+                || ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.fromLegacy(
+                        agent.getConfigSnapshot().getEngine())
+                        != ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.ACP) {
+            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "非 ACP 会话");
         }
         Map<String, String> inbound = loadInboundHeaders(sessionNum);
         List<AgentTool> tools = buildBoundFunctionTools(agent.getConfigSnapshot(), inbound);
@@ -94,11 +101,36 @@ public class OpenCodeToolBridgeService {
         ToolCallParam param = ToolCallParam.builder()
                 .input(arguments == null ? Map.of() : arguments)
                 .build();
-        ToolResultBlock result = matched.callAsync(param).block(Duration.ofMinutes(2));
+        ToolResultBlock result = matched.callAsync(param).block(toolTimeout);
         String text = extractText(result);
         log.info("[opencode][tool-bridge] sessionNum={} runId={} toolName={} chars={}",
                 sessionNum, runId, toolName, text == null ? 0 : text.length());
         return text == null ? "" : text;
+    }
+
+    /**
+     * 生成沙箱内本地 MCP 脚本读取的工具清单（name/description/parameters）。
+     * <p>
+     * ACP 通道与 OpenCode 原生通道共用同一份 stdio MCP 脚本，清单缺失时工具不可用。
+     *
+     * @param snapshot       配置快照
+     * @param inboundHeaders 入站头
+     * @return JSON 数组文本；无可用 FunctionCall 工具时返回空串
+     */
+    public String fcToolsJson(AgentDTO.ConfigSnapshot snapshot, Map<String, String> inboundHeaders) {
+        List<AgentTool> tools = buildBoundFunctionTools(snapshot, inboundHeaders);
+        if (CollUtil.isEmpty(tools)) {
+            return "";
+        }
+        List<Map<String, Object>> schemas = new ArrayList<>();
+        for (AgentTool tool : tools) {
+            Map<String, Object> one = new LinkedHashMap<>();
+            one.put("name", tool.getName());
+            one.put("description", tool.getDescription() == null ? "" : tool.getDescription());
+            one.put("parameters", tool.getParameters() == null ? Map.of() : tool.getParameters());
+            schemas.add(one);
+        }
+        return JSON.toJSONString(schemas);
     }
 
     /**

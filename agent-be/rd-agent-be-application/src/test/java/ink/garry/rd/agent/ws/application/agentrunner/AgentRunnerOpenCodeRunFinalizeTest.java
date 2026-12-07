@@ -13,6 +13,8 @@ import static org.mockito.Mockito.when;
 
 import ink.garry.rd.agent.ws.application.agent.AgentQueryService;
 import ink.garry.rd.agent.ws.application.agent.StructuredOutputRules;
+import ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel;
+import ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannelResolver;
 import ink.garry.rd.agent.ws.application.agentrunner.engine.OpenCodeAgentEngine;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunEventStore;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunStatus;
@@ -41,6 +43,7 @@ class AgentRunnerOpenCodeRunFinalizeTest {
     private final AgentMsgFactory agentMsgFactory = mock(AgentMsgFactory.class);
     private final AgentRunEventStore eventStore = mock(AgentRunEventStore.class);
     private final OpenCodeAgentEngine openCodeAgentEngine = mock(OpenCodeAgentEngine.class);
+    private final EngineRunChannelResolver engineRunChannelResolver = mock(EngineRunChannelResolver.class);
 
     @Test
     void completeTrackedRun_doneOnlyWhenCompletedWithResult() {
@@ -105,6 +108,8 @@ class AgentRunnerOpenCodeRunFinalizeTest {
         agent.setConfigSnapshot(snapshot);
 
         when(agentQueryService.loadAgentForDebug(eq("AG1"), any())).thenReturn(agent);
+        when(engineRunChannelResolver.resolve(any(), any(), any()))
+                .thenReturn(EngineRunChannel.NATIVE_HTTP);
         when(sessionCommandService.mergeInvokeContext(eq("SES1"), any(), any())).thenReturn(Map.of());
         when(eventStore.findRunningRunId("SES1")).thenReturn(Optional.empty());
         when(agentMsgFactory.toPersistPayload(any()))
@@ -130,6 +135,7 @@ class AgentRunnerOpenCodeRunFinalizeTest {
         setField(service, "agentMsgFactory", agentMsgFactory);
         setField(service, "eventStore", eventStore);
         setField(service, "openCodeAgentEngine", openCodeAgentEngine);
+        setField(service, "engineRunChannelResolver", engineRunChannelResolver);
         return service;
     }
 

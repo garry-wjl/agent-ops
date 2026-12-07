@@ -102,6 +102,12 @@ public class SandboxProperties {
      */
     private long ttlMinutes = 10L;
 
+    /** 长任务期间续期间隔（秒），默认 60。 */
+    private int keepAliveIntervalSeconds = 60;
+
+    /** 每次续期把容器到期时间推后的分钟数，默认 60。 */
+    private int renewalMinutes = 60;
+
     /** SDK HTTP 请求超时（秒），默认 30。 */
     private int requestTimeoutSeconds = 30;
 
@@ -124,6 +130,19 @@ public class SandboxProperties {
      * <p>默认 {@code ubuntu:22.04}（需含 sh/tar/base64）；可改为预拉取的 code-interpreter 镜像。
      */
     private String dockerImage = "ubuntu:22.04";
+
+    /**
+     * 本地 Docker 沙箱网络（仅 {@link #mock}=true 时生效）。
+     * <p>默认 {@code none}：隔离外网，与 Harness 本地沙箱保持一致。
+     * 需要在容器内真实调用模型时改为 {@code bridge}。
+     */
+    private String dockerNetwork = "none";
+
+    /**
+     * ACS HTTP 协议版本：{@code HTTP_2}（默认）或 {@code HTTP_1_1}。
+     * <p>本地 kubernetes port-forward 通道对 h2c 升级支持不完整，偶发请求挂死，联调时置 HTTP_1_1。
+     */
+    private String httpVersion = "HTTP_2";
 
     /**
      * 原地 resize（仅 ACS，E2B {@code InplaceUpdate}）。

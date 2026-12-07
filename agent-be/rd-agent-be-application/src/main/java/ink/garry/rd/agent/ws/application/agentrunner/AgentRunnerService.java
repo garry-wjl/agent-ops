@@ -7,8 +7,14 @@ import cn.hutool.core.util.IdUtil;
 import com.fasterxml.jackson.databind.JsonNode;
 import ink.garry.rd.agent.ws.application.agent.AgentQueryService;
 import ink.garry.rd.agent.ws.application.agent.StructuredOutputRules;
+import ink.garry.rd.agent.ws.application.agentrunner.engine.AcpAgentEngine;
+import ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel;
+import ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannelResolver;
 import ink.garry.rd.agent.ws.application.agentrunner.engine.OpenCodeAgentEngine;
+import ink.garry.rd.agent.ws.domain.agent.valueobject.AcpEngineProfile;
+import ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine;
 import ink.garry.rd.agent.ws.application.agentrunner.factory.AgentRunnerFactory;
+import ink.garry.rd.agent.ws.application.agentrunner.run.ActiveTimeout;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunEventStore;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunStatus;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
@@ -112,15 +118,47 @@ public class AgentRunnerService {
     @Resource
     private OpenCodeAgentEngine openCodeAgentEngine;
 
-    private static boolean isOpenCode(AgentDTO agent) {
+    @Resource
+    private EngineRunChannelResolver engineRunChannelResolver;
+
+    @Resource
+    private AcpAgentEngine acpAgentEngine;
+
+    /**
+     * 是否为 ACP 引擎。
+     * <p>
+     * 历史数据里的 {@code engine="OPENCODE"} 由 {@link AgentEngine#fromLegacy(String)} 归一为 ACP，
+     * 因此不需要在业务分支里再判断历史值。
+     */
+    private static boolean isAcp(AgentDTO agent) {
         return agent != null
                 && agent.getConfigSnapshot() != null
-                && "OPENCODE".equalsIgnoreCase(agent.getConfigSnapshot().getEngine());
+                && AgentEngine.fromLegacy(agent.getConfigSnapshot().getEngine()) == AgentEngine.ACP;
     }
 
-    /** 结构化输出同步调用的最长等待，与流式 run 超时一致。 */
-    @Value("${app.agent-run.run-timeout:16m}")
-    private Duration runTimeout = Duration.ofMinutes(16);
+    /** 结构化输出同步调用：活跃超时（多久无输出判死），与流式 run 一致。 */
+    @Value("${app.agent-run.run-idle-timeout:16m}")
+    private Duration runIdleTimeout = Duration.ofMinutes(16);
+
+    /** 结构化输出同步调用的单轮绝对上限。 */
+    @Value("${app.agent-run.run-max-duration:24h}")
+    private Duration runMaxDuration = Duration.ofHours(24);
+
+    /**
+     * 求本轮通道。通道由画像的声明表决定，不按引擎名判定。
+     *
+     * @param agent 已加载的 Agent
+     * @return 通道
+     */
+    private EngineRunChannel resolveRunChannel(AgentDTO agent) {
+        AgentDTO.ConfigSnapshot snapshot = agent.getConfigSnapshot();
+        AcpEngineProfile profile = AcpEngineProfile.fromNullable(snapshot.getEngineProfile(), AgentEngine.ACP);
+        return engineRunChannelResolver.resolve(
+                AgentEngine.ACP,
+                profile,
+                EngineRunChannelResolver.activeCapabilities(
+                        StructuredOutputRules.enabled(snapshot.getEnableStructuredOutput())));
+    }
 
     /** SSE/流式执行期间沙箱心跳间隔：刷新 lastActiveAt + 远程 renew。 */
     private static final Duration SANDBOX_HEARTBEAT_INTERVAL = Duration.ofSeconds(60);
@@ -231,31 +269,47 @@ public class AgentRunnerService {
         AtomicReference<StructuredInvokeVO> sink = new AtomicReference<>();
         boolean finished = false;
         try {
-            runAgentFrames(agentNum, content, sessionNum, operatorId, targetVersion, origin, context,
-                    runId, sink)
-                    .timeout(runTimeout)
-                    .blockLast();
-            finished = true;
-        } catch (RuntimeException ex) {
-            BusinessException business = findCause(ex, BusinessException.class);
-            if (business != null) {
-                throw business;
+            BusinessException lastError = null;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                sink.set(null);
+                try {
+                    ActiveTimeout.apply(runAgentFrames(agentNum, correctContent(content, attempt), sessionNum,
+                                    operatorId, targetVersion, origin, context, runId, sink),
+                                    runIdleTimeout, runMaxDuration)
+                            .blockLast();
+                } catch (RuntimeException ex) {
+                    BusinessException business = findCause(ex, BusinessException.class);
+                    if (business == null) {
+                        if (findCause(ex, TimeoutException.class) != null) {
+                            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "结构化输出超过运行时限");
+                        }
+                        throw ex;
+                    }
+                    lastError = business;
+                }
+                StructuredInvokeVO vo = sink.get();
+                if (vo != null) {
+                    finished = true;
+                    return vo;
+                }
+                boolean schemaInvalid = lastError != null
+                        && lastError.getMessage() != null
+                        && lastError.getMessage().contains(StructuredOutputRules.SCHEMA_INVALID);
+                if (attempt == 1 || !schemaInvalid) {
+                    break;
+                }
+                log.warn("[structured] 首次结果不合规，回灌错误重试一次 runId={}", runId);
             }
-            if (findCause(ex, TimeoutException.class) != null) {
-                throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "结构化输出超过运行时限");
+            if (lastError != null) {
+                throw lastError;
             }
-            throw ex;
+            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), StructuredOutputRules.SCHEMA_INVALID);
         } finally {
             // 流上的 doFinally 在下游 onComplete 之后才执行，blockLast 返回时可能还没收尾；
             // 同步接口在这里确定性收尾，避免紧接着的下一次调用仍读到 running_run 被判忙
             eventStore.complete(runId, finished && sink.get() != null
                     ? AgentRunStatus.DONE : AgentRunStatus.FAILED);
         }
-        StructuredInvokeVO vo = sink.get();
-        if (vo == null) {
-            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), StructuredOutputRules.SCHEMA_INVALID);
-        }
-        return vo;
     }
 
     /**
@@ -334,16 +388,22 @@ public class AgentRunnerService {
             AgentMsgFactory.PersistPayload persist = agentMsgFactory.toPersistPayload(content);
             sessionCommandService.appendUserMessage(
                     sessionNum, persist.contentText(), persist.inputType(), sessionNum, trackedRunId, operatorId);
-            if (isOpenCode(loadedAgent)) {
-                Flux<AgentInvokeFrame> openCodeFrames = rememberAssistant(
-                        openCodeAgentEngine.run(loadedAgent, content, sessionNum, operatorId, workspaceNum,
-                                trackedRunId, schema, sink),
-                        sessionNum, trackedRunId, operatorId);
+            if (isAcp(loadedAgent)) {
+                EngineRunChannel channel = resolveRunChannel(loadedAgent);
+                Flux<AgentInvokeFrame> engineFrames = channel == EngineRunChannel.ACP
+                        ? rememberAssistant(
+                                acpAgentEngine.run(loadedAgent, content, sessionNum, operatorId, workspaceNum,
+                                        trackedRunId, schema, sink),
+                                sessionNum, trackedRunId, operatorId)
+                        : rememberAssistant(
+                                openCodeAgentEngine.run(loadedAgent, content, sessionNum, operatorId, workspaceNum,
+                                        trackedRunId, schema, sink),
+                                sessionNum, trackedRunId, operatorId);
                 if (!trackRun) {
-                    return openCodeFrames;
+                    return engineFrames;
                 }
-                // OpenCode 不走 startAgentFrames，必须自己收尾 run；否则会话会一直被判忙直到 TTL
-                return openCodeFrames.doFinally(sig -> completeTrackedRun(eventStore, trackedRunId, sink, sig));
+                // ACP / OpenCode 引擎不走 startAgentFrames，必须自己收尾 run；否则会话会一直被判忙直到 TTL
+                return engineFrames.doFinally(sig -> completeTrackedRun(eventStore, trackedRunId, sink, sig));
             }
             Agent agent = agentRunnerFactory.build(
                     agentNum, sessionNum, targetVersion, vars, content.hasAttachments());
@@ -546,6 +606,26 @@ public class AgentRunnerService {
                                    AtomicReference<StructuredInvokeVO> sink, SignalType signal) {
         eventStore.complete(runId, signal == SignalType.ON_COMPLETE && sink != null && sink.get() != null
                 ? AgentRunStatus.DONE : AgentRunStatus.FAILED);
+    }
+
+    /**
+     * 校验失败重试时，把错误说明追加到用户输入，要求只输出 JSON。
+     *
+     * @param content 原始输入
+     * @param attempt 第几次尝试（0 = 原样）
+     * @return 本轮实际使用的输入
+     */
+    private static NormalizedInvokeContent correctContent(NormalizedInvokeContent content, int attempt) {
+        if (attempt == 0 || content == null) {
+            return content;
+        }
+        String text = (content.getText() == null ? "" : content.getText())
+                + "\n\n上一次输出不是合法 JSON 或不满足给定 Schema。本次只输出符合 Schema 的 JSON，"
+                + "不要包含解释、Markdown 代码块或多余文字。";
+        return NormalizedInvokeContent.builder()
+                .text(text)
+                .attachments(content.getAttachments())
+                .build();
     }
 
     private static StructuredInvokeVO.Usage toUsage(TurnTokenUsage usage) {

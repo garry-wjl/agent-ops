@@ -84,7 +84,7 @@ class OpenCodeToolBridgeServiceTest {
     }
 
     @Test
-    void execute_rejectsNonOpenCodeSession() {
+    void execute_rejectsNonAcpSession() {
         when(sessionRepository.findByNum("SES")).thenReturn(session("SES", "AGT1", "V1"));
         when(agentQueryService.loadAgentForDebug("AGT1", "V1")).thenReturn(AgentDTO.builder()
                 .configSnapshot(AgentDTO.ConfigSnapshot.builder().engine("DEFAULT").build())
@@ -92,7 +92,7 @@ class OpenCodeToolBridgeServiceTest {
 
         BusinessException ex = assertThrows(BusinessException.class,
                 () -> service.execute("SES", "r1", "ping", Map.of()));
-        assertTrue(ex.getMessage().contains("OpenCode"));
+        assertTrue(ex.getMessage().contains("ACP"));
     }
 
     @Test
@@ -148,6 +148,44 @@ class OpenCodeToolBridgeServiceTest {
         assertEquals("pong", content);
         verify(toolRunnerFactory).buildTools(any(ToolDTO.class), anyMap());
         verify(tool).callAsync(any(ToolCallParam.class));
+    }
+
+    @Test
+    void fcToolsJson_listsBoundFunctionTools() {
+        AgentDTO.ConfigSnapshot snap = AgentDTO.ConfigSnapshot.builder()
+                .engine("OPENCODE")
+                .toolNums(List.of("TOOL1"))
+                .build();
+        when(toolQueryService.findByNum("TOOL1")).thenReturn(ToolDTO.builder()
+                .num("TOOL1")
+                .type(ToolType.FUNCTION_CALL.name())
+                .build());
+
+        AgentTool tool = mock(AgentTool.class);
+        when(tool.getName()).thenReturn("ping_api");
+        when(tool.getDescription()).thenReturn("ping");
+        when(tool.getParameters()).thenReturn(Map.of("type", "object"));
+        when(toolRunnerFactory.buildTools(any(ToolDTO.class), anyMap())).thenReturn(List.of(tool));
+
+        String json = service.fcToolsJson(snap, Map.of());
+
+        assertTrue(json.contains("ping_api"));
+        assertTrue(json.contains("\"parameters\""));
+    }
+
+    @Test
+    void fcToolsJson_emptyWhenNoFunctionCallTools() {
+        AgentDTO.ConfigSnapshot snap = AgentDTO.ConfigSnapshot.builder()
+                .engine("OPENCODE")
+                .toolNums(List.of("TOOL1"))
+                .build();
+        when(toolQueryService.findByNum("TOOL1")).thenReturn(ToolDTO.builder()
+                .num("TOOL1")
+                .type(ToolType.FUNCTION_CALL.name())
+                .build());
+        when(toolRunnerFactory.buildTools(any(ToolDTO.class), anyMap())).thenReturn(List.of());
+
+        assertTrue(service.fcToolsJson(snap, Map.of()).isEmpty());
     }
 
     @Test

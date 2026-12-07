@@ -623,7 +623,10 @@ public class AgentCommandService {
                 .name(p.getName())
                 .description(p.getDescription())
                 .agentType(type)
-                .engine(ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.fromNullable(p.getEngine()))
+                .engine(ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.fromLegacy(p.getEngine()))
+                .engineProfile(ink.garry.rd.agent.ws.domain.agent.valueobject.AcpEngineProfile.fromNullable(
+                        p.getEngineProfile(),
+                        ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.fromLegacy(p.getEngine())))
                 .systemPrompt(p.getSystemPrompt())
                 .userPrompt(p.getUserPrompt())
                 .modelId(p.getModelId())
@@ -668,9 +671,8 @@ public class AgentCommandService {
         if (snapshot.getEnablePlan() == null) {
             snapshot.setEnablePlan(false);
         }
-        if (snapshot.getEngine() == null) {
-            snapshot.setEngine(ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.DEFAULT);
-        }
+        // 引擎归一：空值补默认引擎，历史值 OPENCODE 改写为 ACP + OPENCODE 画像
+        snapshot.normalizeEngine();
         try {
             snapshot.ensureEngineCompatible();
         } catch (IllegalArgumentException ex) {

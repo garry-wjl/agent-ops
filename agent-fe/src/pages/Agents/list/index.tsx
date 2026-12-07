@@ -30,6 +30,7 @@ import {
   useAgentPageQuery,
   agentApi,
 } from '@/services/agent';
+import { engineLabel } from '@/types';
 import type { AgentVO } from '@/types';
 import A2aCreateForm from '../components/A2aCreateForm';
 import PermissionGate from '@/components/PermissionGate';
@@ -278,7 +279,7 @@ export default function AgentListPage() {
         title: '引擎',
         dataIndex: 'engine',
         width: 110,
-        render: (engine: AgentVO['engine']) => (engine === 'OPENCODE' ? 'OpenCode' : '默认引擎'),
+        render: (engine: AgentVO['engine'], record: AgentVO) => engineLabel(engine, record.engineProfile),
       },
       {
         title: '状态',

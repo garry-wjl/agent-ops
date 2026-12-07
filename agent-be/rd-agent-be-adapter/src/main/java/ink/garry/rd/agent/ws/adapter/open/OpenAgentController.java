@@ -9,8 +9,10 @@ import ink.garry.rd.agent.ws.application.agent.OpenAgentInvokeService;
 import ink.garry.rd.agent.ws.application.agentrunner.InvokeContentNormalizer;
 import ink.garry.rd.agent.ws.application.agentrunner.NormalizedInvokeContent;
 import ink.garry.rd.agent.ws.application.agentrunner.hitl.UserInputHitlService;
+import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunCancelService;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunCoordinator;
 import ink.garry.rd.agent.ws.client.agent.OpenInvokeParam;
+import ink.garry.rd.agent.ws.client.agentrunner.RunCancelParam;
 import ink.garry.rd.agent.ws.client.agentrunner.StructuredInvokeVO;
 import ink.garry.rd.agent.ws.client.agentrunner.UserInputRespondParam;
 import ink.garry.rd.agent.ws.client.agent.OpenSessionCreateParam;
@@ -64,6 +66,7 @@ public class OpenAgentController {
     private final OpenAgentInvokeService openAgentInvokeService;
     private final InvokeContentNormalizer invokeContentNormalizer;
     private final AgentRunCoordinator agentRunCoordinator;
+    private final AgentRunCancelService agentRunCancelService;
     private final UserInputHitlService userInputHitlService;
 
     /**
@@ -144,6 +147,26 @@ public class OpenAgentController {
                 param.getOperatorId(),
                 param.getContext());
         return Result.ok(vo);
+    }
+
+    /**
+     * 用户主动取消本轮（开放面）。run 与 HTTP 解耦，断开 SSE 不会停跑。
+     * <p>
+     * 只能取消秘钥归属 Agent 的 run。
+     *
+     * @param param 取消参数（runId）
+     * @param req   注入权威归属的请求
+     * @return 无数据
+     */
+    @PostMapping("/command/cancel")
+    public Result<Void> cancel(@Valid @RequestBody RunCancelParam param, HttpServletRequest req) {
+        bindOpenWorkspace(req);
+        Object authoritative = req.getAttribute(ApiKeyAuthenticationFilter.ATTR_OPEN_AGENT_NUM);
+        if (authoritative == null) {
+            throw new BusinessException(BizCode.API_KEY_INVALID.getCode(), "秘钥缺少 Agent 归属");
+        }
+        agentRunCancelService.cancelForAgent(param.getRunId(), String.valueOf(authoritative));
+        return Result.ok();
     }
 
     private static boolean isBlankOpenInvoke(OpenInvokeParam param) {

@@ -65,6 +65,8 @@ public class SessionCommandService {
     private final AgentQueryService agentQueryService;
     private final SandboxPoolService sandboxPoolService;
     private final OpenCodeAgentEngine openCodeAgentEngine;
+    private final ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannelResolver engineRunChannelResolver;
+    private final ink.garry.rd.agent.ws.application.agentrunner.engine.AcpWarmupService acpWarmupService;
 
     /**
      * 创建会话：校验 Agent 状态后落库，不领取沙箱。
@@ -110,11 +112,41 @@ public class SessionCommandService {
     }
 
     /**
+     * 预热归属的通道。
+     * <p>
+     * 预热是通道实现的一部分：HTTP 通道预起 serve，ACP 通道预起桥。两者不可混用，
+     * 否则会在沙箱里拉起错误的运行时进程。
+     *
+     * @param agent 已装配的 Agent
+     * @return 通道
+     */
+    private ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel resolvePrefetchChannel(AgentDTO agent) {
+        AgentDTO.ConfigSnapshot snapshot = agent.getConfigSnapshot();
+        var profile = ink.garry.rd.agent.ws.domain.agent.valueobject.AcpEngineProfile.fromNullable(
+                snapshot.getEngineProfile(),
+                ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.ACP);
+        return engineRunChannelResolver.resolve(
+                ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.ACP, profile,
+                ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannelResolver.activeCapabilities(
+                        ink.garry.rd.agent.ws.application.agent.StructuredOutputRules.enabled(
+                                snapshot.getEnableStructuredOutput())));
+    }
+
+    /**
      * OpenCode 引擎：事务提交后异步预热沙箱 / serve / provider，尽量赶在用户首问前完成。
      */
     private void scheduleOpenCodePrefetch(AgentDTO agent, String sessionNum, String operatorId) {
         if (agent == null || agent.getConfigSnapshot() == null
-                || !"OPENCODE".equalsIgnoreCase(agent.getConfigSnapshot().getEngine())) {
+                || ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.fromLegacy(
+                        agent.getConfigSnapshot().getEngine())
+                        != ink.garry.rd.agent.ws.domain.agent.valueobject.AgentEngine.ACP) {
+            return;
+        }
+        // 预热绑定具体通道实现：HTTP 通道预起 serve，ACP 通道预起桥，不可混用
+        ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel channel =
+                resolvePrefetchChannel(agent);
+        if (channel != ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel.NATIVE_HTTP
+                && channel != ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel.ACP) {
             return;
         }
         WorkspaceContext workspaceContext = WorkspaceContextHolder.get();
@@ -126,10 +158,12 @@ public class SessionCommandService {
             return;
         }
         final String wsNum = workspaceNum;
-        // 请求线程抓取入站头，供异步 prefetch / 工具桥 / headerEnv 使用
-        openCodeAgentEngine.rememberInboundHeaders(sessionNum, agent.getConfigSnapshot());
-        // 同步打 prefetching 标，避免 afterCommit 前立刻 invoke 误判 idle 抢跑
-        openCodeAgentEngine.markPrefetching(sessionNum);
+        if (channel == ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel.NATIVE_HTTP) {
+            // 请求线程抓取入站头，供异步 prefetch / 工具桥 / headerEnv 使用
+            openCodeAgentEngine.rememberInboundHeaders(sessionNum, agent.getConfigSnapshot());
+            // 同步打 prefetching 标，避免 afterCommit 前立刻 invoke 误判 idle 抢跑
+            openCodeAgentEngine.markPrefetching(sessionNum);
+        }
         Runnable job = () -> {
             try {
                 if (workspaceContext != null) {
@@ -140,7 +174,11 @@ public class SessionCommandService {
                             .member(true)
                             .build());
                 }
-                openCodeAgentEngine.prefetchWarmup(agent, sessionNum, operatorId, wsNum);
+                if (channel == ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel.ACP) {
+                    acpWarmupService.warmup(agent, sessionNum, operatorId, wsNum);
+                } else {
+                    openCodeAgentEngine.prefetchWarmup(agent, sessionNum, operatorId, wsNum);
+                }
             } catch (Exception ex) {
                 log.warn("[session] OpenCode prefetch failed sessionNum={}: {}", sessionNum, ex.getMessage());
             } finally {

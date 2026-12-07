@@ -45,6 +45,7 @@ import { useModelSelectableQuery } from '@/services/model';
 import { useSkillPageQuery } from '@/services/skill';
 import { useToolMountableItemsQuery, useToolMountableQuery } from '@/services/tool';
 import { sandboxApi } from '@/services/sandbox';
+import { ENGINE_PROFILES, engineCapabilities, isAcpEngine, normalizeEngine } from '@/types';
 import type {
   AgentCreateParam,
   AgentType,
@@ -87,7 +88,7 @@ interface AgentDraft {
   name: string;
   description?: string;
   agentType: AgentType;
-  engine?: 'DEFAULT' | 'OPENCODE';
+  engine?: string;
   systemPrompt?: string;
   modelId?: string;
   temperature?: number;
@@ -98,6 +99,8 @@ interface AgentDraft {
   enableLongTermMemory?: boolean;
   enableUserFormInput?: boolean;
   enableStructuredOutput?: boolean;
+  /** ACP 引擎画像：OPENCODE / CODEBUDDY / QWEN_CODE / CLAUDE_CODE */
+  engineProfile?: string;
   jsonSchema?: Record<string, unknown>;
   enableThinking?: boolean;
   compaction: CompactionSetting;
@@ -256,6 +259,7 @@ export default function AgentEditorPage() {
           description: snap?.description ?? detail.description ?? '',
           agentType: (snap?.agentType ?? detail.agentType ?? 'NORMAL') as AgentType,
           engine: snap?.engine ?? 'DEFAULT',
+          engineProfile: snap?.engineProfile ?? 'OPENCODE',
           systemPrompt: snap?.systemPrompt ?? '',
           modelId: snap?.modelId,
           temperature: snap?.temperature ?? 0.7,
@@ -374,7 +378,7 @@ export default function AgentEditorPage() {
       description: draft.description?.trim(),
       creationMode: 'CONFIG',
       agentType: draft.agentType,
-      engine: draft.engine ?? 'DEFAULT',
+      engine: normalizeEngine(draft.engine),
       systemPrompt: draft.systemPrompt,
       modelId: draft.modelId,
       temperature: draft.temperature,
@@ -383,6 +387,7 @@ export default function AgentEditorPage() {
       enableLongTermMemory: draft.enableLongTermMemory ?? false,
       enableUserFormInput: draft.enableUserFormInput ?? false,
       enableStructuredOutput: draft.enableStructuredOutput ?? false,
+      engineProfile: draft.engineProfile,
       jsonSchema: draft.jsonSchema,
       enableThinking: draft.enableThinking ?? true,
       compaction: draft.compaction,
@@ -400,7 +405,7 @@ export default function AgentEditorPage() {
       name: draft.name.trim(),
       description: draft.description?.trim(),
       agentType: draft.agentType,
-      engine: draft.engine ?? 'DEFAULT',
+      engine: normalizeEngine(draft.engine),
       systemPrompt: draft.systemPrompt,
       modelId: draft.modelId,
       temperature: draft.temperature,
@@ -409,6 +414,7 @@ export default function AgentEditorPage() {
       enableLongTermMemory: draft.enableLongTermMemory ?? false,
       enableUserFormInput: draft.enableUserFormInput ?? false,
       enableStructuredOutput: draft.enableStructuredOutput ?? false,
+      engineProfile: draft.engineProfile,
       jsonSchema: draft.jsonSchema,
       enableThinking: draft.enableThinking ?? true,
       compaction: draft.compaction,
@@ -690,15 +696,25 @@ export default function AgentEditorPage() {
               </Form.Item>
               <Form.Item label="执行引擎" required>
                 <Radio.Group
-                  value={draft.engine ?? 'DEFAULT'}
+                  value={isAcpEngine(draft.engine) ? 'ACP' : 'DEFAULT'}
                   onChange={(e) => patch({ engine: e.target.value })}
                 >
                   <Radio value="DEFAULT">默认引擎</Radio>
-                  <Radio value="OPENCODE">OpenCode</Radio>
+                  <Radio value="ACP">ACP 引擎</Radio>
                 </Radio.Group>
-                {draft.engine === 'OPENCODE' && draft.enableLongTermMemory ? (
+                {isAcpEngine(draft.engine) ? (
+                  <div style={{ marginTop: 8 }}>
+                    <Select
+                      style={{ width: 220 }}
+                      value={draft.engineProfile || 'OPENCODE'}
+                      options={ENGINE_PROFILES}
+                      onChange={(v) => patch({ engineProfile: v })}
+                    />
+                  </div>
+                ) : null}
+                {isAcpEngine(draft.engine) && draft.enableLongTermMemory ? (
                   <div style={{ marginTop: 6, fontSize: 12, color: COLOR.textMuted }}>
-                    OpenCode 引擎不读写平台长期记忆，这个开关不会生效。
+                    ACP 引擎不读写平台长期记忆，这个开关不会生效。
                   </div>
                 ) : null}
               </Form.Item>
@@ -737,6 +753,7 @@ export default function AgentEditorPage() {
 
               <Form.Item label="结构化输出">
                 <Radio.Group
+                  disabled={!engineCapabilities(draft.engine, draft.engineProfile).structuredOutput}
                   value={draft.enableStructuredOutput ? 'ON' : 'OFF'}
                   onChange={(e) => {
                     const on = e.target.value === 'ON';
@@ -751,6 +768,8 @@ export default function AgentEditorPage() {
                 </Radio.Group>
                 <div style={{ marginTop: 6, fontSize: 12, color: COLOR.textMuted }}>
                   开启后最终回复必须符合 JSON Schema。流式调用不可用，调试台和开放接口改为一次返回 JSON。不能与表单填写同时开启。
+                  {!engineCapabilities(draft.engine, draft.engineProfile).structuredOutput
+                    ? '（当前引擎不支持结构化输出，可在编辑时切换引擎）' : ''}
                 </div>
                 {draft.enableStructuredOutput ? (
                   <div style={{ marginTop: 12 }}>
@@ -778,6 +797,7 @@ export default function AgentEditorPage() {
                 <div style={{ marginTop: 16 }}>
                   <div style={{ marginBottom: 8, fontSize: 13 }}>是否启用表单填写</div>
                   <Radio.Group
+                    disabled={!engineCapabilities(draft.engine, draft.engineProfile).userFormInput}
                     value={draft.enableUserFormInput ? 'ON' : 'OFF'}
                     onChange={(e) => {
                       const on = e.target.value === 'ON';

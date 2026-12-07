@@ -4,6 +4,7 @@ import lombok.Data;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Agent 列表项查询 DTO（对外列表查询用；与 {@code AgentVO} 字段一一对应）。
@@ -30,8 +31,13 @@ public class AgentListItemDTO {
     /** 创建方式 CONFIG / A2A */
     private String creationMode;
 
-    /** 执行引擎 DEFAULT / OPENCODE */
+    /** 执行引擎 DEFAULT / ACP */
     private String engine;
+
+    /** ACP 引擎画像；仅 engine=ACP 时有意义，空值视为 OPENCODE */
+    private String engineProfile;
+    /** 该引擎画像的能力档位，前端据此禁用开关 */
+    private Map<String, String> capabilities;
     /** 创建时间 */
     private LocalDateTime createTime;
     /** 最后更新时间 */

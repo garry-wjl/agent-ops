@@ -72,6 +72,7 @@ class AgentRunResumeIntegrationTest {
     private RedissonClient redisson;
     private RedisAgentRunEventStore eventStore;
     private AgentRunnerService agentRunnerService;
+    private AgentRunCancelRegistry cancelRegistry;
     private AgentRunCoordinator coordinator;
 
     @BeforeEach
@@ -95,11 +96,15 @@ class AgentRunResumeIntegrationTest {
         ReflectionTestUtils.setField(eventStore, "maxEvents", 50_000L);
 
         agentRunnerService = mock(AgentRunnerService.class);
+        cancelRegistry = new AgentRunCancelRegistry();
         coordinator = new AgentRunCoordinator(
                 eventStore,
                 agentRunnerService,
                 mock(SessionCommandService.class),
-                new ObjectMapper());
+                cancelRegistry,
+                new ObjectMapper(),
+                reactor.core.scheduler.Schedulers.boundedElastic());
+        ReflectionTestUtils.setField(coordinator, "cancelPollInterval", Duration.ofMillis(100));
         ReflectionTestUtils.setField(coordinator, "pollInterval", Duration.ofMillis(40));
     }
 
@@ -591,9 +596,8 @@ class AgentRunResumeIntegrationTest {
     @Test
     @DisplayName("超出保留条数只裁掉头部：跟上的游标继续读，落后的游标过期，配置上限被压住")
     void listAfter_trimmedHeadExpiresStaleCursor() {
-        assertThat((int) ReflectionTestUtils.invokeMethod(eventStore, "eventLimit"))
-                .isEqualTo(RedisAgentRunEventStore.EVENT_CAP);
-        ReflectionTestUtils.setField(eventStore, "maxEvents", 80_000L);
+        assertThat((int) ReflectionTestUtils.invokeMethod(eventStore, "eventLimit")).isEqualTo(50_000);
+        ReflectionTestUtils.setField(eventStore, "maxEvents", 2_000_000L);
         assertThat((int) ReflectionTestUtils.invokeMethod(eventStore, "eventLimit"))
                 .isEqualTo(RedisAgentRunEventStore.EVENT_CAP);
         ReflectionTestUtils.setField(eventStore, "maxEvents", 5L);
@@ -615,6 +619,94 @@ class AgentRunResumeIntegrationTest {
                 .isInstanceOf(BusinessException.class)
                 .satisfies(ex -> assertThat(((BusinessException) ex).getCode())
                         .isEqualTo(BizCode.CURSOR_EXPIRED.getCode()));
+    }
+
+    @Test
+    @DisplayName("用户取消：本实例句柄命中 → producer 停跑并以 CANCELLED 收尾")
+    void cancel_localHandle_stopsProducerAndMarksCancelled() throws Exception {
+        when(agentRunnerService.runAgentFrames(
+                anyString(), any(), anyString(), anyString(), any(), anyString(), any(), any()))
+                .thenReturn(Flux.never());
+
+        String session = "SES-it-cancel-local";
+        Disposable sub = coordinator.invokeOrResume(
+                        false,
+                        null,
+                        null,
+                        "AGT-1",
+                        NormalizedInvokeContent.builder().text("cancel me").build(),
+                        session,
+                        "u1",
+                        null,
+                        "DEBUG_CONSOLE",
+                        null)
+                .subscribe();
+
+        try {
+            awaitRunning(session, Duration.ofSeconds(3));
+            String runId = eventStore.findRunningRunId(session).orElseThrow();
+            eventStore.requestCancel(runId);
+            assertThat(eventStore.isCancelRequested(runId)).isTrue();
+
+            awaitMetaTerminal(runId, Duration.ofSeconds(8));
+            assertThat(eventStore.getMeta(runId).orElseThrow().status())
+                    .isEqualTo(AgentRunStatus.CANCELLED);
+            assertThat(eventStore.findRunningRunId(session)).isEmpty();
+            List<AgentRunStreamEvent> buffered = eventStore.listAfter(runId, 0);
+            assertThat(buffered.get(buffered.size() - 1).getEvent()).isEqualTo("run_finished");
+            assertThat(buffered.get(buffered.size() - 1).getData()).contains("CANCELLED");
+            // 收尾后取消标志被清理
+            assertThat(eventStore.isCancelRequested(runId)).isFalse();
+        } finally {
+            sub.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("用户取消：装配前已标记 → 不启动模型，直接 CANCELLED")
+    void cancel_beforeLaunch_skipsRunner() throws Exception {
+        String session = "SES-it-cancel-early";
+        // 先占位一个 run 并打上取消标志，再让开跑走到装配前检查
+        when(agentRunnerService.runAgentFrames(
+                anyString(), any(), anyString(), anyString(), any(), anyString(), any(), any()))
+                .thenAnswer(inv -> {
+                    String runId = inv.getArgument(7);
+                    eventStore.requestCancel(runId);
+                    return Flux.never();
+                });
+
+        List<AgentRunStreamEvent> seen = new CopyOnWriteArrayList<>();
+        Disposable sub = coordinator.invokeOrResume(
+                        false,
+                        null,
+                        null,
+                        "AGT-1",
+                        NormalizedInvokeContent.builder().text("early cancel").build(),
+                        session,
+                        "u1",
+                        null,
+                        "DEBUG_CONSOLE",
+                        null)
+                .subscribe(seen::add);
+
+        try {
+            long deadline = System.nanoTime() + Duration.ofSeconds(8).toNanos();
+            AgentRunEventStore.AgentRunMeta meta = null;
+            while (System.nanoTime() < deadline) {
+                String runId = seen.isEmpty() ? null : seen.get(0).getId().split(":", 2)[0];
+                if (runId != null) {
+                    meta = eventStore.getMeta(runId).orElse(null);
+                    if (meta != null && meta.status().terminal()) {
+                        break;
+                    }
+                }
+                Thread.sleep(40);
+            }
+            assertThat(meta).isNotNull();
+            assertThat(meta.status()).isEqualTo(AgentRunStatus.CANCELLED);
+        } finally {
+            sub.dispose();
+        }
     }
 
     private void awaitRunning(String session, Duration timeout) throws InterruptedException {
