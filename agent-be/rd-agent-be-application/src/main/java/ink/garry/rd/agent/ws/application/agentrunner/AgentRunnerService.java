@@ -267,40 +267,49 @@ public class AgentRunnerService {
                                              Map<String, Object> context) {
         String runId = "RUN" + IdUtil.getSnowflakeNextIdStr();
         AtomicReference<StructuredInvokeVO> sink = new AtomicReference<>();
-        BusinessException lastError = null;
-        for (int attempt = 0; attempt < 2; attempt++) {
-            sink.set(null);
-            try {
-                ActiveTimeout.apply(runAgentFrames(agentNum, correctContent(content, attempt), sessionNum,
-                                operatorId, targetVersion, origin, context, runId, sink),
-                                runIdleTimeout, runMaxDuration)
-                        .blockLast();
-            } catch (RuntimeException ex) {
-                BusinessException business = findCause(ex, BusinessException.class);
-                if (business == null) {
-                    if (findCause(ex, TimeoutException.class) != null) {
-                        throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "结构化输出超过运行时限");
+        boolean finished = false;
+        try {
+            BusinessException lastError = null;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                sink.set(null);
+                try {
+                    ActiveTimeout.apply(runAgentFrames(agentNum, correctContent(content, attempt), sessionNum,
+                                    operatorId, targetVersion, origin, context, runId, sink),
+                                    runIdleTimeout, runMaxDuration)
+                            .blockLast();
+                } catch (RuntimeException ex) {
+                    BusinessException business = findCause(ex, BusinessException.class);
+                    if (business == null) {
+                        if (findCause(ex, TimeoutException.class) != null) {
+                            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "结构化输出超过运行时限");
+                        }
+                        throw ex;
                     }
-                    throw ex;
+                    lastError = business;
                 }
-                lastError = business;
+                StructuredInvokeVO vo = sink.get();
+                if (vo != null) {
+                    finished = true;
+                    return vo;
+                }
+                boolean schemaInvalid = lastError != null
+                        && lastError.getMessage() != null
+                        && lastError.getMessage().contains(StructuredOutputRules.SCHEMA_INVALID);
+                if (attempt == 1 || !schemaInvalid) {
+                    break;
+                }
+                log.warn("[structured] 首次结果不合规，回灌错误重试一次 runId={}", runId);
             }
-            StructuredInvokeVO vo = sink.get();
-            if (vo != null) {
-                return vo;
+            if (lastError != null) {
+                throw lastError;
             }
-            boolean schemaInvalid = lastError != null
-                    && lastError.getMessage() != null
-                    && lastError.getMessage().contains(StructuredOutputRules.SCHEMA_INVALID);
-            if (attempt == 1 || !schemaInvalid) {
-                break;
-            }
-            log.warn("[structured] 首次结果不合规，回灌错误重试一次 runId={}", runId);
+            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), StructuredOutputRules.SCHEMA_INVALID);
+        } finally {
+            // 流上的 doFinally 在下游 onComplete 之后才执行，blockLast 返回时可能还没收尾；
+            // 同步接口在这里确定性收尾，避免紧接着的下一次调用仍读到 running_run 被判忙
+            eventStore.complete(runId, finished && sink.get() != null
+                    ? AgentRunStatus.DONE : AgentRunStatus.FAILED);
         }
-        if (lastError != null) {
-            throw lastError;
-        }
-        throw new BusinessException(BizCode.INVALID_PARAM.getCode(), StructuredOutputRules.SCHEMA_INVALID);
     }
 
     /**
@@ -381,16 +390,20 @@ public class AgentRunnerService {
                     sessionNum, persist.contentText(), persist.inputType(), sessionNum, trackedRunId, operatorId);
             if (isAcp(loadedAgent)) {
                 EngineRunChannel channel = resolveRunChannel(loadedAgent);
-                if (channel == EngineRunChannel.ACP) {
-                    return rememberAssistant(
-                            acpAgentEngine.run(loadedAgent, content, sessionNum, operatorId, workspaceNum,
-                                    trackedRunId, schema, sink),
-                            sessionNum, trackedRunId, operatorId);
+                Flux<AgentInvokeFrame> engineFrames = channel == EngineRunChannel.ACP
+                        ? rememberAssistant(
+                                acpAgentEngine.run(loadedAgent, content, sessionNum, operatorId, workspaceNum,
+                                        trackedRunId, schema, sink),
+                                sessionNum, trackedRunId, operatorId)
+                        : rememberAssistant(
+                                openCodeAgentEngine.run(loadedAgent, content, sessionNum, operatorId, workspaceNum,
+                                        trackedRunId, schema, sink),
+                                sessionNum, trackedRunId, operatorId);
+                if (!trackRun) {
+                    return engineFrames;
                 }
-                return rememberAssistant(
-                        openCodeAgentEngine.run(loadedAgent, content, sessionNum, operatorId, workspaceNum,
-                                trackedRunId, schema, sink),
-                        sessionNum, trackedRunId, operatorId);
+                // ACP / OpenCode 引擎不走 startAgentFrames，必须自己收尾 run；否则会话会一直被判忙直到 TTL
+                return engineFrames.doFinally(sig -> completeTrackedRun(eventStore, trackedRunId, sink, sig));
             }
             Agent agent = agentRunnerFactory.build(
                     agentNum, sessionNum, targetVersion, vars, content.hasAttachments());
@@ -458,10 +471,7 @@ public class AgentRunnerService {
                     // 否则 GracefulShutdownManager 会把它留到进程重启。
                     HarnessAgentReleaser.releaseAsync(agent);
                     if (trackRun) {
-                        AgentRunStatus status = sig == SignalType.ON_COMPLETE && sink.get() != null
-                                ? AgentRunStatus.DONE
-                                : AgentRunStatus.FAILED;
-                        eventStore.complete(finalRunId, status);
+                        completeTrackedRun(eventStore, finalRunId, sink, sig);
                     }
                 })
                 .publish(shared -> Flux.merge(
@@ -582,6 +592,20 @@ public class AgentRunnerService {
                         })
                 .subscribeOn(Schedulers.boundedElastic())
                 .thenMany(Flux.empty()));
+    }
+
+    /**
+     * 结构化调用收尾：只有正常完成且拿到结构化结果才算成功；报错、取消、超时或没有结果都记失败。
+     *
+     * @param eventStore run 事件存储
+     * @param runId      本轮 run 编号
+     * @param sink       结构化结果
+     * @param signal     流结束信号
+     */
+    static void completeTrackedRun(AgentRunEventStore eventStore, String runId,
+                                   AtomicReference<StructuredInvokeVO> sink, SignalType signal) {
+        eventStore.complete(runId, signal == SignalType.ON_COMPLETE && sink != null && sink.get() != null
+                ? AgentRunStatus.DONE : AgentRunStatus.FAILED);
     }
 
     /**
