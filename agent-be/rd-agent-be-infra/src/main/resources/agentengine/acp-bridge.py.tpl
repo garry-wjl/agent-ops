@@ -12,6 +12,7 @@
   - 单会话单连接，不做多路复用；
   - session/new 与 session/load 阶段的通知一律丢弃（load 会重放历史）。
 """
+import hashlib
 import json
 import os
 import socket
@@ -27,7 +28,9 @@ MCP_FILE = ".agentops-mcp.json"
 PORT_FILE = ".agentops-acp.port"
 PID_FILE = ".agentops-acp.pid"
 TOKEN_FILE = ".agentops-acp.token"
+RUNNING_HASH_FILE = ".agentops-acp.running.sha"
 SESSION_FILE = ".agentops-acp-session"
+SESSION_MCP_FILE = ".agentops-acp-session.mcp"
 ENV_TURN_FILE = ".agentops-env.turn"
 LOG_FILE = ".agentops-acp.log"
 PROTOCOL_VERSION = 1
@@ -286,9 +289,12 @@ def read_json(path, default):
         return default
 
 
-def write_session(session_id):
+def write_session(session_id, session_mcp=None):
     with open(os.path.join(ROOT, SESSION_FILE), "w", encoding="utf-8") as handle:
         handle.write(session_id)
+    if session_mcp is not None:
+        with open(os.path.join(ROOT, SESSION_MCP_FILE), "w", encoding="utf-8") as output:
+            output.write(session_mcp)
 
 
 def read_session():
@@ -299,6 +305,31 @@ def read_session():
         return None
 
 
+def read_session_mcp():
+    """读取建立当前会话时的 MCP 指纹。
+
+    resume/load 不会补注册 mcpServers，重启后必须据此判断续接的会话
+    是否真的持有当前工具配置；缺失说明会话由旧版本建立，配置不可信。
+    """
+    try:
+        with open(os.path.join(ROOT, SESSION_MCP_FILE), encoding="utf-8") as handle:
+            return handle.read().strip() or None
+    except OSError:
+        return None
+
+
+def write_running_hash():
+    """记录当前脚本指纹；平台据此判断已运行的桥是否需要因升级重启。"""
+    try:
+        path = __file__ if os.path.isabs(__file__) else os.path.join(ROOT, __file__)
+        with open(path, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+        with open(os.path.join(ROOT, RUNNING_HASH_FILE), "w", encoding="utf-8") as output:
+            output.write(digest)
+    except Exception as exc:
+        log("写入脚本指纹失败: %s" % exc)
+
+
 def initialize(engine, form_enabled):
     caps = {"fs": {"readTextFile": False, "writeTextFile": False}}
     if form_enabled:
@@ -306,10 +337,14 @@ def initialize(engine, form_enabled):
     engine.request("initialize", {"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": caps})
 
 
-def open_session(engine):
-    """建立或续接会话；返回 (session_id, session_is_new)。"""
+def open_session(engine, force_new=False):
+    """建立或续接会话；返回 (session_id, session_is_new)。
+
+    force_new=True 跳过续接强制 session/new：ACP 的 resume/load 不会补注册
+    mcpServers，MCP 配置变化后只能重建会话才能让新工具可见。
+    """
     mcp = read_json(MCP_FILE, [])
-    existing = read_session()
+    existing = None if force_new else read_session()
     if existing:
         for method in ("session/resume", "session/load"):
             try:
@@ -321,12 +356,98 @@ def open_session(engine):
     session_id = ((response or {}).get("result") or {}).get("sessionId")
     if not session_id:
         raise RuntimeError("session/new 未返回 sessionId")
-    write_session(session_id)
+    write_session(session_id, mcp_fingerprint(mcp))
     return session_id, True
 
 
 def env_fingerprint(env):
     return "|".join("%s=%s" % (k, env[k]) for k in sorted(env))
+
+
+def read_mcp_optional():
+    """读取期望的 MCP 配置；缺失/损坏返回 None，调用方保持现有会话。"""
+    try:
+        with open(os.path.join(ROOT, MCP_FILE), encoding="utf-8") as handle:
+            return json.load(handle)
+    except Exception:
+        return None
+
+
+def mcp_fingerprint(servers):
+    """MCP 配置结构指纹。
+
+    headers 会随入站请求轮换，不参与比较；其余字段决定工具是否可见。
+    """
+    normalized = []
+    for server in servers or []:
+        if not isinstance(server, dict):
+            normalized.append(str(server))
+            continue
+        normalized.append({k: v for k, v in server.items() if k != "headers"})
+    normalized.sort(key=lambda item: json.dumps(item, sort_keys=True, ensure_ascii=False))
+    return json.dumps(normalized, sort_keys=True, ensure_ascii=False)
+
+
+def load_static_env():
+    return {k: str(v) for k, v in (read_json(ENGINE_FILE, {}).get("env") or {}).items()}
+
+
+def restart_engine(engine, state, static_env, fingerprint, mcp_fp):
+    """按最新启动环境与 MCP 配置重启引擎，返回本次是否新建会话。"""
+    if engine.process is not None and engine.process.poll() is None:
+        engine.stop()
+    merged = dict(os.environ)
+    merged.update(static_env)
+    engine.env = merged
+    engine.start()
+    initialize(engine, state.get("form_enabled", False))
+    force_new = mcp_fp is not None and mcp_fp != state.get("mcp_fingerprint")
+    engine.session_id, session_new = open_session(engine, force_new=force_new)
+    # 旧进程已回收，残留 prompt 与归属一并清掉
+    engine.prompt_pending = False
+    engine.pending_owner = None
+    state["env_fingerprint"] = fingerprint
+    state["env_keys"] = sorted(static_env)
+    state["mcp_fingerprint"] = read_session_mcp() or mcp_fp or "[]"
+    return session_new
+
+
+def reconcile_session(engine, state):
+    """状态查询/新一轮开始前对齐引擎配置，返回是否新建了会话。
+
+    预热会先用空 MCP 建会话；首轮工具落盘后必须在这里重建，否则
+    resume/load 不会补注册 mcpServers，FunctionCall 本地 MCP 永远不可见。
+    """
+    static_env = load_static_env()
+    fingerprint = env_fingerprint(static_env)
+    mcp = read_mcp_optional()
+    mcp_fp = mcp_fingerprint(mcp) if mcp is not None else None
+    env_changed = fingerprint != state.get("env_fingerprint")
+    mcp_changed = mcp_fp is not None and mcp_fp != state.get("mcp_fingerprint")
+    if not env_changed and not mcp_changed:
+        return False
+    log("引擎配置变化，重启对齐 env=%s mcp=%s" % (env_changed, mcp_changed))
+    with engine.lifecycle:
+        return restart_engine(engine, state, static_env, fingerprint, mcp_fp)
+
+
+def session_mcp_mismatch():
+    """启动时判断待续接会话的 MCP 配置是否与当前期望一致。
+
+    resume/load 不会补注册 mcpServers：旧版本建的会话没有指纹，按空 MCP
+    对待；只要当前期望注册了工具，就必须重建会话，否则热修重启后仍不可见。
+    """
+    if not read_session():
+        return False
+    current_mcp = read_mcp_optional()
+    current_fp = mcp_fingerprint(current_mcp) if current_mcp is not None else None
+    if current_fp is None:
+        return False
+    session_fp = read_session_mcp()
+    if session_fp is None:
+        # 旧版本不记录指纹：按空 MCP 对待，避免空配置时无谓重建
+        session_fp = mcp_fingerprint([])
+    return session_fp != current_fp
 
 
 def handle_client(conn, engine, token, state):
@@ -351,6 +472,13 @@ def handle_client(conn, engine, token, state):
     kind = request.get("type") or "turn"
 
     if kind == "state":
+        # 平台在每轮开始前查询状态：此时文件已落盘，可据 MCP 变化重建会话，
+        # 让 sessionNew 出现在历史回灌判断之前，避免新会话丢上下文。
+        try:
+            if not engine.forwarding and reconcile_session(engine, state):
+                state["session_new"] = True
+        except Exception as exc:
+            log("状态校准失败: %s" % exc)
         conn.sendall(("INFO\t" + json.dumps(
             {"sessionNew": bool(state.get("session_new")), "sessionId": engine.session_id},
             ensure_ascii=False) + "\n").encode("utf-8"))
@@ -399,24 +527,11 @@ def handle_client(conn, engine, token, state):
         if env:
             with open(os.path.join(ROOT, ENV_TURN_FILE), "w", encoding="utf-8") as handle:
                 json.dump(env, handle, ensure_ascii=False)
-        # 只有引擎启动描述里的环境变量变了才重启引擎
-        static_env = {k: str(v) for k, v in (read_json(ENGINE_FILE, {}).get("env") or {}).items()}
-        fingerprint = env_fingerprint(static_env)
-        if fingerprint != state.get("env_fingerprint"):
-            changed = sorted(set(static_env) ^ set(state.get("env_keys") or []))
-            if engine.process is not None and engine.process.poll() is None:
-                log("引擎启动环境变化，重启引擎 changed=%s" % ",".join(changed))
-                engine.stop()
-            merged = dict(os.environ)
-            merged.update(static_env)
-            engine.env = merged
-            engine.start()
-            initialize(engine, state.get("form_enabled", False))
-            engine.session_id, state["session_new"] = open_session(engine)
-            state["env_fingerprint"] = fingerprint
-            state["env_keys"] = sorted(static_env)
-            if state["session_new"]:
-                engine.write_client("INFO\t" + json.dumps({"sessionNew": True}, ensure_ascii=False))
+        # 启动环境或 MCP 配置变化时重启引擎；MCP 变化必须重建会话，
+        # 否则 resume/load 不会补注册 mcpServers，FunctionCall 工具永远不可见。
+        if reconcile_session(engine, state):
+            state["session_new"] = True
+            engine.write_client("INFO\t" + json.dumps({"sessionNew": True}, ensure_ascii=False))
 
         content = [{"type": "text", "text": request.get("prompt") or ""}]
         for image in request.get("images") or []:
@@ -434,8 +549,6 @@ def handle_client(conn, engine, token, state):
             if engine.prompt_pending:
                 log("上一轮 prompt 仍挂起，重启引擎回收")
                 state["session_new"] = engine.restart(state.get("form_enabled", False))
-                state["env_fingerprint"] = fingerprint
-                state["env_keys"] = sorted(static_env)
                 if state["session_new"]:
                     engine.write_client("INFO\t" + json.dumps({"sessionNew": True}, ensure_ascii=False))
             engine.turn_seq += 1
@@ -541,6 +654,9 @@ def main():
     token = uuid.uuid4().hex
     with open(os.path.join(ROOT, TOKEN_FILE), "w", encoding="utf-8") as handle:
         handle.write(token)
+    # 先写脚本指纹再写 pid：平台据二者判断桥是否过期，顺序反过来存在
+    # "pid 已存在但指纹尚未写出" 的窗口，会误杀刚启动的新桥。
+    write_running_hash()
     with open(os.path.join(ROOT, PID_FILE), "w", encoding="utf-8") as handle:
         handle.write(str(os.getpid()))
 
@@ -557,7 +673,13 @@ def main():
     engine.turn_heartbeat = max(5, int(config.get("heartbeatIntervalSeconds") or 10))
     engine.start()
     initialize(engine, form_enabled)
-    engine.session_id, state["session_new"] = open_session(engine)
+    # 续接会话不会补注册 mcpServers：若会话建立时的 MCP 指纹缺失或与当前
+    # 配置不符，必须重建会话，否则重启后 FunctionCall 工具仍然不可见。
+    force_new = session_mcp_mismatch()
+    if force_new:
+        log("会话 MCP 指纹不匹配，启动即重建会话")
+    engine.session_id, state["session_new"] = open_session(engine, force_new=force_new)
+    state["mcp_fingerprint"] = read_session_mcp() or "[]"
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

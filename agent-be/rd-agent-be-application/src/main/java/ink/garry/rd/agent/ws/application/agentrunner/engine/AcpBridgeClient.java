@@ -82,13 +82,26 @@ public class AcpBridgeClient {
     }
 
     /**
-     * 拉起桥进程。已在运行（pidfile 指向存活进程）则跳过，避免重复起进程抢端口。
+     * 拉起桥进程。已在运行且脚本指纹一致则跳过，避免重复起进程抢端口；
+     * 脚本已升级则淘汰旧进程重启，否则热修对已运行的沙箱永远不生效。
      */
     private void startBridge(String instanceId, String sessionNum, Map<String, String> env, String root) {
-        // flock + 锁内判重：预热与首问并发时只会有一个桥，且不会删掉已就绪桥的端口文件
-        String inner = "if [ -f " + AcpWorkspaceLayout.PID_FILE
-                + " ] && kill -0 \"$(cat " + AcpWorkspaceLayout.PID_FILE + ")\" 2>/dev/null; then exit 0; fi;"
-                + " rm -f " + AcpWorkspaceLayout.PORT_FILE + ";"
+        // flock + 锁内判重：预热与首问并发时只会有一个桥，且不会删掉已就绪桥的端口文件。
+        // 指纹取不到（缺少 sha256sum/python3）时退回"存活即复用"，不误杀健康进程。
+        String pid = "$(cat " + AcpWorkspaceLayout.PID_FILE + ")";
+        String inner = "running=$(cat " + AcpWorkspaceLayout.RUNNING_HASH_FILE + " 2>/dev/null);"
+                + "expected=$(sha256sum " + AcpWorkspaceLayout.BRIDGE_SCRIPT + " 2>/dev/null);"
+                + "expected=${expected%% *};"
+                + "if [ -z \"$expected\" ]; then expected=$(python3 -c \"import hashlib,sys;"
+                + "print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())\" "
+                + AcpWorkspaceLayout.BRIDGE_SCRIPT + " 2>/dev/null); fi;"
+                + "if [ -f " + AcpWorkspaceLayout.PID_FILE + " ] && kill -0 " + pid + " 2>/dev/null; then"
+                + " if [ -z \"$expected\" ] || [ \"$running\" = \"$expected\" ]; then exit 0; fi;"
+                + " fi;"
+                + "if [ -f " + AcpWorkspaceLayout.PID_FILE + " ] && kill -0 " + pid + " 2>/dev/null"
+                + " && grep -qaF " + AcpWorkspaceLayout.BRIDGE_SCRIPT
+                + " /proc/" + pid + "/cmdline 2>/dev/null; then kill " + pid + " 2>/dev/null || true; fi;"
+                + " rm -f " + AcpWorkspaceLayout.PORT_FILE + " " + AcpWorkspaceLayout.RUNNING_HASH_FILE + ";"
                 + " " + daemonize(AcpWorkspaceLayout.BRIDGE_SCRIPT);
         String command = "cd " + quote(root)
                 + " && flock -n " + LOCK_FILE + " -c " + quote(inner) + " || true";
