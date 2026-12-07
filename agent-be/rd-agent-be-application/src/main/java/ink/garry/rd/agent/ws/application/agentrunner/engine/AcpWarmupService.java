@@ -28,8 +28,6 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class AcpWarmupService {
 
-    private static final String MCP_FILE = ".agentops-mcp.json";
-
     private final AcpRunProperties properties;
     private final AcpBridgeClient bridgeClient;
     private final AcpScriptRepository scriptRepository;
@@ -69,7 +67,8 @@ public class AcpWarmupService {
             files.put(AcpWorkspaceLayout.TURN_SCRIPT, scriptRepository.turnScript());
             files.put(AcpWorkspaceLayout.ENGINE_FILE, engineConfig(profileConfig, snapshot, engineEnv));
             // 不写 prompt 文件：预热与首问并发时会把首问的 prompt 覆盖成空
-            files.put(MCP_FILE, "[]");
+            // 不写 MCP 文件：桥缺失时按空列表建会话，首问落盘真实工具后由桥按指纹重建；
+            // 预热写 "[]" 会覆盖首问已写入的 FunctionCall MCP，导致工具永久不可见。
             bridgeClient.pushWorkspace(instanceId, sessionNum, env, root, files);
             bridgeClient.ensureBridge(instanceId, sessionNum, env, root);
             log.info("[acp] 预热完成 sessionNum={} profile={} costMs={}",

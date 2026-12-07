@@ -1,32 +1,72 @@
 package ink.garry.rd.agent.ws.application.agentrunner.engine;
 
-import ink.garry.rd.agent.ws.domain.sandbox.valueobject.AcpWorkspaceLayout;
-import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxExecBridge;
-import ink.garry.rd.agent.ws.infra.common.client.sandbox.SandboxProperties;
-import java.util.LinkedHashMap;
-import java.util.Map;
-import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
-
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/**
- * ACP 工作区写入：文本直写，二进制按前缀解码后走 writeBinaryFile。
- */
+import ink.garry.rd.agent.ws.domain.sandbox.valueobject.AcpWorkspaceLayout;
+import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxCommandResult;
+import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxExecBridge;
+import ink.garry.rd.agent.ws.infra.common.client.sandbox.SandboxProperties;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+
 class AcpBridgeClientTest {
 
+    private OpenSandboxExecBridge execBridge;
+    private SandboxProperties sandboxProperties;
+    private AcpBridgeClient client;
+
+    @BeforeEach
+    void setUp() {
+        execBridge = mock(OpenSandboxExecBridge.class);
+        sandboxProperties = mock(SandboxProperties.class);
+        when(sandboxProperties.getTtlMinutes()).thenReturn(60L);
+        client = new AcpBridgeClient(execBridge, sandboxProperties, new AcpRunProperties());
+    }
+
     @Test
+    @DisplayName("拉起桥时校验脚本指纹，过期的运行进程被淘汰，热修对存量沙箱生效")
+    void startBridge_evictsStaleProcess() throws Exception {
+        when(execBridge.exec(anyString(), anyString(), anyMap(), anyLong(), anyString()))
+                .thenReturn(new OpenSandboxCommandResult(0, "", ""));
+
+        client.ensureBridge("inst-1", "SES1", Map.of(), "/workspace");
+
+        ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
+        verify(execBridge, atLeastOnce()).exec(eq("inst-1"), eq("SES1"), anyMap(), anyLong(),
+                captor.capture());
+        String command = captor.getAllValues().get(0);
+        assertThat(command)
+                .contains("flock -n .agentops-acp.lock")
+                .contains("cat .agentops-acp.running.sha")
+                .contains("sha256sum .agentops-acp-bridge.py")
+                .contains("expected=${expected%% *}")
+                .contains("grep -qaF .agentops-acp-bridge.py /proc/")
+                .contains("kill $(cat .agentops-acp.pid)")
+                .contains("rm -f .agentops-acp.port .agentops-acp.running.sha");
+    }
+
+    @Test
+    @DisplayName("工作区写入：文本直写，二进制按前缀解码后走 writeBinaryFile")
     void pushWorkspace_writesTextAndDecodesBinary() throws Exception {
-        OpenSandboxExecBridge execBridge = mock(OpenSandboxExecBridge.class);
-        SandboxProperties sandboxProperties = mock(SandboxProperties.class);
-        when(sandboxProperties.getTtlMinutes()).thenReturn(30L);
-        AcpBridgeClient client = new AcpBridgeClient(execBridge, sandboxProperties,
+        OpenSandboxExecBridge bridge = mock(OpenSandboxExecBridge.class);
+        SandboxProperties properties = mock(SandboxProperties.class);
+        when(properties.getTtlMinutes()).thenReturn(30L);
+        AcpBridgeClient client = new AcpBridgeClient(bridge, properties,
                 mock(AcpRunProperties.class));
 
         Map<String, String> files = new LinkedHashMap<>();
@@ -36,32 +76,33 @@ class AcpBridgeClientTest {
 
         client.pushWorkspace("ins", "ses", Map.of(), "/root", files);
 
-        verify(execBridge).writeTextFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
+        verify(bridge).writeTextFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
                 eq("/root/a.txt"), eq("hello"));
-        verify(execBridge, never()).writeTextFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
+        verify(bridge, never()).writeTextFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
                 eq("/root/.opencode/skill/SK1/assets/logo.png"), eq(""));
 
         ArgumentCaptor<byte[]> binary = ArgumentCaptor.forClass(byte[].class);
-        verify(execBridge).writeBinaryFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
+        verify(bridge).writeBinaryFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
                 eq("/root/.opencode/skill/SK1/assets/logo.png"), binary.capture());
         assertArrayEquals(new byte[] {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'},
                 binary.getValue());
     }
 
     @Test
+    @DisplayName("工作区写入：二进制前缀解码失败时回退为文本直写")
     void pushWorkspace_fallsBackToTextWhenBinaryInvalid() throws Exception {
-        OpenSandboxExecBridge execBridge = mock(OpenSandboxExecBridge.class);
-        SandboxProperties sandboxProperties = mock(SandboxProperties.class);
-        when(sandboxProperties.getTtlMinutes()).thenReturn(30L);
-        AcpBridgeClient client = new AcpBridgeClient(execBridge, sandboxProperties,
+        OpenSandboxExecBridge bridge = mock(OpenSandboxExecBridge.class);
+        SandboxProperties properties = mock(SandboxProperties.class);
+        when(properties.getTtlMinutes()).thenReturn(30L);
+        AcpBridgeClient client = new AcpBridgeClient(bridge, properties,
                 mock(AcpRunProperties.class));
 
         String invalid = AcpWorkspaceLayout.BINARY_CONTENT_PREFIX + "@@@";
         client.pushWorkspace("ins", "ses", Map.of(), "/root", Map.of("bad.bin", invalid));
 
-        verify(execBridge).writeTextFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
+        verify(bridge).writeTextFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
                 eq("/root/bad.bin"), eq(invalid));
-        verify(execBridge, never()).writeBinaryFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
-                eq("/root/bad.bin"), org.mockito.ArgumentMatchers.any(byte[].class));
+        verify(bridge, never()).writeBinaryFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
+                eq("/root/bad.bin"), any(byte[].class));
     }
 }

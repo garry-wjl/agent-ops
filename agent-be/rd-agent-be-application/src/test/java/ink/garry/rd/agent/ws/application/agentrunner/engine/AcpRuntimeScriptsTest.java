@@ -62,4 +62,51 @@ class AcpRuntimeScriptsTest {
         assertThat(script).contains("def restart(self, form_enabled):");
         assertThat(script).contains("engine.turn_seq == my_turn");
     }
+
+    @Test
+    @DisplayName("MCP 配置变化时强制 session/new，FunctionCall 本地 MCP 才能注册")
+    void bridgeScript_rebuildsSessionWhenMcpChanges() throws Exception {
+        Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");
+        Assumptions.assumeTrue(Files.exists(tpl), "脚本模板不在预期路径，跳过");
+        String script = Files.readString(tpl, StandardCharsets.UTF_8);
+
+        assertThat(script).contains("def open_session(engine, force_new=False):");
+        assertThat(script).contains("existing = None if force_new else read_session()");
+        assertThat(script).contains("def mcp_fingerprint(servers):");
+        assertThat(script).contains("def reconcile_session(engine, state):");
+        assertThat(script).contains("force_new=force_new");
+        assertThat(script).contains("if not engine.forwarding and reconcile_session(engine, state):");
+    }
+
+    @Test
+    @DisplayName("桥重启后据会话 MCP 指纹决定重建，避免续接的旧会话看不到 FunctionCall 工具")
+    void bridgeScript_persistsSessionMcpFingerprint() throws Exception {
+        Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");
+        Assumptions.assumeTrue(Files.exists(tpl), "脚本模板不在预期路径，跳过");
+        String script = Files.readString(tpl, StandardCharsets.UTF_8);
+
+        assertThat(script).contains("SESSION_MCP_FILE = \".agentops-acp-session.mcp\"");
+        assertThat(script).contains("def write_session(session_id, session_mcp=None):");
+        assertThat(script).contains("write_session(session_id, mcp_fingerprint(mcp))");
+        assertThat(script).contains("def read_session_mcp():");
+        assertThat(script).contains("def session_mcp_mismatch():");
+        assertThat(script).contains("force_new = session_mcp_mismatch()");
+        assertThat(script).contains("engine.session_id, state[\"session_new\"] = open_session(engine, force_new=force_new)");
+        assertThat(script).contains("state[\"mcp_fingerprint\"] = read_session_mcp() or \"[]\"");
+    }
+
+    @Test
+    @DisplayName("桥启动即写脚本指纹，平台据此淘汰旧桥让热修生效")
+    void bridgeScript_recordsRunningHash() throws Exception {
+        Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");
+        Assumptions.assumeTrue(Files.exists(tpl), "脚本模板不在预期路径，跳过");
+        String script = Files.readString(tpl, StandardCharsets.UTF_8);
+
+        assertThat(script).contains("RUNNING_HASH_FILE = \".agentops-acp.running.sha\"");
+        assertThat(script).contains("def write_running_hash():");
+        int hashIndex = script.indexOf("    write_running_hash()");
+        int pidIndex = script.indexOf("    with open(os.path.join(ROOT, PID_FILE), \"w\"");
+        assertThat(hashIndex).isGreaterThan(0);
+        assertThat(pidIndex).isGreaterThan(hashIndex);
+    }
 }

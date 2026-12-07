@@ -44,6 +44,8 @@ public final class AcpWorkspaceLayout {
     public static final String TURN_SCRIPT = ".agentops-acp-turn.py";
     /** 运行面：桥进程号，用于判断是否已在运行 */
     public static final String PID_FILE = ".agentops-acp.pid";
+    /** 运行面：运行中桥脚本的指纹，用于升级后淘汰旧桥 */
+    public static final String RUNNING_HASH_FILE = ".agentops-acp.running.sha";
     /** 运行面：桥监听端口号 */
     public static final String PORT_FILE = ".agentops-acp.port";
     /** 运行面：桥的一次性访问令牌 */
@@ -69,6 +71,7 @@ public final class AcpWorkspaceLayout {
         return BRIDGE_SCRIPT.equals(name)
                 || TURN_SCRIPT.equals(name)
                 || PID_FILE.equals(name)
+                || RUNNING_HASH_FILE.equals(name)
                 || PORT_FILE.equals(name)
                 || TOKEN_FILE.equals(name)
                 || SESSION_FILE.equals(name)
