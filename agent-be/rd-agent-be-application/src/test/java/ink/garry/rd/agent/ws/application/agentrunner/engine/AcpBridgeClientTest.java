@@ -1,18 +1,23 @@
 package ink.garry.rd.agent.ws.application.agentrunner.engine;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import ink.garry.rd.agent.ws.domain.sandbox.valueobject.AcpWorkspaceLayout;
 import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxCommandResult;
 import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxExecBridge;
 import ink.garry.rd.agent.ws.infra.common.client.sandbox.SandboxProperties;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -22,12 +27,13 @@ import org.mockito.ArgumentCaptor;
 class AcpBridgeClientTest {
 
     private OpenSandboxExecBridge execBridge;
+    private SandboxProperties sandboxProperties;
     private AcpBridgeClient client;
 
     @BeforeEach
     void setUp() {
         execBridge = mock(OpenSandboxExecBridge.class);
-        SandboxProperties sandboxProperties = mock(SandboxProperties.class);
+        sandboxProperties = mock(SandboxProperties.class);
         when(sandboxProperties.getTtlMinutes()).thenReturn(60L);
         client = new AcpBridgeClient(execBridge, sandboxProperties, new AcpRunProperties());
     }
@@ -52,5 +58,51 @@ class AcpBridgeClientTest {
                 .contains("grep -qaF .agentops-acp-bridge.py /proc/")
                 .contains("kill $(cat .agentops-acp.pid)")
                 .contains("rm -f .agentops-acp.port .agentops-acp.running.sha");
+    }
+
+    @Test
+    @DisplayName("工作区写入：文本直写，二进制按前缀解码后走 writeBinaryFile")
+    void pushWorkspace_writesTextAndDecodesBinary() throws Exception {
+        OpenSandboxExecBridge bridge = mock(OpenSandboxExecBridge.class);
+        SandboxProperties properties = mock(SandboxProperties.class);
+        when(properties.getTtlMinutes()).thenReturn(30L);
+        AcpBridgeClient client = new AcpBridgeClient(bridge, properties,
+                mock(AcpRunProperties.class));
+
+        Map<String, String> files = new LinkedHashMap<>();
+        files.put("a.txt", "hello");
+        files.put(".opencode/skill/SK1/assets/logo.png",
+                AcpWorkspaceLayout.BINARY_CONTENT_PREFIX + "iVBORw0KGgo=");
+
+        client.pushWorkspace("ins", "ses", Map.of(), "/root", files);
+
+        verify(bridge).writeTextFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
+                eq("/root/a.txt"), eq("hello"));
+        verify(bridge, never()).writeTextFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
+                eq("/root/.opencode/skill/SK1/assets/logo.png"), eq(""));
+
+        ArgumentCaptor<byte[]> binary = ArgumentCaptor.forClass(byte[].class);
+        verify(bridge).writeBinaryFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
+                eq("/root/.opencode/skill/SK1/assets/logo.png"), binary.capture());
+        assertArrayEquals(new byte[] {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'},
+                binary.getValue());
+    }
+
+    @Test
+    @DisplayName("工作区写入：二进制前缀解码失败时回退为文本直写")
+    void pushWorkspace_fallsBackToTextWhenBinaryInvalid() throws Exception {
+        OpenSandboxExecBridge bridge = mock(OpenSandboxExecBridge.class);
+        SandboxProperties properties = mock(SandboxProperties.class);
+        when(properties.getTtlMinutes()).thenReturn(30L);
+        AcpBridgeClient client = new AcpBridgeClient(bridge, properties,
+                mock(AcpRunProperties.class));
+
+        String invalid = AcpWorkspaceLayout.BINARY_CONTENT_PREFIX + "@@@";
+        client.pushWorkspace("ins", "ses", Map.of(), "/root", Map.of("bad.bin", invalid));
+
+        verify(bridge).writeTextFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
+                eq("/root/bad.bin"), eq(invalid));
+        verify(bridge, never()).writeBinaryFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
+                eq("/root/bad.bin"), any(byte[].class));
     }
 }

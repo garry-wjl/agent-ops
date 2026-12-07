@@ -22,6 +22,7 @@ import ink.garry.rd.agent.ws.client.agentrunner.UserInputRequiredEvent;
 import ink.garry.rd.agent.ws.client.common.BizCode;
 import ink.garry.rd.agent.ws.client.tool.dto.ToolDTO;
 import ink.garry.rd.agent.ws.domain.sandbox.gateway.SandboxContainerGateway;
+import ink.garry.rd.agent.ws.domain.sandbox.valueobject.AcpWorkspaceLayout;
 import ink.garry.rd.agent.ws.facade.exception.BusinessException;
 import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxCommandResult;
 import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxExecBridge;
@@ -82,7 +83,7 @@ public class OpenCodeAgentEngine {
     /** 会话工作区落盘互斥：prefetch / invoke 不得并发写 bundle。 */
     private static final String PREPARE_LOCK_KEY = "opencode:prepare-lock:";
     /** 打包脚本版本；改 turn/serve/warmup 脚本时递增，迫使重新落盘。 */
-    static final String WORKSPACE_SCRIPT_VERSION = "v15-native-structured-output";
+    static final String WORKSPACE_SCRIPT_VERSION = "v16-skill-resources";
     private static final long PREPARE_LOCK_WAIT_SECONDS = 60L;
     private static final long PREPARE_LOCK_LEASE_SECONDS = 180L;
     static final String BUNDLE_FILE = ".agentops-bundle.json";
@@ -102,6 +103,10 @@ public class OpenCodeAgentEngine {
     static final String ENGINE_META_KEY = "agentops.engine";
     static final String ENGINE_OPENCODE = "opencode";
     static final String FC_MCP_NAME = "agentops_fc";
+    /** OpenCode 项目级 Skill 目录（相对工作区根）。 */
+    static final String SKILL_DIR = ".opencode/skill/";
+    /** AgentScope 资源约定：二进制内容以该前缀承载 Base64 串。 */
+    private static final String AGENT_RESOURCE_BASE64_PREFIX = "base64:";
     /** 预热用短 prompt：单独 OpenCode session，不写进用户 `.agentops-oc-session`。 */
     static final String WARMUP_PROMPT = "ok";
     private static final int SERVE_PORT = 4096;
@@ -1031,7 +1036,7 @@ public class OpenCodeAgentEngine {
                     throw new BusinessException(BizCode.INVALID_PARAM.getCode(),
                             "Skill " + ref.getSkillNum() + "@" + ref.getVersionNum() + " 加载失败");
                 }
-                files.put(".opencode/skill/" + ref.getSkillNum() + "/SKILL.md", body);
+                putSkillFiles(files, ref.getSkillNum(), body, skill);
             }
             return files;
         }
@@ -1052,9 +1057,43 @@ public class OpenCodeAgentEngine {
                 throw new BusinessException(BizCode.INVALID_PARAM.getCode(),
                         "Skill " + skillNum + " 加载失败");
             }
-            files.put(".opencode/skill/" + skillNum + "/SKILL.md", body);
+            putSkillFiles(files, skillNum, body, skill);
         }
         return files;
+    }
+
+    /**
+     * 写入单个 Skill：SKILL.md 与其附件资源树（OpenCode 要求同目录下的相对路径文件可被引用）。
+     *
+     * @param files  工作区文件表
+     * @param skillNum Skill 编号（作为 OpenCode skill 目录名）
+     * @param body    SKILL.md 内容
+     * @param skill   已装载的 AgentSkill（可空）
+     */
+    private void putSkillFiles(Map<String, String> files, String skillNum, String body, AgentSkill skill) {
+        String base = SKILL_DIR + skillNum + "/";
+        files.put(base + "SKILL.md", body);
+        Map<String, String> resources = skill == null ? null : skill.getResources();
+        if (resources == null || resources.isEmpty()) {
+            return;
+        }
+        for (Map.Entry<String, String> entry : resources.entrySet()) {
+            String path = entry.getKey();
+            if (StrUtil.isBlank(path) || path.endsWith("/") || path.startsWith("/") || path.contains("..")) {
+                continue;
+            }
+            files.put(base + path, toWorkspaceValue(entry.getValue()));
+        }
+    }
+
+    /** 把 AgentScope 资源值转成工作区传输值：二进制加统一前缀，文本原样。 */
+    private static String toWorkspaceValue(String value) {
+        String content = StrUtil.nullToEmpty(value);
+        if (content.startsWith(AGENT_RESOURCE_BASE64_PREFIX)) {
+            return AcpWorkspaceLayout.BINARY_CONTENT_PREFIX
+                    + content.substring(AGENT_RESOURCE_BASE64_PREFIX.length());
+        }
+        return content;
     }
 
     /**
@@ -1346,8 +1385,9 @@ public class OpenCodeAgentEngine {
     /** 解包 bundle 的 Python 片段（供单测断言）。 */
     static String unpackBundlePython() {
         return """
-                import json, os
+                import base64, json, os
                 root = os.getcwd()
+                binary_prefix = chr(0) + "b64:"
                 with open(".agentops-bundle.json", encoding="utf-8") as f:
                     files = json.load(f)
                 for rel, content in files.items():
@@ -1355,8 +1395,12 @@ public class OpenCodeAgentEngine {
                     parent = os.path.dirname(path)
                     if parent:
                         os.makedirs(parent, exist_ok=True)
-                    with open(path, "w", encoding="utf-8") as out:
-                        out.write(content if content is not None else "")
+                    if isinstance(content, str) and content.startswith(binary_prefix):
+                        with open(path, "wb") as out:
+                            out.write(base64.b64decode(content[len(binary_prefix):]))
+                    else:
+                        with open(path, "w", encoding="utf-8") as out:
+                            out.write(content if content is not None else "")
                     if rel.endswith(".sh"):
                         os.chmod(path, 0o755)
                 os.remove(".agentops-bundle.json")

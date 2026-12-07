@@ -31,6 +31,13 @@ public final class AcpWorkspaceLayout {
     /** 配置面：Skill 落盘目录 */
     public static final String SKILLS_DIR = ".agentops-skills";
 
+    /**
+     * 工作区文件的二进制内容前缀：值为该前缀 + Base64 串，落盘时必须解码为原始字节。
+     * <p>
+     * 用 NUL 开头避免与普通文本内容冲突（文本文件不会以 NUL 开头）。
+     */
+    public static final String BINARY_CONTENT_PREFIX = "\u0000b64:";
+
     /** 运行面：桥守护脚本 */
     public static final String BRIDGE_SCRIPT = ".agentops-acp-bridge.py";
     /** 运行面：每轮客户端脚本 */
