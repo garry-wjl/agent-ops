@@ -7,6 +7,7 @@ import ink.garry.rd.agent.ws.application.tool.ToolQueryService;
 import ink.garry.rd.agent.ws.application.tool.factory.ToolRunnerFactory;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
 import ink.garry.rd.agent.ws.client.tool.dto.ToolDTO;
+import ink.garry.rd.agent.ws.domain.sandbox.valueobject.AcpWorkspaceLayout;
 import ink.garry.rd.agent.ws.domain.tool.valueobject.CreationMode;
 import ink.garry.rd.agent.ws.domain.tool.valueobject.ToolType;
 import ink.garry.rd.agent.ws.facade.exception.BusinessException;
@@ -18,6 +19,7 @@ import io.agentscope.core.tool.AgentTool;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -122,6 +124,35 @@ class OpenCodeConfigFillTest {
 
         assertEquals("# current", files.get(".opencode/skill/SK2/SKILL.md"));
         verify(skillRepo).getSkill("SK2");
+    }
+
+    @Test
+    void buildSkillFiles_injectsResourceTree() throws Exception {
+        AgentDTO.ConfigSnapshot snap = AgentDTO.ConfigSnapshot.builder()
+                .skillNums(List.of("SK3"))
+                .build();
+        Map<String, String> resources = new LinkedHashMap<>();
+        resources.put("references/guide.md", "# guide");
+        resources.put("assets/logo.png", "base64:iVBORw0KGgo=");
+        resources.put("../evil.md", "x");
+        when(skillRepo.getSkill("SK3")).thenReturn(AgentSkill.builder()
+                .name("SK3")
+                .description("d")
+                .skillContent("# root")
+                .resources(resources)
+                .build());
+
+        @SuppressWarnings("unchecked")
+        Map<String, String> files = (Map<String, String>) invokePrivate(
+                engine, "buildSkillFiles",
+                new Class<?>[]{AgentDTO.ConfigSnapshot.class, String.class},
+                snap, "WS1");
+
+        assertEquals("# root", files.get(".opencode/skill/SK3/SKILL.md"));
+        assertEquals("# guide", files.get(".opencode/skill/SK3/references/guide.md"));
+        assertEquals(AcpWorkspaceLayout.BINARY_CONTENT_PREFIX + "iVBORw0KGgo=",
+                files.get(".opencode/skill/SK3/assets/logo.png"));
+        assertFalse(files.containsKey(".opencode/skill/SK3/../evil.md"));
     }
 
     @Test

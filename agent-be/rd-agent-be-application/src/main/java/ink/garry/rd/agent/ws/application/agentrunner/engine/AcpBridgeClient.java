@@ -10,6 +10,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -49,14 +50,40 @@ public class AcpBridgeClient {
     public void pushWorkspace(String instanceId, String sessionNum, Map<String, String> env,
                               String root, Map<String, String> files) {
         files.forEach((path, content) -> {
+            String target = root + "/" + path;
             try {
-                execBridge.writeTextFile(instanceId, sessionNum, env,
-                        sandboxProperties.getTtlMinutes(), root + "/" + path, content == null ? "" : content);
+                byte[] binary = decodeBinary(content);
+                if (binary != null) {
+                    execBridge.writeBinaryFile(instanceId, sessionNum, env,
+                            sandboxProperties.getTtlMinutes(), target, binary);
+                } else {
+                    execBridge.writeTextFile(instanceId, sessionNum, env,
+                            sandboxProperties.getTtlMinutes(), target, content == null ? "" : content);
+                }
             } catch (Exception ex) {
                 throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
                         "工作区文件写入失败 " + path + ": " + ex.getMessage());
             }
         });
+    }
+
+    /**
+     * 解析二进制传输值（{@link AcpWorkspaceLayout#BINARY_CONTENT_PREFIX} + Base64）。
+     *
+     * @param content 传输值
+     * @return 原始字节；非二进制或 Base64 非法时返回 {@code null}（按文本落盘）
+     */
+    private static byte[] decodeBinary(String content) {
+        if (content == null || !content.startsWith(AcpWorkspaceLayout.BINARY_CONTENT_PREFIX)) {
+            return null;
+        }
+        String base64 = content.substring(AcpWorkspaceLayout.BINARY_CONTENT_PREFIX.length());
+        try {
+            return Base64.getDecoder().decode(base64);
+        } catch (IllegalArgumentException ex) {
+            log.warn("[acp] 工作区二进制内容 Base64 非法，按文本落盘: {}", ex.getMessage());
+            return null;
+        }
     }
 
     /**

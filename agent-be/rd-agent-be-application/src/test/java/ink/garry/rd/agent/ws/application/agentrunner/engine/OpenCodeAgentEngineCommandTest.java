@@ -80,7 +80,7 @@ class OpenCodeAgentEngineCommandTest {
 
     @Test
     void workspaceScriptVersion_bumpedForConfigFill() {
-        assertEquals("v15-native-structured-output", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
+        assertEquals("v16-skill-resources", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
     }
 
     @Test
@@ -137,6 +137,14 @@ class OpenCodeAgentEngineCommandTest {
         assertTrue(cmd.contains("python3 - <<'PY' && bash .agentops-serve.sh"));
         assertFalse(cmd.contains("PY\n &&"));
         assertTrue(OpenCodeAgentEngine.unpackBundlePython().contains("os.makedirs"));
+    }
+
+    @Test
+    void unpackBundlePython_decodesBinaryResources() {
+        String script = OpenCodeAgentEngine.unpackBundlePython();
+        assertTrue(script.contains("base64.b64decode"));
+        assertTrue(script.contains("b64:"));
+        assertTrue(script.contains("\"wb\""));
     }
 
     @Test

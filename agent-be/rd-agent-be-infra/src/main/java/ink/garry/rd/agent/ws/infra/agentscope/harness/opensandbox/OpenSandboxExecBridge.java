@@ -1,6 +1,8 @@
 package ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox;
 
+import java.util.Base64;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.Consumer;
 
 /**
@@ -87,4 +89,52 @@ public interface OpenSandboxExecBridge {
             String absolutePath,
             String utf8Content)
             throws Exception;
+
+    /**
+     * 向容器写入二进制文件（不存在则创建，存在则覆盖）。
+     * <p>
+     * 默认实现：先把 Base64 写入 {@code /tmp} 中间文件，再 exec {@code base64 -d} 解码到目标路径。
+     * provider 若有原生字节写入能力可覆写。
+     *
+     * @param instanceId   OpenSandbox 容器实例 id
+     * @param sessionNum   平台会话编号
+     * @param env          会话环境变量（可空）
+     * @param ttlMinutes   session 映射滑动 TTL（分钟）
+     * @param absolutePath 容器内绝对路径
+     * @param content      原始字节
+     * @throws Exception 写入失败时上抛
+     */
+    default void writeBinaryFile(
+            String instanceId,
+            String sessionNum,
+            Map<String, String> env,
+            long ttlMinutes,
+            String absolutePath,
+            byte[] content)
+            throws Exception {
+        if (content == null || content.length == 0) {
+            writeTextFile(instanceId, sessionNum, env, ttlMinutes, absolutePath, "");
+            return;
+        }
+        String tmp = "/tmp/agentops_bin_" + UUID.randomUUID().toString().replace("-", "") + ".b64";
+        writeTextFile(instanceId, sessionNum, env, ttlMinutes, tmp,
+                Base64.getEncoder().encodeToString(content));
+        StringBuilder cmd = new StringBuilder();
+        int slash = absolutePath.lastIndexOf('/');
+        if (slash > 0) {
+            cmd.append("mkdir -p ").append(shellQuote(absolutePath.substring(0, slash))).append(" && ");
+        }
+        cmd.append("base64 -d ").append(shellQuote(tmp))
+                .append(" > ").append(shellQuote(absolutePath))
+                .append(" ; rm -f ").append(shellQuote(tmp));
+        OpenSandboxCommandResult result = exec(instanceId, sessionNum, env, ttlMinutes, cmd.toString());
+        if (result.normalizedExitCode() != 0) {
+            throw new IllegalStateException("写二进制文件失败 " + absolutePath + ": " + result.safeStderr());
+        }
+    }
+
+    /** 单引号包裹 shell 参数，防止路径中的空格/特殊字符破坏命令。 */
+    private static String shellQuote(String value) {
+        return "'" + value.replace("'", "'\\''") + "'";
+    }
 }
