@@ -3,6 +3,7 @@ package ink.garry.rd.agent.ws.application.agentrunner.engine;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cn.hutool.core.util.StrUtil;
+import cn.hutool.crypto.digest.DigestUtil;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import ink.garry.rd.agent.ws.application.agent.StructuredOutputRules;
 import ink.garry.rd.agent.ws.application.agentrunner.AgentInvokeFrame;
@@ -83,14 +84,12 @@ public class OpenCodeAgentEngine {
     /** 会话工作区落盘互斥：prefetch / invoke 不得并发写 bundle。 */
     private static final String PREPARE_LOCK_KEY = "opencode:prepare-lock:";
     /** 打包脚本版本；改 turn/serve/warmup 脚本时递增，迫使重新落盘。 */
-    static final String WORKSPACE_SCRIPT_VERSION = "v16-skill-resources";
+    static final String WORKSPACE_SCRIPT_VERSION = "v17-secret-perms-runtime-refresh";
     private static final long PREPARE_LOCK_WAIT_SECONDS = 60L;
     private static final long PREPARE_LOCK_LEASE_SECONDS = 180L;
     static final String BUNDLE_FILE = ".agentops-bundle.json";
     /** 每轮写入的结构化输出 Schema；空内容表示本轮不要求结构化。 */
     static final String SCHEMA_FILE = ".agentops-schema.json";
-    /** 每轮都会变的文件：只含这些时走单文件写入，不重打包 bundle。 */
-    private static final Set<String> PER_TURN_FILES = Set.of(".agentops-prompt.txt", SCHEMA_FILE);
     /** OpenCode 读取的模型密钥文件，不出现在执行命令里。 */
     static final String MODEL_KEY_FILE = ".agentops-model-key";
     static final String SERVER_PASSWORD_FILE = ".agentops-server-password";
@@ -103,6 +102,14 @@ public class OpenCodeAgentEngine {
     static final String ENV_TURN_FILE = ".agentops-env.turn";
     static final String FC_TOOLS_FILE = ".agentops-fc-tools.json";
     static final String FC_MCP_SCRIPT = ".agentops-fc-mcp.py";
+    /** 含密钥 / 请求头映射值的文件：落盘与刷新后统一收敛为仅属主可读写。 */
+    static final Set<String> SECRET_FILES =
+            Set.of(ENV_FILE, ENV_TURN_FILE, MODEL_KEY_FILE, SERVER_PASSWORD_FILE);
+    /** 工作区文件内容指纹（按实例+会话），用于跳过内容未变的重复写入。 */
+    private static final String FILE_STATE_KEY = "opencode:files:";
+    /** 每轮都会变的文件：只含这些时走单文件写入，不重打包 bundle。 */
+    private static final Set<String> PER_TURN_FILES =
+            Set.of(".agentops-prompt.txt", SCHEMA_FILE, ENV_FILE, FC_TOOLS_FILE);
     static final String PROVIDER_ID = "agentops";
     /** 内部标记：标识 OpenCode 流式帧，供 SegmentAccumulator 按增量累积（不改变对外事件结构）。 */
     static final String ENGINE_META_KEY = "agentops.engine";
@@ -356,10 +363,13 @@ public class OpenCodeAgentEngine {
         StreamEmitState state = new StreamEmitState(agentName, thinkingOn);
         HitlStreamContext hitl = new HitlStreamContext(instanceId, sessionNum, runId, env, root, userInputOn);
         boolean[] finished = {false};
-        // 清旧日志与跑 turn 合并为一次远程调用，少一次 envd 往返
+        // 清旧日志与跑 turn 合并为一次远程调用，少一次 envd 往返；turn 结束即删本轮 env 文件
+        // （密钥/请求头映射不留在工作区），失败或中断也尽量清理
         String runTurn = "cd " + quoted
                 + " && rm -f .agentops-live.log .agentops-turn.err"
-                + " && PYTHONUNBUFFERED=1 python3 -u .agentops-turn.py";
+                + " && { chmod 600 .agentops-env .agentops-env.turn 2>/dev/null || true;"
+                + " PYTHONUNBUFFERED=1 python3 -u .agentops-turn.py; __rc=$?;"
+                + " rm -f .agentops-env.turn; exit $__rc; }";
         timing.phase("exec_streaming_start");
         execBridge.execStreaming(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(),
                 runTurn,
@@ -969,7 +979,12 @@ public class OpenCodeAgentEngine {
                                         AgentDTO.ConfigSnapshot snapshot, ModelCredential credential,
                                         String prompt, JsonNode schema, Map<String, String> env,
                                         TimingCtx timing) throws Exception {
-        String fingerprint = workspaceFingerprint(snapshot, credential);
+        // 会话 env 与 FC 工具清单每轮重算：请求头映射 / 工具绑定变化后重写文件，
+        // 由 serve 指纹判断是否重启，让内置 shell 与本地 MCP 及时看到新值
+        Map<String, String> inbound = toolBridgeService.loadInboundHeaders(sessionNum);
+        List<AgentTool> fcTools = toolBridgeService.buildBoundFunctionTools(snapshot, inbound, env);
+        // 工具「有无」会影响 opencode.json 是否挂本地 MCP，纳入静态指纹，避免空↔非空切换后配置不重建
+        String fingerprint = workspaceFingerprint(snapshot, credential, !fcTools.isEmpty());
         RBucket<String> prepared = redissonClient.getBucket(PREPARED_KEY + sessionNum);
         String marker = instanceId + "|" + fingerprint;
         // 锁内再读：并发方可能已落盘完成
@@ -977,25 +992,30 @@ public class OpenCodeAgentEngine {
         Map<String, String> files = new LinkedHashMap<>();
         files.put(".agentops-prompt.txt", prompt == null ? "" : prompt);
         files.put(SCHEMA_FILE, schema == null ? "" : schema.toString());
+        files.put(ENV_FILE, HeaderEnvInjector.renderEnvFile(env));
+        files.put(FC_TOOLS_FILE, fcToolsFileContent(fcTools));
         if (!reuseStatic) {
             files.putAll(buildStaticWorkspaceFiles(workspaceNum, snapshot, credential, sessionNum));
-            // 会话 env 落盘：serve 启动时 source，常驻进程及子进程可继承
-            String envFile = HeaderEnvInjector.renderEnvFile(env);
-            if (!envFile.isEmpty()) {
-                files.put(ENV_FILE, envFile);
-            }
         }
-        applyWorkspaceFiles(instanceId, sessionNum, env, root, files, !reuseStatic, timing);
+        boolean runtimeChanged = applyWorkspaceFiles(
+                instanceId, sessionNum, env, root, files, !reuseStatic, timing);
         if (!reuseStatic) {
             // 先建用户 OC session，再放 prepared 标记，首问可直接 oc_session_reused
             ensureUserOcSession(instanceId, sessionNum, env, root, credential.modelId(), timing);
             prepared.set(marker, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
             // 真配置落盘后：reload；若该实例该模型尚未池级预热，再补 dummy prompt
             maybeWarmProvider(instanceId, sessionNum, env, root, credential, timing);
+        } else if (runtimeChanged) {
+            if (agentEngineProperties.isRestartOnRuntimeChange()) {
+                ensureServeReady(instanceId, sessionNum, env, root, timing);
+            } else {
+                timing.phase("serve_refresh skipped restart_disabled");
+            }
         }
-        timing.phase("workspace_prepared reuseStatic=" + reuseStatic + " files=" + files.size());
-        log.info("[opencode] workspace prepared sessionNum={} instanceId={} reuseStatic={} files={}",
-                sessionNum, instanceId, reuseStatic, files.size());
+        timing.phase("workspace_prepared reuseStatic=" + reuseStatic + " files=" + files.size()
+                + " runtimeChanged=" + runtimeChanged);
+        log.info("[opencode] workspace prepared sessionNum={} instanceId={} reuseStatic={} files={} runtimeChanged={}",
+                sessionNum, instanceId, reuseStatic, files.size(), runtimeChanged);
     }
 
     /**
@@ -1012,14 +1032,11 @@ public class OpenCodeAgentEngine {
         files.put(".agentops-turn.py", turnScript());
         files.put(".agentops-serve.sh", serveScript());
         files.put(".agentops-warmup.py", warmupScript());
+        files.put(FC_MCP_SCRIPT, fcMcpScript());
         Map<String, String> inbound = toolBridgeService.loadInboundHeaders(sessionNum);
         files.putAll(buildSkillFiles(snapshot, workspaceNum));
+        // 工具清单是每轮文件（见 prepareWorkspaceLocked）；这里只决定是否把本地 MCP 写进 opencode.json
         List<AgentTool> fcTools = toolBridgeService.buildBoundFunctionTools(snapshot, inbound);
-        if (!fcTools.isEmpty()) {
-            files.put(FC_TOOLS_FILE, objectMapper.writerWithDefaultPrettyPrinter()
-                    .writeValueAsString(fcToolSchemas(fcTools)));
-            files.put(FC_MCP_SCRIPT, fcMcpScript());
-        }
         files.put("opencode.json", openCodeConfig(snapshot, credential, inbound, !fcTools.isEmpty()));
         return files;
     }
@@ -1108,29 +1125,34 @@ public class OpenCodeAgentEngine {
      * 写 bundle JSON，再一次 exec 解包并拉起 serve。
      *
      * @param startServe 是否在解包后执行 {@code .agentops-serve.sh}
+     * @return 当轮 env 或 FC 工具清单是否变化（需要 serve 重新读取工作区文件）
      */
-    private void applyWorkspaceFiles(String instanceId, String sessionNum, Map<String, String> env,
-                                     String root, Map<String, String> files, boolean startServe,
-                                     TimingCtx timing) throws Exception {
+    private boolean applyWorkspaceFiles(String instanceId, String sessionNum, Map<String, String> env,
+                                        String root, Map<String, String> files, boolean startServe,
+                                        TimingCtx timing) throws Exception {
         if (files == null || files.isEmpty()) {
-            return;
+            return false;
         }
-        // 仅每轮文件（prompt / schema）时走单文件写入，避免「写 bundle + unpack」两次往返
+        // 仅每轮文件（prompt / schema / env / fc-tools）时走单文件写入，避免「写 bundle + unpack」两次往返；
+        // 内容未变的文件跳过，减少无谓的远程写入
         if (files.keySet().stream().allMatch(PER_TURN_FILES::contains)) {
+            Map<String, String> changed = changedFiles(instanceId, sessionNum, files);
             long tw = System.currentTimeMillis();
-            for (Map.Entry<String, String> entry : files.entrySet()) {
+            for (Map.Entry<String, String> entry : changed.entrySet()) {
                 execBridge.writeTextFile(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(),
                         root + "/" + entry.getKey(), entry.getValue());
             }
-            timing.phase("prompt_write costMs=" + (System.currentTimeMillis() - tw)
-                    + " files=" + files.size());
-            // reuseStatic 路径：prefetch/首包已确认 SERVE_REUSED，跳过再 exec serve 探测
+            rememberFileState(instanceId, sessionNum, changed);
+            timing.phase("turn_files_write costMs=" + (System.currentTimeMillis() - tw)
+                    + " files=" + changed.size() + "/" + files.size());
+            boolean runtimeChanged = changed.containsKey(ENV_FILE) || changed.containsKey(FC_TOOLS_FILE);
+            // reuseStatic 路径：仅运行时文件变化时才探测/重启 serve，否则完全跳过
             if (startServe) {
                 ensureServeReady(instanceId, sessionNum, env, root, timing);
-            } else {
-                timing.phase("serve_ready skipped reuseStatic");
+            } else if (!runtimeChanged) {
+                timing.phase("serve_ready skipped unchanged");
             }
-            return;
+            return runtimeChanged;
         }
         String bundleJson = objectMapper.writeValueAsString(files);
         long tw = System.currentTimeMillis();
@@ -1151,9 +1173,75 @@ public class OpenCodeAgentEngine {
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
                     startServe ? ("OpenCode 服务未就绪: " + err) : ("工作区写入失败: " + err));
         }
+        rememberFileState(instanceId, sessionNum, files);
         if (!startServe) {
             ensureServeReady(instanceId, sessionNum, env, root, timing);
         }
+        return true;
+    }
+
+    /**
+     * 按内容 SHA-256 比较，筛出与上次落盘不一致的文件。
+     *
+     * @param files 待写文件
+     * @return 内容变化的文件（保持原顺序）
+     */
+    private Map<String, String> changedFiles(String instanceId, String sessionNum, Map<String, String> files) {
+        Map<String, String> state = loadFileState(instanceId, sessionNum);
+        Map<String, String> changed = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : files.entrySet()) {
+            String content = StrUtil.nullToEmpty(entry.getValue());
+            if (!contentHash(content).equals(state.get(entry.getKey()))) {
+                changed.put(entry.getKey(), content);
+            }
+        }
+        return changed;
+    }
+
+    /** 记录已落盘文件的内容指纹，供下一轮跳过未变内容。 */
+    private void rememberFileState(String instanceId, String sessionNum, Map<String, String> files) {
+        if (instanceId == null || files == null || files.isEmpty()) {
+            return;
+        }
+        try {
+            Map<String, String> state = loadFileState(instanceId, sessionNum);
+            files.forEach((name, content) -> state.put(name, contentHash(StrUtil.nullToEmpty(content))));
+            redissonClient.getBucket(fileStateKey(instanceId, sessionNum))
+                    .set(objectMapper.writeValueAsString(state),
+                            Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
+        } catch (Exception ex) {
+            log.warn("[opencode] remember file state failed sessionNum={} instanceId={}: {}",
+                    sessionNum, instanceId, ex.getMessage());
+        }
+    }
+
+    /** 读取已落盘文件指纹；无记录或解析失败时返回空表（等价于全部需要重写）。 */
+    private Map<String, String> loadFileState(String instanceId, String sessionNum) {
+        if (instanceId == null) {
+            return new LinkedHashMap<>();
+        }
+        try {
+            RBucket<String> bucket = redissonClient.getBucket(fileStateKey(instanceId, sessionNum));
+            String raw = bucket.get();
+            if (StrUtil.isBlank(raw)) {
+                return new LinkedHashMap<>();
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, String> map = objectMapper.readValue(raw, Map.class);
+            return map == null ? new LinkedHashMap<>() : new LinkedHashMap<>(map);
+        } catch (Exception ex) {
+            log.warn("[opencode] load file state failed sessionNum={} instanceId={}: {}",
+                    sessionNum, instanceId, ex.getMessage());
+            return new LinkedHashMap<>();
+        }
+    }
+
+    private static String fileStateKey(String instanceId, String sessionNum) {
+        return FILE_STATE_KEY + instanceId + ":" + sessionNum;
+    }
+
+    private static String contentHash(String content) {
+        return DigestUtil.sha256Hex(content);
     }
 
     /**
@@ -1166,6 +1254,7 @@ public class OpenCodeAgentEngine {
                                   Map<String, String> turnEnv, TimingCtx timing) throws Exception {
         long ts = System.currentTimeMillis();
         String json = objectMapper.writeValueAsString(turnEnv == null ? Map.of() : turnEnv);
+        // 本轮结束后该文件会被删除（避免密钥残留），故每轮必须重写，不能按内容指纹跳过
         execBridge.writeTextFile(instanceId, sessionNum, turnEnv, sandboxProperties.getTtlMinutes(),
                 root + "/" + ENV_TURN_FILE, json);
         if (timing != null) {
@@ -1178,7 +1267,8 @@ public class OpenCodeAgentEngine {
         long ts = System.currentTimeMillis();
         OpenSandboxCommandResult started = execBridge.exec(instanceId, sessionNum, env,
                 sandboxProperties.getTtlMinutes(),
-                "cd " + shellQuote(root) + " && bash .agentops-serve.sh");
+                "cd " + shellQuote(root)
+                        + " && { chmod 600 .agentops-env 2>/dev/null || true; } && bash .agentops-serve.sh");
         String out = started.stdout() == null ? "" : started.stdout().trim();
         timing.phase("serve_ready costMs=" + (System.currentTimeMillis() - ts)
                 + (out.isEmpty() ? "" : " out=" + compactServeOut(out)));
@@ -1413,6 +1503,7 @@ public class OpenCodeAgentEngine {
                 import base64, json, os
                 root = os.getcwd()
                 binary_prefix = chr(0) + "b64:"
+                secret_files = {".agentops-env", ".agentops-env.turn", ".agentops-model-key", ".agentops-server-password"}
                 with open(".agentops-bundle.json", encoding="utf-8") as f:
                     files = json.load(f)
                 for rel, content in files.items():
@@ -1426,7 +1517,9 @@ public class OpenCodeAgentEngine {
                     else:
                         with open(path, "w", encoding="utf-8") as out:
                             out.write(content if content is not None else "")
-                    if rel.endswith(".sh"):
+                    if rel in secret_files:
+                        os.chmod(path, 0o600)
+                    elif rel.endswith(".sh"):
                         os.chmod(path, 0o755)
                 os.remove(".agentops-bundle.json")
                 """;
@@ -1438,9 +1531,21 @@ public class OpenCodeAgentEngine {
      * @return 短指纹
      */
     static String workspaceFingerprint(AgentDTO.ConfigSnapshot snapshot, ModelCredential credential) {
+        return workspaceFingerprint(snapshot, credential, false);
+    }
+
+    /**
+     * 静态工作区指纹（含是否有 FC 工具）：配置 / 模型 / 脚本版本 / 工具存在性变化时重写静态资产。
+     *
+     * @param fcToolsPresent 当前是否绑定可执行的 FunctionCall 工具
+     * @return 短指纹
+     */
+    static String workspaceFingerprint(AgentDTO.ConfigSnapshot snapshot, ModelCredential credential,
+                                       boolean fcToolsPresent) {
         StringBuilder raw = new StringBuilder(WORKSPACE_SCRIPT_VERSION);
         raw.append('|').append(credential == null ? "" : nullToEmpty(credential.modelId()));
         raw.append('|').append(credential == null ? "" : nullToEmpty(credential.baseUrl()));
+        raw.append('|').append(fcToolsPresent);
         if (snapshot != null) {
             raw.append('|').append(snapshot.getSkillNums());
             raw.append('|').append(snapshot.getSkillRefs());
@@ -1562,6 +1667,19 @@ public class OpenCodeAgentEngine {
             schemas.add(one);
         }
         return schemas;
+    }
+
+    /**
+     * 生成 {@link #FC_TOOLS_FILE} 内容：无工具时为空串（本地 MCP 不暴露任何函数）。
+     *
+     * @param tools 已绑定的 FC 工具
+     * @return JSON 数组文本；空列表返回空串
+     */
+    String fcToolsFileContent(List<AgentTool> tools) throws Exception {
+        if (tools == null || tools.isEmpty()) {
+            return "";
+        }
+        return objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(fcToolSchemas(tools));
     }
 
     /** 沙箱内 local MCP：list_tools / call_tool → agent-be 工具桥。 */
@@ -1687,6 +1805,7 @@ public class OpenCodeAgentEngine {
                 # 会话 env：先落 shell 初始化，供 agent 派生的登录/交互 shell 继承
                 if [ -f .agentops-env ]; then
                   if mkdir -p /etc/profile.d 2>/dev/null && cp .agentops-env /etc/profile.d/agentops-env.sh 2>/dev/null; then
+                    chmod 600 /etc/profile.d/agentops-env.sh 2>/dev/null || true
                     ENVSH=/etc/profile.d/agentops-env.sh
                   else
                     ENVSH="$PWD/.agentops-env"
@@ -1696,7 +1815,8 @@ public class OpenCodeAgentEngine {
                     grep -q 'agentops-env' "$f" 2>/dev/null || { echo "" >> "$f"; echo "[ -f $ENVSH ] && . $ENVSH" >> "$f"; }
                   done
                 fi
-                fp=$( [ -f .agentops-env ] && sha256sum .agentops-env 2>/dev/null )
+                # 指纹覆盖 env / FC 工具清单 / OpenCode 配置：任一变化都要让常驻进程重新加载
+                fp=$( { cat .agentops-env .agentops-fc-tools.json opencode.json 2>/dev/null; } | sha256sum 2>/dev/null )
                 prev=$( [ -f .agentops-env.sha ] && cat .agentops-env.sha 2>/dev/null )
                 is_up() { curl -sf -m 1 -u "opencode:${pass}" http://127.0.0.1:4096/api/session?limit=1 >/dev/null 2>&1; }
                 if is_up; then

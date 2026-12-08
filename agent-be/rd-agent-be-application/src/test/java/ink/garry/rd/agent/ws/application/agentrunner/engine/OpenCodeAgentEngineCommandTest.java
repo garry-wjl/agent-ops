@@ -80,7 +80,25 @@ class OpenCodeAgentEngineCommandTest {
 
     @Test
     void workspaceScriptVersion_bumpedForConfigFill() {
-        assertEquals("v16-skill-resources", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
+        assertEquals("v17-secret-perms-runtime-refresh", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
+    }
+
+    @Test
+    void serveScript_restartsWhenRuntimeFilesChangeAndHardensEnvCopy() {
+        String s = OpenCodeAgentEngine.serveScript();
+        // 指纹覆盖 env / FC 工具清单 / OpenCode 配置，任一变化都触发重载
+        assertTrue(s.contains(".agentops-fc-tools.json"), s);
+        assertTrue(s.contains("opencode.json"), s);
+        assertTrue(s.contains("chmod 600 /etc/profile.d/agentops-env.sh"), s);
+    }
+
+    @Test
+    void unpackBundlePython_restrictsSecretFilePermissions() {
+        String script = OpenCodeAgentEngine.unpackBundlePython();
+        assertTrue(script.contains("secret_files"));
+        assertTrue(script.contains(".agentops-server-password"));
+        assertTrue(script.contains(".agentops-env.turn"));
+        assertTrue(script.contains("0o600"));
     }
 
     @Test
@@ -165,6 +183,13 @@ class OpenCodeAgentEngineCommandTest {
                         .modelId("m1")
                         .build(),
                 cred));
+        // FC 工具有无会改变 opencode.json 是否挂本地 MCP，必须进指纹
+        assertNotEquals(a, OpenCodeAgentEngine.workspaceFingerprint(
+                AgentDTO.ConfigSnapshot.builder()
+                        .skillNums(List.of("SK1"))
+                        .modelId("m1")
+                        .build(),
+                cred, true));
     }
 
     @Test

@@ -280,7 +280,9 @@ class OpenCodeConfigFillTest {
         Map<String, String> files = engine.buildStaticWorkspaceFiles("WS1", snap, cred, "SES-9");
 
         assertTrue(files.containsKey(OpenCodeAgentEngine.FC_MCP_SCRIPT));
-        assertTrue(files.get(OpenCodeAgentEngine.FC_TOOLS_FILE).contains("ping_api"));
+        // 工具清单已改为每轮文件，不再进静态 bundle
+        assertFalse(files.containsKey(OpenCodeAgentEngine.FC_TOOLS_FILE));
+        assertTrue(engine.fcToolsFileContent(List.of(fc)).contains("ping_api"));
         JsonNode mcp = objectMapper.readTree(files.get("opencode.json")).path("mcp")
                 .path(OpenCodeAgentEngine.FC_MCP_NAME);
         assertEquals("local", mcp.path("type").asText());

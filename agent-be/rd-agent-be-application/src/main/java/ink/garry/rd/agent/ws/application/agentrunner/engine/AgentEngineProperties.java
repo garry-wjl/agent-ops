@@ -28,4 +28,13 @@ public class AgentEngineProperties {
      * 长任务里的工具可能跑很久，默认 4 小时；仍受 run 最大时长约束。
      */
     private Duration toolTimeout = Duration.ofHours(4);
+
+    /**
+     * 当轮请求头映射的 env 或 FunctionCall 工具清单发生变化时，是否刷新沙箱内 {@code opencode serve}
+     * （触发进程重启），让内置 shell 工具与本地 MCP 立即看到新值。
+     * <p>
+     * 开启（默认）：env / 工具变化 → 重写工作区文件并重启 serve；关闭：只刷新文件与 shell 初始化，
+     * 不重启 serve（内置工具仍看不到新 env，但可避免重启带来的会话抖动）。
+     */
+    private boolean restartOnRuntimeChange = true;
 }

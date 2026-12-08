@@ -108,6 +108,8 @@ app:
     bridge-base-url: ${APP_AGENT_ENGINE_BRIDGE_BASE_URL:}
     # 沙箱回拨工具桥的最长等待；沙箱内 MCP 脚本读取同一值
     tool-timeout: ${APP_AGENT_ENGINE_TOOL_TIMEOUT:4h}
+    # 当轮请求头映射 env / FC 工具清单变化时是否重启沙箱内 opencode serve（让内置工具立即生效）
+    restart-on-runtime-change: ${APP_AGENT_ENGINE_RESTART_ON_RUNTIME_CHANGE:true}
     # ACP 引擎接入：默认关闭，关闭时全部流量走原有 HTTP 通道
     acp:
       enabled: ${ACP_ENABLED:false}
