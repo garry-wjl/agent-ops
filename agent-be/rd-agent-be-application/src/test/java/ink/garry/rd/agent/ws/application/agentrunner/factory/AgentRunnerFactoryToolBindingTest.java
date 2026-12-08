@@ -68,6 +68,7 @@ class AgentRunnerFactoryToolBindingTest {
                 "https://example.com",
                 ep,
                 mock(FunctionCallInvoker.class),
+                null,
                 null);
 
         List<AgentDTO.ConfigSnapshot.ToolRef> bindings = List.of(

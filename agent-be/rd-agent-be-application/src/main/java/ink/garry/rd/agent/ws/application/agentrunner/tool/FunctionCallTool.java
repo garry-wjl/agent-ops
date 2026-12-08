@@ -57,6 +57,9 @@ public class FunctionCallTool implements AgentTool {
     /** 入站请求透传头(在请求线程抓取后传入,随工具执行注入出站调用);可空。 */
     private final Map<String, String> inboundHeaders;
 
+    /** 本轮环境变量(请求头注入转换所得);用于解析端点 header / body 中的 {@code {env:NAME}} 占位;可空。 */
+    private final Map<String, String> env;
+
     /**
      * @param name           函数名(由 {@code ToolRunnerFactory} 规整,保证 LLM 兼容且工具内唯一)
      * @param description    函数描述(通常取端点描述)
@@ -65,6 +68,7 @@ public class FunctionCallTool implements AgentTool {
      * @param endpoint       绑定端点
      * @param invoker        infra HTTP 执行器
      * @param inboundHeaders 入站请求透传头(在请求线程抓取;可空)
+     * @param env            本轮环境变量,用于解析 {@code {env:NAME}} 占位;可空
      */
     public FunctionCallTool(String name,
                             String description,
@@ -72,7 +76,8 @@ public class FunctionCallTool implements AgentTool {
                             String baseUrl,
                             ApiEndpointDTO endpoint,
                             FunctionCallInvoker invoker,
-                            Map<String, String> inboundHeaders) {
+                            Map<String, String> inboundHeaders,
+                            Map<String, String> env) {
         this.name = name;
         this.description = description;
         this.parameters = parameters;
@@ -80,6 +85,7 @@ public class FunctionCallTool implements AgentTool {
         this.endpoint = endpoint;
         this.invoker = invoker;
         this.inboundHeaders = inboundHeaders;
+        this.env = env;
     }
 
     @Override
@@ -158,13 +164,14 @@ public class FunctionCallTool implements AgentTool {
         return query;
     }
 
-    /** 拼装请求头:取端点 header 字面默认值,空值省略。 */
+    /** 拼装请求头:取端点 header 字面默认值,解析 {@code {env:NAME}} 占位,空值省略。 */
     private Map<String, String> buildHeaders() {
         Map<String, String> headers = new LinkedHashMap<>();
         if (CollUtil.isNotEmpty(endpoint.getHeaders())) {
             for (ApiHeaderDTO header : endpoint.getHeaders()) {
-                if (StrUtil.isNotBlank(header.getDefaultValue())) {
-                    headers.put(header.getName(), header.getDefaultValue());
+                String value = EnvPlaceholderResolver.resolve(header.getDefaultValue(), env);
+                if (StrUtil.isNotBlank(value)) {
+                    headers.put(header.getName(), value);
                 }
             }
         }
@@ -173,7 +180,7 @@ public class FunctionCallTool implements AgentTool {
 
     /**
      * 拼装 JSON 请求体:仅当端点声明了 {@code requestBodySchema} 时读取 LLM 的 {@code body} 入参并序列化;
-     * 必填缺失则抛错;未声明 schema 则不发 body。
+     * 必填缺失则抛错;未声明 schema 则不发 body。序列化结果中的 {@code {env:NAME}} 占位按本轮环境变量解析。
      */
     private String buildBody(Map<String, Object> input) {
         if (CollUtil.isEmpty(endpoint.getRequestBodySchema())) {
@@ -187,9 +194,9 @@ public class FunctionCallTool implements AgentTool {
             return null;
         }
         if (body instanceof String s) {
-            return s;
+            return EnvPlaceholderResolver.resolveJson(s, env);
         }
-        return JSON.toJSONString(body);
+        return EnvPlaceholderResolver.resolveJson(JSON.toJSONString(body), env);
     }
 
     /** 解析单个参数取值:LLM 实参优先,缺失回退默认值,均无返回 null。 */

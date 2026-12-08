@@ -363,7 +363,7 @@ public class AgentRunnerFactory {
                         }
                     } else {
                         // FunctionCall（含 MCP API 打包-EXISTING_API，内部委托来源 FC 工具）：一端点一可执行工具
-                        for (AgentTool tool : toolRunnerFactory.buildTools(toolDTO, inboundHeaders)) {
+                        for (AgentTool tool : toolRunnerFactory.buildTools(toolDTO, inboundHeaders, env)) {
                             if (!wholeGroup && !matchesFcBinding(tool, toolDTO, bindings)) {
                                 continue;
                             }

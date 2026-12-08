@@ -108,7 +108,7 @@ class OpenCodeToolBridgeServiceTest {
                 .num("TOOL1")
                 .type(ToolType.FUNCTION_CALL.name())
                 .build());
-        when(toolRunnerFactory.buildTools(any(ToolDTO.class), anyMap())).thenReturn(List.of());
+        when(toolRunnerFactory.buildTools(any(ToolDTO.class), anyMap(), anyMap())).thenReturn(List.of());
 
         BusinessException ex = assertThrows(BusinessException.class,
                 () -> service.execute("SES", "r1", "missing_fn", Map.of("a", 1)));
@@ -142,11 +142,11 @@ class OpenCodeToolBridgeServiceTest {
         when(tool.callAsync(any(ToolCallParam.class)))
                 .thenReturn(Mono.just(ToolResultBlock.of(
                         io.agentscope.core.message.TextBlock.builder().text("pong").build())));
-        when(toolRunnerFactory.buildTools(any(ToolDTO.class), anyMap())).thenReturn(List.of(tool));
+        when(toolRunnerFactory.buildTools(any(ToolDTO.class), anyMap(), anyMap())).thenReturn(List.of(tool));
 
         String content = service.execute("SES", "run-1", "ping_api", Map.of("q", "1"));
         assertEquals("pong", content);
-        verify(toolRunnerFactory).buildTools(any(ToolDTO.class), anyMap());
+        verify(toolRunnerFactory).buildTools(any(ToolDTO.class), anyMap(), anyMap());
         verify(tool).callAsync(any(ToolCallParam.class));
     }
 
@@ -165,7 +165,7 @@ class OpenCodeToolBridgeServiceTest {
         when(tool.getName()).thenReturn("ping_api");
         when(tool.getDescription()).thenReturn("ping");
         when(tool.getParameters()).thenReturn(Map.of("type", "object"));
-        when(toolRunnerFactory.buildTools(any(ToolDTO.class), anyMap())).thenReturn(List.of(tool));
+        when(toolRunnerFactory.buildTools(any(ToolDTO.class), anyMap(), anyMap())).thenReturn(List.of(tool));
 
         String json = service.fcToolsJson(snap, Map.of());
 
@@ -183,7 +183,7 @@ class OpenCodeToolBridgeServiceTest {
                 .num("TOOL1")
                 .type(ToolType.FUNCTION_CALL.name())
                 .build());
-        when(toolRunnerFactory.buildTools(any(ToolDTO.class), anyMap())).thenReturn(List.of());
+        when(toolRunnerFactory.buildTools(any(ToolDTO.class), anyMap(), anyMap())).thenReturn(List.of());
 
         assertTrue(service.fcToolsJson(snap, Map.of()).isEmpty());
     }
