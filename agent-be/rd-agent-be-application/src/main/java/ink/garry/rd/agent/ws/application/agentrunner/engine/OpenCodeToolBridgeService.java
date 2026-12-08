@@ -4,6 +4,7 @@ import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
 import com.alibaba.fastjson2.JSON;
 import ink.garry.rd.agent.ws.application.agent.AgentQueryService;
+import ink.garry.rd.agent.ws.application.agentrunner.sandbox.HeaderEnvInjector;
 import ink.garry.rd.agent.ws.application.tool.ToolQueryService;
 import ink.garry.rd.agent.ws.application.tool.factory.ToolRunnerFactory;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
@@ -89,7 +90,9 @@ public class OpenCodeToolBridgeService {
             throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "非 ACP 会话");
         }
         Map<String, String> inbound = loadInboundHeaders(sessionNum);
-        List<AgentTool> tools = buildBoundFunctionTools(agent.getConfigSnapshot(), inbound);
+        // 与沙箱进程使用同一份 header→env 映射，供端点 header / body 中的 {env:NAME} 占位解析
+        Map<String, String> env = HeaderEnvInjector.resolve(agent.getConfigSnapshot(), inbound);
+        List<AgentTool> tools = buildBoundFunctionTools(agent.getConfigSnapshot(), inbound, env);
         AgentTool matched = tools.stream()
                 .filter(t -> toolName.equals(t.getName()))
                 .findFirst()
@@ -138,6 +141,20 @@ public class OpenCodeToolBridgeService {
      */
     public List<AgentTool> buildBoundFunctionTools(AgentDTO.ConfigSnapshot snapshot,
                                                    Map<String, String> inboundHeaders) {
+        return buildBoundFunctionTools(snapshot, inboundHeaders, Map.of());
+    }
+
+    /**
+     * 解析快照上可暴露给 OpenCode 的 FC 工具列表（含 EXISTING_API），并把当轮 env 绑定到工具实例。
+     *
+     * @param snapshot       配置快照
+     * @param inboundHeaders 入站头
+     * @param env            当轮 header→env（供 {@code {env:NAME}} 占位解析；可空）
+     * @return FC 工具列表
+     */
+    public List<AgentTool> buildBoundFunctionTools(AgentDTO.ConfigSnapshot snapshot,
+                                                   Map<String, String> inboundHeaders,
+                                                   Map<String, String> env) {
         List<AgentTool> out = new ArrayList<>();
         for (AgentDTO.ConfigSnapshot.ToolRef ref : resolveToolRefs(snapshot)) {
             ToolDTO tool = toolQueryService.findByNum(ref.getToolNum());
@@ -148,7 +165,7 @@ public class OpenCodeToolBridgeService {
             if (isRemoteMcp(tool)) {
                 continue;
             }
-            List<AgentTool> built = toolRunnerFactory.buildTools(tool, inboundHeaders);
+            List<AgentTool> built = toolRunnerFactory.buildTools(tool, inboundHeaders, env);
             if (CollUtil.isEmpty(built)) {
                 continue;
             }

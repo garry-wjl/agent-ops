@@ -160,6 +160,20 @@ public class ToolRunnerFactory {
      * @throws BusinessException EXISTING_API 形态的来源 FC 工具不存在时
      */
     public List<AgentTool> buildTools(ToolDTO tool, Map<String, String> inboundHeaders) {
+        return buildTools(tool, inboundHeaders, Collections.emptyMap());
+    }
+
+    /**
+     * 按工具编码构建一组可执行工具，并在执行时用当轮 env 解析端点 header / body 中的 {@code {env:NAME}}。
+     *
+     * @param tool           工具 DTO
+     * @param inboundHeaders 入站请求透传头（可空）
+     * @param env            当轮环境变量（请求头注入转换所得；可空）
+     * @return 该工具各端点对应的可执行工具列表；不支持的形态返回空列表
+     */
+    public List<AgentTool> buildTools(ToolDTO tool, Map<String, String> inboundHeaders,
+                                      Map<String, String> env) {
+        Map<String, String> safeEnv = env == null ? Collections.emptyMap() : env;
         // MCP API 打包-已有 API：引用一个 FC 工具、动态跟随其端点 → 委托按来源 FC 工具构建
         if (ToolType.MCP.name().equals(tool.getType())
                 && PackageMode.EXISTING_API.name().equals(tool.getPackageMode())) {
@@ -167,7 +181,7 @@ public class ToolRunnerFactory {
                 log.warn("MCP API 打包工具 {} 缺少来源 FC 工具编号(sourceFcToolNum)，已跳过", tool.getNum());
                 return Collections.emptyList();
             }
-            return buildTools(toolQueryService.findByNum(tool.getSourceFcToolNum()), inboundHeaders);
+            return buildTools(toolQueryService.findByNum(tool.getSourceFcToolNum()), inboundHeaders, safeEnv);
         }
 
         if (!ToolType.FUNCTION_CALL.name().equals(tool.getType())) {
@@ -215,7 +229,8 @@ public class ToolRunnerFactory {
                     baseUrl,
                     endpoint,
                     functionCallInvoker,
-                    inboundHeaders));
+                    inboundHeaders,
+                    safeEnv));
         }
         return tools;
     }

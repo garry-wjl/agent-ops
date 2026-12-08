@@ -546,8 +546,13 @@ def handle_client(conn, engine, token, state):
         # （否则每轮 env 都不同，桥会重启引擎并丢掉会话）
         env = request.get("env") or {}
         if env:
-            with open(os.path.join(ROOT, ENV_TURN_FILE), "w", encoding="utf-8") as handle:
+            env_turn_path = os.path.join(ROOT, ENV_TURN_FILE)
+            with open(env_turn_path, "w", encoding="utf-8") as handle:
                 json.dump(env, handle, ensure_ascii=False)
+            try:
+                os.chmod(env_turn_path, 0o600)
+            except OSError:
+                pass
         # 启动环境或 MCP 配置变化时重启引擎；MCP 变化必须重建会话，
         # 否则 resume/load 不会补注册 mcpServers，FunctionCall 工具永远不可见。
         if reconcile_session(engine, state):
@@ -644,6 +649,11 @@ def handle_client(conn, engine, token, state):
         engine.client = None
         engine.forwarding = False
         engine.last_activity = time.time()
+        # 本轮 env 含密钥 / 请求头映射：轮次结束即清理，避免残留在工作区
+        try:
+            os.remove(os.path.join(ROOT, ENV_TURN_FILE))
+        except OSError:
+            pass
         with engine.lifecycle:
             if (engine.turn_seq == my_turn and engine.prompt_pending
                     and engine.pending_owner == prompt_id):

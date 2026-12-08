@@ -61,6 +61,7 @@ class FunctionCallToolLiveHttpbinIT {
                 "https://httpbin.org",
                 endpoint,
                 new FunctionCallInvoker(),
+                null,
                 null);
 
         ToolCallParam param = ToolCallParam.builder()
