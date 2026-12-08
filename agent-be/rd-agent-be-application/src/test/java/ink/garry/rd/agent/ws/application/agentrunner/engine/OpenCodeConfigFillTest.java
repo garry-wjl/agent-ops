@@ -262,6 +262,7 @@ class OpenCodeConfigFillTest {
                 "SES-1", snap, env);
 
         assertEquals("secret", env.get("TENANT_TOKEN"));
+        assertEquals("SES-1", env.get("AGENTOPS_SESSION_NUM"));
         assertEquals("https://be.example.com", env.get("AGENTOPS_BRIDGE_BASE_URL"));
         assertEquals("tok", env.get("AGENTOPS_BRIDGE_TOKEN"));
     }

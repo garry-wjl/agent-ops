@@ -124,6 +124,8 @@ class OpenCodeAgentEngineCommandTest {
         assertTrue(script.contains("/api/v1/internal/agent-engine/tool"));
         assertTrue(script.contains("X-Agent-Engine-Token"));
         assertTrue(script.contains("AGENTOPS_BRIDGE_BASE_URL"));
+        assertTrue(script.contains(".agentops-env.turn"));
+        assertTrue(script.contains("load_env()"));
         assertTrue(script.contains("tools/list"));
         assertTrue(script.contains("tools/call"));
     }

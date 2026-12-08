@@ -96,6 +96,11 @@ public class OpenCodeAgentEngine {
     static final String SERVER_PASSWORD_FILE = ".agentops-server-password";
     /** 会话级环境变量文件：serve 启动时 source，使常驻进程及其子进程继承。 */
     static final String ENV_FILE = ".agentops-env";
+    /**
+     * 每轮环境变量文件（JSON）：与 ACP 通道同名同格式，供本地 FC MCP 在每次 tools/call 时读取，
+     * 从而拿到本轮注入的会话号 / 桥参数 / 请求头映射 env，而不是依赖 serve 启动时的静态环境。
+     */
+    static final String ENV_TURN_FILE = ".agentops-env.turn";
     static final String FC_TOOLS_FILE = ".agentops-fc-tools.json";
     static final String FC_MCP_SCRIPT = ".agentops-fc-mcp.py";
     static final String PROVIDER_ID = "agentops";
@@ -309,6 +314,9 @@ public class OpenCodeAgentEngine {
                 turnEnv.put("AGENTOPS_RUN_ID", runId);
             }
             putBridgeEnv(turnEnv);
+            // 每轮 env 落盘：本地 FC MCP 每次 tools/call 读取，保证 FunctionCall 拿到本轮会话号/桥参数/
+            // 请求头映射 env；不重启 serve，避免长会话因 env 变化中断
+            writeTurnEnvFile(instanceId, sessionNum, root, turnEnv, timing);
             String agentName = agent.getName() != null ? agent.getName()
                     : (snapshot.getName() != null ? snapshot.getName() : null);
             turn = readEventStream(instanceId, sessionNum, runId, turnEnv, root, agentName, thinkingOn,
@@ -1148,6 +1156,23 @@ public class OpenCodeAgentEngine {
         }
     }
 
+    /**
+     * 把本轮 env 以 JSON 落盘为 {@link #ENV_TURN_FILE}，供本地 FC MCP 每次调用时读取。
+     * <p>
+     * 与 ACP 通道的 {@code .agentops-env.turn} 同格式（扁平 JSON）。不写进 serve 进程环境，
+     * 避免请求头变化触发的 serve 重启；工具桥按调用粒度读取即可拿到最新值。
+     */
+    private void writeTurnEnvFile(String instanceId, String sessionNum, String root,
+                                  Map<String, String> turnEnv, TimingCtx timing) throws Exception {
+        long ts = System.currentTimeMillis();
+        String json = objectMapper.writeValueAsString(turnEnv == null ? Map.of() : turnEnv);
+        execBridge.writeTextFile(instanceId, sessionNum, turnEnv, sandboxProperties.getTtlMinutes(),
+                root + "/" + ENV_TURN_FILE, json);
+        if (timing != null) {
+            timing.phase("turn_env_write costMs=" + (System.currentTimeMillis() - ts));
+        }
+    }
+
     private void ensureServeReady(String instanceId, String sessionNum, Map<String, String> env, String root,
                                   TimingCtx timing) throws Exception {
         long ts = System.currentTimeMillis();
@@ -1501,6 +1526,11 @@ public class OpenCodeAgentEngine {
     }
 
     private void mergeRuntimeEnv(String sessionNum, AgentDTO.ConfigSnapshot snapshot, Map<String, String> env) {
+        // 会话号属于跨轮稳定项：同时进入沙箱创建环境 / .agentops-env / 每轮 exec，
+        // 保证本地 FC MCP 子进程与 shell 工具都能拿到
+        if (StrUtil.isNotBlank(sessionNum)) {
+            env.put("AGENTOPS_SESSION_NUM", sessionNum);
+        }
         Map<String, String> inbound = toolBridgeService.loadInboundHeaders(sessionNum);
         Map<String, String> fromHeaders = HeaderEnvInjector.resolve(snapshot, inbound);
         if (fromHeaders != null && !fromHeaders.isEmpty()) {
@@ -1539,22 +1569,37 @@ public class OpenCodeAgentEngine {
         return """
                 import json, os, sys, urllib.request
 
+                env_turn_file = ".agentops-env.turn"
                 tools_path = os.path.join(os.getcwd(), ".agentops-fc-tools.json")
                 tools = json.load(open(tools_path, encoding="utf-8")) if os.path.exists(tools_path) else []
-                base = (os.environ.get("AGENTOPS_BRIDGE_BASE_URL") or "").rstrip("/")
-                token = os.environ.get("AGENTOPS_BRIDGE_TOKEN") or ""
-                session_num = os.environ.get("AGENTOPS_SESSION_NUM") or ""
-                run_id = os.environ.get("AGENTOPS_RUN_ID") or ""
-                try:
-                    tool_timeout = int(os.environ.get("AGENTOPS_TOOL_TIMEOUT_SECONDS") or 120)
-                except ValueError:
-                    tool_timeout = 120
+
+                def load_env():
+                    # 每轮 env 由平台落盘：优先覆盖进程环境，保证 tools/call 拿到最新会话号/桥参数/请求头映射
+                    env = dict(os.environ)
+                    try:
+                        with open(os.path.join(os.getcwd(), env_turn_file), encoding="utf-8") as handle:
+                            overlay = json.load(handle)
+                        if isinstance(overlay, dict):
+                            for key, value in overlay.items():
+                                env[str(key)] = "" if value is None else str(value)
+                    except Exception:
+                        pass
+                    return env
 
                 def reply(msg):
                     sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\\n")
                     sys.stdout.flush()
 
                 def call_bridge(name, arguments):
+                    env = load_env()
+                    base = (env.get("AGENTOPS_BRIDGE_BASE_URL") or "").rstrip("/")
+                    token = env.get("AGENTOPS_BRIDGE_TOKEN") or ""
+                    session_num = env.get("AGENTOPS_SESSION_NUM") or ""
+                    run_id = env.get("AGENTOPS_RUN_ID") or ""
+                    try:
+                        tool_timeout = int(env.get("AGENTOPS_TOOL_TIMEOUT_SECONDS") or 120)
+                    except ValueError:
+                        tool_timeout = 120
                     if not base or not token:
                         raise RuntimeError("AGENTOPS_BRIDGE_BASE_URL/TOKEN missing")
                     body = json.dumps({
