@@ -84,7 +84,7 @@ public class OpenCodeAgentEngine {
     /** 会话工作区落盘互斥：prefetch / invoke 不得并发写 bundle。 */
     private static final String PREPARE_LOCK_KEY = "opencode:prepare-lock:";
     /** 打包脚本版本；改 turn/serve/warmup 脚本时递增，迫使重新落盘。 */
-    static final String WORKSPACE_SCRIPT_VERSION = "v17-secret-perms-runtime-refresh";
+    static final String WORKSPACE_SCRIPT_VERSION = "v18-mcp-servers-layout";
     private static final long PREPARE_LOCK_WAIT_SECONDS = 60L;
     private static final long PREPARE_LOCK_LEASE_SECONDS = 180L;
     static final String BUNDLE_FILE = ".agentops-bundle.json";
@@ -1567,6 +1567,9 @@ public class OpenCodeAgentEngine {
 
     /**
      * 组装 opencode.json：模型 + 远程 MCP 直连 + 可选 local FC MCP。
+     * <p>
+     * 服务写在 {@code mcp.servers} 下。本地 {@code command} 是可执行文件及其参数组成的数组。
+     * {@code codemode: false} 让业务函数以 {@code agentops_fc_<原名>} 直接出现。
      */
     String openCodeConfig(AgentDTO.ConfigSnapshot snapshot, ModelCredential credential,
                           Map<String, String> inboundHeaders, boolean includeFcMcp) throws Exception {
@@ -1594,6 +1597,7 @@ public class OpenCodeAgentEngine {
         providers.set(PROVIDER_ID, provider);
         root.set("providers", providers);
         ObjectNode mcp = objectMapper.createObjectNode();
+        ObjectNode servers = objectMapper.createObjectNode();
         for (AgentDTO.ConfigSnapshot.ToolRef ref : OpenCodeToolBridgeService.resolveToolRefs(snapshot)) {
             ToolDTO tool = toolQueryService.findByNum(ref.getToolNum());
             if (tool == null) {
@@ -1611,20 +1615,25 @@ public class OpenCodeAgentEngine {
             }
             ObjectNode one = objectMapper.createObjectNode();
             one.put("type", "remote");
+            one.put("codemode", false);
             one.put("url", endpoint.url());
             if (endpoint.headers() != null && !endpoint.headers().isEmpty()) {
                 ObjectNode headers = objectMapper.createObjectNode();
                 endpoint.headers().forEach(headers::put);
                 one.set("headers", headers);
             }
-            mcp.set(ref.getToolNum(), one);
+            servers.set(ref.getToolNum(), one);
         }
         if (includeFcMcp) {
             ObjectNode local = objectMapper.createObjectNode();
             local.put("type", "local");
-            local.put("command", "python3");
-            local.putArray("args").add(FC_MCP_SCRIPT);
-            mcp.set(FC_MCP_NAME, local);
+            // 关掉 Code Mode，业务函数按 agentops_fc_<原名> 直接暴露给模型。
+            local.put("codemode", false);
+            local.putArray("command").add("python3").add(FC_MCP_SCRIPT);
+            servers.set(FC_MCP_NAME, local);
+        }
+        if (!servers.isEmpty()) {
+            mcp.set("servers", servers);
         }
         root.set("mcp", mcp);
         return objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(root);

@@ -80,7 +80,7 @@ class OpenCodeAgentEngineCommandTest {
 
     @Test
     void workspaceScriptVersion_bumpedForConfigFill() {
-        assertEquals("v17-secret-perms-runtime-refresh", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
+        assertEquals("v18-mcp-servers-layout", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
     }
 
     @Test

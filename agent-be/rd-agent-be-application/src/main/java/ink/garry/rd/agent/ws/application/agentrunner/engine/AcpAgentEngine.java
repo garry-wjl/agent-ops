@@ -488,6 +488,11 @@ public class AcpAgentEngine {
      * 平台工具 → ACP mcpServers。
      * <p>
      * 远程 MCP 直连；FunctionCall 工具由本地 stdio MCP 脚本承载（与 HTTP 通道同一份脚本）。
+     * OpenCode 读 {@code opencode.json} 的 {@code mcp.servers}，本地项 {@code command} 为数组且
+     * {@code codemode} 为 false。ACP 的 {@code session/new} 另有一套结构：{@code command} 必须是字符串，
+     * {@code args} 必须是字符串数组。当前 OpenCode 还要求 {@code env} 为 {@code {name,value}} 数组，
+     * 缺了会丢弃该项。丢弃后不会用运行时注册覆盖 {@code opencode.json}，直接工具名才保留得住。
+     * 因此本地项保持 command 字符串加 args，不补 env，也不把 command 写成数组。
      *
      * @param includeFc 是否存在可用的本地 FunctionCall 工具
      */
