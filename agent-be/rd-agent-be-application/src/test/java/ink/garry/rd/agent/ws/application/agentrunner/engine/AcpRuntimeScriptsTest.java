@@ -126,4 +126,31 @@ class AcpRuntimeScriptsTest {
         assertThat(hashIndex).isGreaterThan(0);
         assertThat(pidIndex).isGreaterThan(hashIndex);
     }
+
+    @Test
+    @DisplayName("桥轮次 finally 同时删除 turn JSON 与 turn.sh，避免密钥残留")
+    void bridgeScript_deletesTurnShInFinally() throws Exception {
+        Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");
+        Assumptions.assumeTrue(Files.exists(tpl), "脚本模板不在预期路径，跳过");
+        String script = Files.readString(tpl, StandardCharsets.UTF_8);
+
+        assertThat(script).contains("ENV_TURN_SH_FILE = \".agentops-env.turn.sh\"");
+        assertThat(script).contains("for name in (ENV_TURN_FILE, ENV_TURN_SH_FILE):");
+    }
+
+    @Test
+    @DisplayName("包装脚本用 $0 定位、块状 set -a source turn.sh、无参非零、exec 透传")
+    void execWrapperScript_sourcesTurnEnvAndExecs() throws Exception {
+        Path tpl = ENGINE_DIR.resolve("acp-exec.sh.tpl");
+        Assumptions.assumeTrue(Files.exists(tpl), "脚本模板不在预期路径，跳过");
+        String script = Files.readString(tpl, StandardCharsets.UTF_8);
+
+        assertThat(script).contains("dirname \"$0\"");
+        assertThat(script).contains("if [ -f ./.agentops-env.turn.sh ]; then");
+        assertThat(script).contains("set -a");
+        assertThat(script).contains(". ./.agentops-env.turn.sh");
+        assertThat(script).contains("set +a");
+        assertThat(script).contains("exec \"$@\"");
+        assertThat(script).contains("exit 1");
+    }
 }

@@ -34,6 +34,7 @@ OPENCODE_CONFIG_FILE = "opencode.json"
 SESSION_FILE = ".agentops-acp-session"
 SESSION_MCP_FILE = ".agentops-acp-session.mcp"
 ENV_TURN_FILE = ".agentops-env.turn"
+ENV_TURN_SH_FILE = ".agentops-env.turn.sh"
 LOG_FILE = ".agentops-acp.log"
 PROTOCOL_VERSION = 1
 
@@ -664,10 +665,11 @@ def handle_client(conn, engine, token, state):
         engine.forwarding = False
         engine.last_activity = time.time()
         # 本轮 env 含密钥 / 请求头映射：轮次结束即清理，避免残留在工作区
-        try:
-            os.remove(os.path.join(ROOT, ENV_TURN_FILE))
-        except OSError:
-            pass
+        for name in (ENV_TURN_FILE, ENV_TURN_SH_FILE):
+            try:
+                os.remove(os.path.join(ROOT, name))
+            except OSError:
+                pass
         with engine.lifecycle:
             if (engine.turn_seq == my_turn and engine.prompt_pending
                     and engine.pending_owner == prompt_id):

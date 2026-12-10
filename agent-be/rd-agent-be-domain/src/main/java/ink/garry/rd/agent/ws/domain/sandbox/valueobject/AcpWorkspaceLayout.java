@@ -28,6 +28,18 @@ public final class AcpWorkspaceLayout {
     public static final String ENV_FILE = ".agentops-env";
     /** 配置面：本轮环境变量（runId、modelId 等每轮变化的值） */
     public static final String ENV_TURN_FILE = ".agentops-env.turn";
+    /**
+     * 配置面：本轮环境变量的 shell 可 source 形态（含密钥映射，轮末须清理）。
+     * <p>
+     * 与 {@link #ENV_TURN_FILE} 同源；供 {@link #EXEC_WRAPPER} 在脚本执行前注入进程环境。
+     */
+    public static final String ENV_TURN_SH_FILE = ".agentops-env.turn.sh";
+    /**
+     * 运行面：统一脚本包装入口（无密钥，可跨轮保留）。
+     * <p>
+     * 约定调用：{@code bash .agentops-exec.sh <cmd...>}，不依赖可执行位。
+     */
+    public static final String EXEC_WRAPPER = ".agentops-exec.sh";
     /** 配置面：Skill 落盘目录 */
     public static final String SKILLS_DIR = ".agentops-skills";
     /**

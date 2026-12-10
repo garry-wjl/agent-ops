@@ -80,6 +80,18 @@ class HeaderEnvInjectorTest {
         assertEquals("", HeaderEnvInjector.renderEnvFile(null));
     }
 
+    @Test
+    void renderEnvFile_escapesNewlineChineseAndEmptyString() {
+        Map<String, String> env = new java.util.LinkedHashMap<>();
+        env.put("NEWLINE", "a\nb");
+        env.put("CN", "中文令牌");
+        env.put("EMPTY", "");
+        String content = HeaderEnvInjector.renderEnvFile(env);
+        assertEquals(
+                "export NEWLINE='a\nb'\nexport CN='中文令牌'\nexport EMPTY=''\n",
+                content);
+    }
+
     private static AgentDTO.ConfigSnapshot.HeaderEnvMapping mapping(String header, String env) {
         return AgentDTO.ConfigSnapshot.HeaderEnvMapping.builder()
                 .headerName(header)

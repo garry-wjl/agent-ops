@@ -105,4 +105,38 @@ class AcpBridgeClientTest {
         verify(bridge, never()).writeBinaryFile(eq("ins"), eq("ses"), anyMap(), eq(30L),
                 eq("/root/bad.bin"), any(byte[].class));
     }
+
+    @Test
+    @DisplayName("runTurn 在启动轮次脚本前 chmod 600 turn JSON 与 turn.sh")
+    void runTurn_chmodsTurnEnvFiles() throws Exception {
+        org.mockito.Mockito.doAnswer(invocation -> {
+            java.util.function.Consumer<String> onChunk = invocation.getArgument(5);
+            onChunk.accept("END\t{}\n");
+            return null;
+        }).when(execBridge).execStreaming(anyString(), anyString(), anyMap(), anyLong(), anyString(), any());
+
+        client.runTurn("inst-1", "SES1", Map.of(), "/workspace", line -> {
+        });
+
+        ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
+        verify(execBridge).execStreaming(eq("inst-1"), eq("SES1"), anyMap(), anyLong(),
+                captor.capture(), any());
+        assertThat(captor.getValue())
+                .contains("chmod 600 .agentops-env.turn .agentops-env.turn.sh")
+                .contains("python3 -u .agentops-acp-turn.py");
+    }
+
+    @Test
+    @DisplayName("异常路径清理同时删除 turn JSON 与 turn.sh")
+    void cleanupTurnEnvFiles_removesBothArtifacts() throws Exception {
+        when(execBridge.exec(anyString(), anyString(), anyMap(), anyLong(), anyString()))
+                .thenReturn(new OpenSandboxCommandResult(0, "", ""));
+
+        client.cleanupTurnEnvFiles("inst-1", "SES1", Map.of(), "/workspace");
+
+        ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
+        verify(execBridge).exec(eq("inst-1"), eq("SES1"), anyMap(), anyLong(), captor.capture());
+        assertThat(captor.getValue())
+                .contains("rm -f .agentops-env.turn .agentops-env.turn.sh");
+    }
 }

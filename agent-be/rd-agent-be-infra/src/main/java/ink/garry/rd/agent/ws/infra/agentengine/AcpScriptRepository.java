@@ -18,6 +18,7 @@ public class AcpScriptRepository {
 
     private static final String BRIDGE = "agentengine/acp-bridge.py.tpl";
     private static final String TURN = "agentengine/acp-turn.py.tpl";
+    private static final String EXEC_WRAPPER = "agentengine/acp-exec.sh.tpl";
 
     /**
      * @return 桥守护脚本
@@ -31,6 +32,15 @@ public class AcpScriptRepository {
      */
     public String turnScript() {
         return read(TURN);
+    }
+
+    /**
+     * 统一脚本包装入口（无密钥，ACP / Native 共用）。
+     *
+     * @return {@code bash .agentops-exec.sh} 包装脚本内容
+     */
+    public String execWrapperScript() {
+        return read(EXEC_WRAPPER);
     }
 
     private String read(String resource) {

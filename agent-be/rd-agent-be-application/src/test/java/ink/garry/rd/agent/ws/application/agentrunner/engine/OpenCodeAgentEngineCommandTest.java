@@ -82,7 +82,7 @@ class OpenCodeAgentEngineCommandTest {
 
     @Test
     void workspaceScriptVersion_bumpedForConfigFill() {
-        assertEquals("v19-reload-before-session", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
+        assertEquals("v20-exec-wrapper", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
     }
 
     @Test

@@ -158,9 +158,12 @@ public class SessionCommandService {
             return;
         }
         final String wsNum = workspaceNum;
-        if (channel == ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel.NATIVE_HTTP) {
-            // 请求线程抓取入站头，供异步 prefetch / 工具桥 / headerEnv 使用
+        if (channel == ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel.NATIVE_HTTP
+                || channel == ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel.ACP) {
+            // 请求线程抓取入站头：Native 供 prefetch/工具桥；ACP 作防御性预写，每轮 run 仍覆盖
             openCodeAgentEngine.rememberInboundHeaders(sessionNum, agent.getConfigSnapshot());
+        }
+        if (channel == ink.garry.rd.agent.ws.application.agentrunner.engine.EngineRunChannel.NATIVE_HTTP) {
             // 同步打 prefetching 标，避免 afterCommit 前立刻 invoke 误判 idle 抢跑
             openCodeAgentEngine.markPrefetching(sessionNum);
         }
