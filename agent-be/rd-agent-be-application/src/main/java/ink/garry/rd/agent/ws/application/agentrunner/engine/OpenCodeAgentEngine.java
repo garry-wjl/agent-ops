@@ -84,7 +84,7 @@ public class OpenCodeAgentEngine {
     /** 会话工作区落盘互斥：prefetch / invoke 不得并发写 bundle。 */
     private static final String PREPARE_LOCK_KEY = "opencode:prepare-lock:";
     /** 打包脚本版本；改 turn/serve/warmup 脚本时递增，迫使重新落盘。 */
-    static final String WORKSPACE_SCRIPT_VERSION = "v18-mcp-servers-layout";
+    static final String WORKSPACE_SCRIPT_VERSION = "v19-reload-before-session";
     private static final long PREPARE_LOCK_WAIT_SECONDS = 60L;
     private static final long PREPARE_LOCK_LEASE_SECONDS = 180L;
     static final String BUNDLE_FILE = ".agentops-bundle.json";
@@ -997,25 +997,33 @@ public class OpenCodeAgentEngine {
         if (!reuseStatic) {
             files.putAll(buildStaticWorkspaceFiles(workspaceNum, snapshot, credential, sessionNum));
         }
-        boolean runtimeChanged = applyWorkspaceFiles(
+        WorkspaceWrite written = applyWorkspaceFiles(
                 instanceId, sessionNum, env, root, files, !reuseStatic, timing);
+        // PID1 不能重启：serve 只留下 pending 指纹，reload 成功后才改名为已生效
+        boolean configReloaded = acceptPid1Reload(instanceId, sessionNum, env, root, written.serveOut, timing);
         if (!reuseStatic) {
-            // 先建用户 OC session，再放 prepared 标记，首问可直接 oc_session_reused
+            if (!configReloaded) {
+                configReloaded = reloadOpenCodeLocation(instanceId, sessionNum, env, root, timing);
+            }
+            if (!configReloaded) {
+                throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "OpenCode 配置未重新加载");
+            }
+            // 进程先读到新 opencode.json，再建用户 session，避免预建会话停在旧工具列表
             ensureUserOcSession(instanceId, sessionNum, env, root, credential.modelId(), timing);
             prepared.set(marker, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
-            // 真配置落盘后：reload；若该实例该模型尚未池级预热，再补 dummy prompt
-            maybeWarmProvider(instanceId, sessionNum, env, root, credential, timing);
-        } else if (runtimeChanged) {
+            maybeWarmProvider(instanceId, sessionNum, env, root, credential, timing, configReloaded);
+        } else if (written.runtimeChanged) {
             if (agentEngineProperties.isRestartOnRuntimeChange()) {
-                ensureServeReady(instanceId, sessionNum, env, root, timing);
+                String serveOut = ensureServeReady(instanceId, sessionNum, env, root, timing);
+                acceptPid1Reload(instanceId, sessionNum, env, root, serveOut, timing);
             } else {
                 timing.phase("serve_refresh skipped restart_disabled");
             }
         }
         timing.phase("workspace_prepared reuseStatic=" + reuseStatic + " files=" + files.size()
-                + " runtimeChanged=" + runtimeChanged);
+                + " runtimeChanged=" + written.runtimeChanged);
         log.info("[opencode] workspace prepared sessionNum={} instanceId={} reuseStatic={} files={} runtimeChanged={}",
-                sessionNum, instanceId, reuseStatic, files.size(), runtimeChanged);
+                sessionNum, instanceId, reuseStatic, files.size(), written.runtimeChanged);
     }
 
     /**
@@ -1125,13 +1133,13 @@ public class OpenCodeAgentEngine {
      * 写 bundle JSON，再一次 exec 解包并拉起 serve。
      *
      * @param startServe 是否在解包后执行 {@code .agentops-serve.sh}
-     * @return 当轮 env 或 FC 工具清单是否变化（需要 serve 重新读取工作区文件）
+     * @return 运行时文件是否变化，以及本调用内 serve 脚本的标准输出
      */
-    private boolean applyWorkspaceFiles(String instanceId, String sessionNum, Map<String, String> env,
+    private WorkspaceWrite applyWorkspaceFiles(String instanceId, String sessionNum, Map<String, String> env,
                                         String root, Map<String, String> files, boolean startServe,
                                         TimingCtx timing) throws Exception {
         if (files == null || files.isEmpty()) {
-            return false;
+            return new WorkspaceWrite(false, "");
         }
         // 仅每轮文件（prompt / schema / env / fc-tools）时走单文件写入，避免「写 bundle + unpack」两次往返；
         // 内容未变的文件跳过，减少无谓的远程写入
@@ -1147,12 +1155,13 @@ public class OpenCodeAgentEngine {
                     + " files=" + changed.size() + "/" + files.size());
             boolean runtimeChanged = changed.containsKey(ENV_FILE) || changed.containsKey(FC_TOOLS_FILE);
             // reuseStatic 路径：仅运行时文件变化时才探测/重启 serve，否则完全跳过
+            String serveOut = "";
             if (startServe) {
-                ensureServeReady(instanceId, sessionNum, env, root, timing);
+                serveOut = ensureServeReady(instanceId, sessionNum, env, root, timing);
             } else if (!runtimeChanged) {
                 timing.phase("serve_ready skipped unchanged");
             }
-            return runtimeChanged;
+            return new WorkspaceWrite(runtimeChanged, serveOut);
         }
         String bundleJson = objectMapper.writeValueAsString(files);
         long tw = System.currentTimeMillis();
@@ -1175,9 +1184,42 @@ public class OpenCodeAgentEngine {
         }
         rememberFileState(instanceId, sessionNum, files);
         if (!startServe) {
-            ensureServeReady(instanceId, sessionNum, env, root, timing);
+            serveOut = ensureServeReady(instanceId, sessionNum, env, root, timing);
         }
+        return new WorkspaceWrite(true, serveOut);
+    }
+
+    /**
+     * PID1 的 serve 不能杀掉。脚本打印 {@code SERVE_NEED_RELOAD} 时必须 reload 成功，
+     * 再把 pending 指纹改成已生效；失败则本轮准备失败，下一轮指纹仍对不上，会再试。
+     *
+     * @return 本调用是否已经成功 reload
+     */
+    private boolean acceptPid1Reload(String instanceId, String sessionNum, Map<String, String> env,
+                                     String root, String serveOut, TimingCtx timing) throws Exception {
+        if (serveOut == null || !serveOut.contains("SERVE_NEED_RELOAD")) {
+            return false;
+        }
+        if (!reloadOpenCodeLocation(instanceId, sessionNum, env, root, timing)) {
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "OpenCode 配置未重新加载");
+        }
+        commitServeFingerprint(instanceId, sessionNum, env, root, timing);
         return true;
+    }
+
+    /** reload 成功后把 serve 脚本写下的 pending 指纹改名为已生效。 */
+    private void commitServeFingerprint(String instanceId, String sessionNum, Map<String, String> env,
+                                        String root, TimingCtx timing) throws Exception {
+        long ts = System.currentTimeMillis();
+        OpenSandboxCommandResult committed = execBridge.exec(instanceId, sessionNum, env,
+                sandboxProperties.getTtlMinutes(),
+                "cd " + shellQuote(root) + " && mv -f .agentops-env.sha.pending .agentops-env.sha");
+        timing.phase("serve_fp_commit costMs=" + (System.currentTimeMillis() - ts)
+                + " exit=" + committed.exitCode());
+        if (committed.exitCode() == null || committed.exitCode() != 0) {
+            String err = committed.stderr() == null ? "" : committed.stderr();
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "OpenCode 配置指纹未提交: " + err);
+        }
     }
 
     /**
@@ -1262,7 +1304,8 @@ public class OpenCodeAgentEngine {
         }
     }
 
-    private void ensureServeReady(String instanceId, String sessionNum, Map<String, String> env, String root,
+    /** @return serve 脚本标准输出，供识别 {@code SERVE_NEED_RELOAD} */
+    private String ensureServeReady(String instanceId, String sessionNum, Map<String, String> env, String root,
                                   TimingCtx timing) throws Exception {
         long ts = System.currentTimeMillis();
         OpenSandboxCommandResult started = execBridge.exec(instanceId, sessionNum, env,
@@ -1276,6 +1319,7 @@ public class OpenCodeAgentEngine {
             String err = started.stderr() == null ? "" : started.stderr();
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "OpenCode 服务未就绪: " + err);
         }
+        return out;
     }
 
     /**
@@ -1336,27 +1380,32 @@ public class OpenCodeAgentEngine {
     /**
      * 真配置写入后：{@code /api/location/reload} + 按需 dummy {@code /prompt}。
      * <p>
-     * 池级已按该模型预热的实例：跳过 reload 与 dummy，避免打掉进程内 provider 热状态；
-     * Skill/MCP 文件已落盘，OpenCode 按会话读工作区。失败只记日志，不阻断首问。
+     * 静态配置刚重写时，调用方应先 reload。{@code configReloaded} 为假时这里补一次，
+     * 已预热实例只跳过 dummy，不再跳过 reload。reload 失败只记日志；PID1 由
+     * {@link #acceptPid1Reload} 单独阻断。
      */
     private void maybeWarmProvider(String instanceId, String sessionNum, Map<String, String> env,
-                                   String root, ModelCredential credential, TimingCtx timing) {
+                                   String root, ModelCredential credential, TimingCtx timing,
+                                   boolean configReloaded) {
         String modelId = credential == null ? "" : credential.modelId();
         RBucket<String> warmed = redissonClient.getBucket(WARMED_KEY + sessionNum);
         RBucket<String> invoking = redissonClient.getBucket(INVOKING_KEY + sessionNum);
 
+        if (!configReloaded) {
+            reloadOpenCodeLocation(instanceId, sessionNum, env, root, timing);
+        }
         String existing = warmed.get();
-        if (instanceId != null && instanceId.equals(existing)) {
-            timing.phase("provider_warmup skipped already=" + instanceId);
+        boolean instanceWarmed = instanceId != null && instanceId.equals(existing);
+        boolean poolWarmed = poolWarmupService.isInstanceWarmed(instanceId, credential);
+        if (instanceWarmed || poolWarmed) {
+            if (poolWarmed) {
+                warmed.set(instanceId, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
+            }
+            timing.phase(instanceWarmed
+                    ? "provider_warmup skipped dummy already=" + instanceId
+                    : "provider_warmup skipped dummy pool_warmed model=" + modelId);
             return;
         }
-        if (poolWarmupService.isInstanceWarmed(instanceId, credential)) {
-            warmed.set(instanceId, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
-            timing.phase("provider_warmup skipped pool_warmed model=" + modelId);
-            return;
-        }
-        // 冷实例：reload 载入本会话 opencode.json，再视情况 dummy
-        reloadOpenCodeLocation(instanceId, sessionNum, env, root, timing);
         if (invoking.get() != null) {
             timing.phase("provider_warmup skipped active_invoke");
             return;
@@ -1400,8 +1449,12 @@ public class OpenCodeAgentEngine {
         }
     }
 
-    /** 仅 reload 配置，不发 dummy prompt。 */
-    private void reloadOpenCodeLocation(String instanceId, String sessionNum, Map<String, String> env,
+    /**
+     * 仅 reload 配置，不发 dummy prompt。
+     *
+     * @return HTTP 调用是否成功
+     */
+    private boolean reloadOpenCodeLocation(String instanceId, String sessionNum, Map<String, String> env,
                                         String root, TimingCtx timing) {
         long tr = System.currentTimeMillis();
         try {
@@ -1426,11 +1479,29 @@ public class OpenCodeAgentEngine {
             timing.phase("config_reload " + (ok ? "ok" : "fail")
                     + " costMs=" + (System.currentTimeMillis() - tr)
                     + (out.isEmpty() ? "" : " out=" + compactServeOut(out)));
+            if (!ok) {
+                String err = result.stderr() == null ? "" : result.stderr();
+                log.warn("[opencode] config reload failed sessionNum={} instanceId={} err={}",
+                        sessionNum, instanceId, err);
+            }
+            return ok;
         } catch (Exception ex) {
             timing.phase("config_reload error costMs=" + (System.currentTimeMillis() - tr)
                     + " msg=" + ex.getMessage());
             log.warn("[opencode] config reload error sessionNum={} instanceId={}: {}",
                     sessionNum, instanceId, ex.getMessage());
+            return false;
+        }
+    }
+
+    /** 一次工作区落盘的结果。{@code serveOut} 仅在本调用执行过 serve 脚本时有内容。 */
+    private static final class WorkspaceWrite {
+        private final boolean runtimeChanged;
+        private final String serveOut;
+
+        private WorkspaceWrite(boolean runtimeChanged, String serveOut) {
+            this.runtimeChanged = runtimeChanged;
+            this.serveOut = serveOut == null ? "" : serveOut;
         }
     }
 
@@ -1835,9 +1906,9 @@ public class OpenCodeAgentEngine {
                   fi
                   pid1=$(cat /proc/1/comm 2>/dev/null)
                   if [ "$pid1" = "opencode" ]; then
-                    # 模板预启动的 serve 是 PID1，杀掉会终止沙箱；不改进程 env，靠 shell 初始化兜底
-                    echo SERVE_ENV_SHELL_ONLY
-                    [ -n "$fp" ] && echo "$fp" > .agentops-env.sha
+                    # 模板预启动的 serve 是 PID1，杀掉会终止沙箱。指纹先记 pending，平台 reload 成功后再改名。
+                    echo SERVE_NEED_RELOAD
+                    [ -n "$fp" ] && echo "$fp" > .agentops-env.sha.pending
                     exit 0
                   fi
                   echo SERVE_RESTART

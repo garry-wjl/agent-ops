@@ -168,7 +168,7 @@ public class AcpAgentEngine {
                 // 本地 FunctionCall MCP：脚本与工具清单必须一起落盘，否则引擎启动 MCP 会失败
                 String fcToolsJson = fcToolsJson(snapshot, inbound);
                 boolean includeFc = !fcToolsJson.isBlank();
-                files.put(MCP_FILE, mcpServers(snapshot, inbound, includeFc));
+                files.put(MCP_FILE, mcpServers(snapshot, inbound, includeFc, profile));
                 if (includeFc) {
                     files.put(OpenCodeAgentEngine.FC_TOOLS_FILE, fcToolsJson);
                     files.put(OpenCodeAgentEngine.FC_MCP_SCRIPT, OpenCodeAgentEngine.fcMcpScript());
@@ -487,17 +487,16 @@ public class AcpAgentEngine {
     /**
      * 平台工具 → ACP mcpServers。
      * <p>
-     * 远程 MCP 直连；FunctionCall 工具由本地 stdio MCP 脚本承载（与 HTTP 通道同一份脚本）。
-     * OpenCode 读 {@code opencode.json} 的 {@code mcp.servers}，本地项 {@code command} 为数组且
-     * {@code codemode} 为 false。ACP 的 {@code session/new} 另有一套结构：{@code command} 必须是字符串，
-     * {@code args} 必须是字符串数组。当前 OpenCode 还要求 {@code env} 为 {@code {name,value}} 数组，
-     * 缺了会丢弃该项。丢弃后不会用运行时注册覆盖 {@code opencode.json}，直接工具名才保留得住。
-     * 因此本地项保持 command 字符串加 args，不补 env，也不把 command 写成数组。
+     * 远程 MCP 直连。非 OpenCode 画像的 FunctionCall 由本地 stdio MCP 承载，{@code command} 为字符串、
+     * {@code args} 为字符串数组。OpenCode 的本地 FunctionCall 只写在 {@code opencode.json}
+     * （{@code mcp.servers}，{@code command} 为数组，{@code codemode} 为 false），不放进 {@code session/new}，
+     * 避免运行时注册覆盖文件里的直接工具名。
      *
      * @param includeFc 是否存在可用的本地 FunctionCall 工具
+     * @param profile   当前引擎画像
      */
     private String mcpServers(AgentDTO.ConfigSnapshot snapshot, Map<String, String> inbound,
-                              boolean includeFc) {
+                              boolean includeFc, AcpEngineProfile profile) {
         List<Map<String, Object>> servers = new ArrayList<>();
         boolean fcIncluded = false;
         try {
@@ -520,7 +519,7 @@ public class AcpAgentEngine {
                         one.put("headers", endpoint.headers());
                     }
                     servers.add(one);
-                } else if (includeFc && !fcIncluded) {
+                } else if (includeFc && !fcIncluded && profile != AcpEngineProfile.OPENCODE) {
                     Map<String, Object> local = new LinkedHashMap<>();
                     local.put("name", OpenCodeAgentEngine.FC_MCP_NAME);
                     local.put("command", "python3");
