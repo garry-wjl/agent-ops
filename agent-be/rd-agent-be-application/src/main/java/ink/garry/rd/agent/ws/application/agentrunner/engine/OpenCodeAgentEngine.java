@@ -13,6 +13,7 @@ import ink.garry.rd.agent.ws.application.agentrunner.hitl.UserInputHitlService;
 import ink.garry.rd.agent.ws.application.agentrunner.sandbox.HeaderEnvInjector;
 import ink.garry.rd.agent.ws.application.sandbox.SandboxQueryService;
 import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxKeepAliveService;
+import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxProvisioner;
 import ink.garry.rd.agent.ws.application.skill.SkillQueryService;
 import ink.garry.rd.agent.ws.client.sandbox.dto.SandboxDetailDTO;
 import ink.garry.rd.agent.ws.application.tool.ToolQueryService;
@@ -105,7 +106,8 @@ public class OpenCodeAgentEngine {
     static final String FC_MCP_SCRIPT = ".agentops-fc-mcp.py";
     /** 含密钥 / 请求头映射值的文件：落盘与刷新后统一收敛为仅属主可读写。 */
     static final Set<String> SECRET_FILES =
-            Set.of(ENV_FILE, ENV_TURN_FILE, MODEL_KEY_FILE, SERVER_PASSWORD_FILE);
+            Set.of(ENV_FILE, ENV_TURN_FILE, AcpWorkspaceLayout.ENV_TURN_SH_FILE,
+                    MODEL_KEY_FILE, SERVER_PASSWORD_FILE);
     /** 工作区文件内容指纹（按实例+会话），用于跳过内容未变的重复写入。 */
     private static final String FILE_STATE_KEY = "opencode:files:";
     /** 每轮都会变的文件：只含这些时走单文件写入，不重打包 bundle。 */
@@ -163,6 +165,8 @@ public class OpenCodeAgentEngine {
     private AcpScriptRepository acpScriptRepository;
     @Resource
     private AgentEngineProperties agentEngineProperties;
+    @Resource
+    private SessionSandboxProvisioner sessionSandboxProvisioner;
 
     /**
      * 在请求线程抓取入站头并落 Redis（异步 prefetch / 工具桥复用）。
@@ -326,7 +330,7 @@ public class OpenCodeAgentEngine {
             }
             putBridgeEnv(turnEnv);
             // 每轮 env 落盘：本地 FC MCP 每次 tools/call 读取，保证 FunctionCall 拿到本轮会话号/桥参数/
-            // 请求头映射 env；不重启 serve，避免长会话因 env 变化中断
+            // 请求头映射与沙箱静态 env；不重启 serve，避免长会话因 env 变化中断
             writeTurnEnvFile(instanceId, sessionNum, root, turnEnv, timing);
             String agentName = agent.getName() != null ? agent.getName()
                     : (snapshot.getName() != null ? snapshot.getName() : null);
@@ -371,9 +375,9 @@ public class OpenCodeAgentEngine {
         // （密钥/请求头映射不留在工作区），失败或中断也尽量清理
         String runTurn = "cd " + quoted
                 + " && rm -f .agentops-live.log .agentops-turn.err"
-                + " && { chmod 600 .agentops-env .agentops-env.turn 2>/dev/null || true;"
+                + " && { chmod 600 .agentops-env .agentops-env.turn .agentops-env.turn.sh 2>/dev/null || true;"
                 + " PYTHONUNBUFFERED=1 python3 -u .agentops-turn.py; __rc=$?;"
-                + " rm -f .agentops-env.turn; exit $__rc; }";
+                + " rm -f .agentops-env.turn .agentops-env.turn.sh; exit $__rc; }";
         timing.phase("exec_streaming_start");
         execBridge.execStreaming(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(),
                 runTurn,
@@ -1293,18 +1297,20 @@ public class OpenCodeAgentEngine {
     }
 
     /**
-     * 把本轮 env 以 JSON 落盘为 {@link #ENV_TURN_FILE}，供本地 FC MCP 每次调用时读取。
+     * 把本轮 env 落盘为 JSON 与可 source 的 turn.sh，供 FC MCP 与 {@code .agentops-exec.sh} 读取。
      * <p>
-     * 与 ACP 通道的 {@code .agentops-env.turn} 同格式（扁平 JSON）。不写进 serve 进程环境，
-     * 避免请求头变化触发的 serve 重启；工具桥按调用粒度读取即可拿到最新值。
+     * 与 ACP 通道同格式。不写进 serve 进程环境，避免请求头变化触发的 serve 重启。
      */
     private void writeTurnEnvFile(String instanceId, String sessionNum, String root,
                                   Map<String, String> turnEnv, TimingCtx timing) throws Exception {
         long ts = System.currentTimeMillis();
         String json = objectMapper.writeValueAsString(turnEnv == null ? Map.of() : turnEnv);
+        String turnSh = HeaderEnvInjector.renderEnvFile(turnEnv);
         // 本轮结束后该文件会被删除（避免密钥残留），故每轮必须重写，不能按内容指纹跳过
         execBridge.writeTextFile(instanceId, sessionNum, turnEnv, sandboxProperties.getTtlMinutes(),
                 root + "/" + ENV_TURN_FILE, json);
+        execBridge.writeTextFile(instanceId, sessionNum, turnEnv, sandboxProperties.getTtlMinutes(),
+                root + "/" + AcpWorkspaceLayout.ENV_TURN_SH_FILE, turnSh == null ? "" : turnSh);
         if (timing != null) {
             timing.phase("turn_env_write costMs=" + (System.currentTimeMillis() - ts));
         }
@@ -1580,7 +1586,7 @@ public class OpenCodeAgentEngine {
                 import base64, json, os
                 root = os.getcwd()
                 binary_prefix = chr(0) + "b64:"
-                secret_files = {".agentops-env", ".agentops-env.turn", ".agentops-model-key", ".agentops-server-password"}
+                secret_files = {".agentops-env", ".agentops-env.turn", ".agentops-env.turn.sh", ".agentops-model-key", ".agentops-server-password"}
                 with open(".agentops-bundle.json", encoding="utf-8") as f:
                     files = json.load(f)
                 for rel, content in files.items():
@@ -1717,6 +1723,10 @@ public class OpenCodeAgentEngine {
     }
 
     private void mergeRuntimeEnv(String sessionNum, AgentDTO.ConfigSnapshot snapshot, Map<String, String> env) {
+        // 管理页沙箱静态 env 垫底；创建容器与 turn 文件共用。
+        Map<String, String> withSandbox = sessionSandboxProvisioner.mergeWithSandboxEnv(snapshot, env);
+        env.clear();
+        env.putAll(withSandbox);
         // 会话号属于跨轮稳定项：同时进入沙箱创建环境 / .agentops-env / 每轮 exec，
         // 保证本地 FC MCP 子进程与 shell 工具都能拿到
         if (StrUtil.isNotBlank(sessionNum)) {

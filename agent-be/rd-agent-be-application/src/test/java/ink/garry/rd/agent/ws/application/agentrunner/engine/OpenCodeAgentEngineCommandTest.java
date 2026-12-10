@@ -100,6 +100,7 @@ class OpenCodeAgentEngineCommandTest {
         assertTrue(script.contains("secret_files"));
         assertTrue(script.contains(".agentops-server-password"));
         assertTrue(script.contains(".agentops-env.turn"));
+        assertTrue(script.contains(".agentops-env.turn.sh"));
         assertTrue(script.contains("0o600"));
     }
 

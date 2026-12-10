@@ -59,9 +59,10 @@ public class AcpWarmupService {
         AcpRunProperties.Profile profileConfig = properties.profileOf(profile);
         String template = profileConfig.getTemplate() == null || profileConfig.getTemplate().isBlank()
                 ? sandboxProperties.getOpencodeTemplate() : profileConfig.getTemplate();
-        // 预热与首问必须写出完全一致的引擎启动环境，否则首问会触发桥重启引擎
+        // 预热与首问必须写出完全一致的引擎启动环境，否则首问会触发桥重启引擎。
+        // 沙箱静态 env 只进创建容器参数，不进 .agentops-engine.json。
         Map<String, String> engineEnv = AcpAgentEngine.engineStartEnv(sessionNum);
-        Map<String, String> env = new LinkedHashMap<>(engineEnv);
+        Map<String, String> env = sandboxProvisioner.mergeWithSandboxEnv(snapshot, engineEnv);
         String root = sandboxProperties.resolveWorkspaceRoot();
         try {
             long started = System.currentTimeMillis();
