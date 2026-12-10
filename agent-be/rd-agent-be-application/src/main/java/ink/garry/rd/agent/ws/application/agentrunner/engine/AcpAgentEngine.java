@@ -134,9 +134,11 @@ public class AcpAgentEngine {
                 phase(sessionNum, runId, "acp_turn_start", t0);
                 // 引擎启动环境必须与会话绑定、跨轮稳定：入站头（如 API_TOKEN）每轮可能不同，
                 // 一旦写进 .agentops-engine.json，桥会判定"启动环境变化"并在本轮开头重启引擎。
-                // 入站头只进 .agentops-env.turn / .agentops-env.turn.sh，供工具桥与脚本包装按轮读取。
+                // 入站头与管理页沙箱静态 env 进 .agentops-env.turn / .turn.sh，供工具桥与脚本包装读取。
                 Map<String, String> engineEnv = engineStartEnv(sessionNum);
-                Map<String, String> env = new LinkedHashMap<>(HeaderEnvInjector.resolve(snapshot, inbound));
+                // 沙箱资产 env 垫底 → 请求头映射覆盖 → 会话稳定键；并用于创建容器与 turn 文件。
+                Map<String, String> env = sandboxProvisioner.mergeWithSandboxEnv(snapshot,
+                        HeaderEnvInjector.resolve(snapshot, inbound));
                 env.putAll(engineEnv);
                 envRef.putAll(env);
                 Map<String, String> turnEnv = new LinkedHashMap<>(env);

@@ -16,6 +16,7 @@ import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.Consumer;
 
@@ -114,6 +115,47 @@ public class SessionSandboxProvisioner {
         } catch (RuntimeException ex) {
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "会话工作目录不可用");
         }
+    }
+
+    /**
+     * 读取 Agent 绑定沙箱资产上的静态环境变量（管理页「沙箱环境变量」）。
+     * <p>
+     * 供创建容器与每轮 {@code .agentops-env.turn*} 合并；未绑定或读取失败返回空表。
+     *
+     * @param snapshot Agent 配置快照（可空）
+     * @return 可变副本；可能为空
+     */
+    public Map<String, String> resolveSandboxEnv(AgentDTO.ConfigSnapshot snapshot) {
+        if (snapshot == null || StrUtil.isBlank(snapshot.getSandboxRef())) {
+            return new LinkedHashMap<>();
+        }
+        try {
+            SandboxDetailDTO detail = sandboxQueryService.getDetail(snapshot.getSandboxRef());
+            if (detail == null || detail.getSandbox() == null || detail.getSandbox().getEnv() == null) {
+                return new LinkedHashMap<>();
+            }
+            return new LinkedHashMap<>(detail.getSandbox().getEnv());
+        } catch (Exception ex) {
+            log.warn("[sandbox] resolve sandbox env failed ref={}: {}",
+                    snapshot.getSandboxRef(), ex.getMessage());
+            return new LinkedHashMap<>();
+        }
+    }
+
+    /**
+     * 把沙箱静态 env 垫到底层，再叠加上层（请求头映射等可覆盖同名键）。
+     *
+     * @param snapshot Agent 配置快照（可空）
+     * @param overlay  上层 env（可空）
+     * @return 合并后的新 map
+     */
+    public Map<String, String> mergeWithSandboxEnv(AgentDTO.ConfigSnapshot snapshot,
+                                                     Map<String, String> overlay) {
+        Map<String, String> merged = resolveSandboxEnv(snapshot);
+        if (overlay != null && !overlay.isEmpty()) {
+            merged.putAll(overlay);
+        }
+        return merged;
     }
 
     /**
