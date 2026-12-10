@@ -25,6 +25,7 @@ import ink.garry.rd.agent.ws.client.tool.dto.ToolDTO;
 import ink.garry.rd.agent.ws.domain.sandbox.gateway.SandboxContainerGateway;
 import ink.garry.rd.agent.ws.domain.sandbox.valueobject.AcpWorkspaceLayout;
 import ink.garry.rd.agent.ws.facade.exception.BusinessException;
+import ink.garry.rd.agent.ws.infra.agentengine.AcpScriptRepository;
 import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxCommandResult;
 import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxExecBridge;
 import ink.garry.rd.agent.ws.infra.common.client.sandbox.SandboxProperties;
@@ -83,8 +84,8 @@ public class OpenCodeAgentEngine {
     private static final String INVOKING_KEY = "opencode:invoking:";
     /** 会话工作区落盘互斥：prefetch / invoke 不得并发写 bundle。 */
     private static final String PREPARE_LOCK_KEY = "opencode:prepare-lock:";
-    /** 打包脚本版本；改 turn/serve/warmup 脚本时递增，迫使重新落盘。 */
-    static final String WORKSPACE_SCRIPT_VERSION = "v19-reload-before-session";
+    /** 打包脚本版本；改 turn/serve/warmup/exec-wrapper 脚本时递增，迫使重新落盘。 */
+    static final String WORKSPACE_SCRIPT_VERSION = "v20-exec-wrapper";
     private static final long PREPARE_LOCK_WAIT_SECONDS = 60L;
     private static final long PREPARE_LOCK_LEASE_SECONDS = 180L;
     static final String BUNDLE_FILE = ".agentops-bundle.json";
@@ -157,6 +158,9 @@ public class OpenCodeAgentEngine {
     private ToolQueryService toolQueryService;
     @Resource
     private ToolRunnerFactory toolRunnerFactory;
+    /** 装配依赖：ACP/Native 共用的脚本仓库（包装入口 .agentops-exec.sh） */
+    @Resource
+    private AcpScriptRepository acpScriptRepository;
     @Resource
     private AgentEngineProperties agentEngineProperties;
 
@@ -1040,6 +1044,8 @@ public class OpenCodeAgentEngine {
         files.put(".agentops-turn.py", turnScript());
         files.put(".agentops-serve.sh", serveScript());
         files.put(".agentops-warmup.py", warmupScript());
+        // Native 与 ACP 共用同一包装入口，共享 Skill 可统一 bash .agentops-exec.sh
+        files.put(AcpWorkspaceLayout.EXEC_WRAPPER, acpScriptRepository.execWrapperScript());
         files.put(FC_MCP_SCRIPT, fcMcpScript());
         Map<String, String> inbound = toolBridgeService.loadInboundHeaders(sessionNum);
         files.putAll(buildSkillFiles(snapshot, workspaceNum));

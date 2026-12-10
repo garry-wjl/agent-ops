@@ -213,7 +213,10 @@ public class AcpBridgeClient {
                         Consumer<String> onLine) {
         long heartbeat = Math.max(5, acpRunProperties.getTurnHeartbeatInterval().toSeconds());
         long readTimeout = Math.max(60, heartbeat * 3);
+        // pushWorkspace 无法设 mode；turn 含密钥，跑轮前收敛为 600
         String command = "cd " + quote(root)
+                + " && chmod 600 " + AcpWorkspaceLayout.ENV_TURN_FILE
+                + " " + AcpWorkspaceLayout.ENV_TURN_SH_FILE + " 2>/dev/null || true"
                 + " && ACP_TURN_READ_TIMEOUT_SECONDS=" + readTimeout
                 + " ACP_TURN_IDLE_TIMEOUT_SECONDS=" + Math.max(0, acpRunProperties.getTurnIdleTimeout().toSeconds())
                 + " ACP_TURN_MAX_DURATION_SECONDS=" + Math.max(60, acpRunProperties.getTurnMaxDuration().toSeconds())
@@ -263,6 +266,30 @@ public class AcpBridgeClient {
             // 轮次脚本异常退出或桥未应答：必须失败，不能产出空结果
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
                     "ACP 轮次未正常结束（桥未返回 END/ERR）");
+        }
+    }
+
+    /**
+     * 清理本轮含密钥的 turn 环境文件（JSON + shell）。
+     * <p>
+     * 用于 {@code ensureBridge}/{@code runTurn} 异常路径；桥 turn {@code finally} 作正常结束兜底。
+     * 幂等：文件不存在不报错。
+     *
+     * @param instanceId 沙箱实例
+     * @param sessionNum 会话编号
+     * @param env        执行环境
+     * @param root       工作区根目录
+     */
+    public void cleanupTurnEnvFiles(String instanceId, String sessionNum, Map<String, String> env, String root) {
+        if (instanceId == null || instanceId.isBlank()) {
+            return;
+        }
+        String command = "cd " + quote(root) + " && rm -f "
+                + AcpWorkspaceLayout.ENV_TURN_FILE + " " + AcpWorkspaceLayout.ENV_TURN_SH_FILE;
+        try {
+            execBridge.exec(instanceId, sessionNum, env, sandboxProperties.getTtlMinutes(), command);
+        } catch (Exception ex) {
+            log.warn("[acp] turn env cleanup failed sessionNum={}: {}", sessionNum, ex.getMessage());
         }
     }
 

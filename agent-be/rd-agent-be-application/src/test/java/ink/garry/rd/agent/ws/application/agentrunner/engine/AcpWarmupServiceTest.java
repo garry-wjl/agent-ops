@@ -85,6 +85,7 @@ class AcpWarmupServiceTest {
         scriptRepository = mock(AcpScriptRepository.class);
         when(scriptRepository.bridgeScript()).thenReturn("bridge");
         when(scriptRepository.turnScript()).thenReturn("turn");
+        when(scriptRepository.execWrapperScript()).thenReturn("#!/bin/bash\nexec \"$@\"\n");
         sandboxProvisioner = mock(SessionSandboxProvisioner.class);
         when(sandboxProvisioner.ensure(anyString(), anyString(), any(), anyMap(), any(), any()))
                 .thenReturn("inst-1");

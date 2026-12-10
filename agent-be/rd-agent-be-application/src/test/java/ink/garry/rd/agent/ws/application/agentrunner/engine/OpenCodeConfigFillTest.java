@@ -11,6 +11,7 @@ import ink.garry.rd.agent.ws.domain.sandbox.valueobject.AcpWorkspaceLayout;
 import ink.garry.rd.agent.ws.domain.tool.valueobject.CreationMode;
 import ink.garry.rd.agent.ws.domain.tool.valueobject.ToolType;
 import ink.garry.rd.agent.ws.facade.exception.BusinessException;
+import ink.garry.rd.agent.ws.infra.agentengine.AcpScriptRepository;
 import ink.garry.rd.agent.ws.infra.common.client.sandbox.SandboxProperties;
 import ink.garry.rd.agent.ws.infra.model.gateway.ModelCredential;
 import ink.garry.rd.agent.ws.infra.skill.agentscope.AgentScopeSkillRepositoryAdapter;
@@ -74,6 +75,9 @@ class OpenCodeConfigFillTest {
         setField(engine, "toolRunnerFactory", toolRunnerFactory);
         setField(engine, "agentEngineProperties", agentEngineProperties);
         setField(engine, "sandboxProperties", sandboxProperties);
+        AcpScriptRepository acpScriptRepository = mock(AcpScriptRepository.class);
+        when(acpScriptRepository.execWrapperScript()).thenReturn("#!/bin/bash\nexec \"$@\"\n");
+        setField(engine, "acpScriptRepository", acpScriptRepository);
 
         when(toolBridgeService.loadInboundHeaders(any())).thenReturn(Map.of());
         when(toolBridgeService.buildBoundFunctionTools(any(), anyMap())).thenReturn(List.of());
@@ -286,6 +290,8 @@ class OpenCodeConfigFillTest {
         Map<String, String> files = engine.buildStaticWorkspaceFiles("WS1", snap, cred, "SES-9");
 
         assertTrue(files.containsKey(OpenCodeAgentEngine.FC_MCP_SCRIPT));
+        assertTrue(files.containsKey(AcpWorkspaceLayout.EXEC_WRAPPER));
+        assertTrue(files.get(AcpWorkspaceLayout.EXEC_WRAPPER).contains("exec \"$@\""));
         // 工具清单已改为每轮文件，不再进静态 bundle
         assertFalse(files.containsKey(OpenCodeAgentEngine.FC_TOOLS_FILE));
         assertTrue(engine.fcToolsFileContent(List.of(fc)).contains("ping_api"));

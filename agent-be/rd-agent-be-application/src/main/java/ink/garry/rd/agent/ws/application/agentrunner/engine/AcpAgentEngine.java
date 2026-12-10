@@ -103,10 +103,14 @@ public class AcpAgentEngine {
                                       JsonNode schema, AtomicReference<StructuredInvokeVO> sink) {
         AgentDTO.ConfigSnapshot snapshot = agent == null ? null : agent.getConfigSnapshot();
         Map<String, String> inbound = HttpHeaderUtil.getHeaderMap();
+        // 请求线程写 Redis：工具桥 FC 回调读 inbound-headers；空 map 也写，避免沿用上轮脏头
+        toolBridgeService.storeInboundHeaders(sessionNum, inbound);
         return Flux.create(emitter -> {
             AtomicReference<String> instanceRef = new AtomicReference<>();
             Map<String, String> envRef = new LinkedHashMap<>();
             java.util.concurrent.atomic.AtomicBoolean finished = new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.atomic.AtomicBoolean turnArtifactsPushed =
+                    new java.util.concurrent.atomic.AtomicBoolean();
             String root = sandboxProperties.resolveWorkspaceRoot();
             reactor.core.Disposable keepAlive = null;
             // 只有未正常收尾（客户端断开/超时/异常）才取消引擎；正常完成不取消
@@ -130,7 +134,7 @@ public class AcpAgentEngine {
                 phase(sessionNum, runId, "acp_turn_start", t0);
                 // 引擎启动环境必须与会话绑定、跨轮稳定：入站头（如 API_TOKEN）每轮可能不同，
                 // 一旦写进 .agentops-engine.json，桥会判定"启动环境变化"并在本轮开头重启引擎。
-                // 入站头只进 .agentops-env.turn，供工具桥按轮读取。
+                // 入站头只进 .agentops-env.turn / .agentops-env.turn.sh，供工具桥与脚本包装按轮读取。
                 Map<String, String> engineEnv = engineStartEnv(sessionNum);
                 Map<String, String> env = new LinkedHashMap<>(HeaderEnvInjector.resolve(snapshot, inbound));
                 env.putAll(engineEnv);
@@ -149,14 +153,17 @@ public class AcpAgentEngine {
                 keepAlive = sandboxKeepAlive.start(SANDBOX_KEY_PREFIX + sessionNum, instanceId);
                 phase(sessionNum, runId, "acp_sandbox_ready", t0);
 
-                String prompt = OpenCodeAgentEngine.buildPrompt(snapshot, content,
-                        StructuredOutputRules.thinkingOn(snapshot.getEnableThinking()));
+                String prompt = appendExecWrapperHint(
+                        OpenCodeAgentEngine.buildPrompt(snapshot, content,
+                                StructuredOutputRules.thinkingOn(snapshot.getEnableThinking())),
+                        snapshot.getHeaderEnvInjectEnabled());
 
                 EngineConfigContext renderContext = new EngineConfigContext(
                         workspaceNum, sessionNum, snapshot, credential, prompt, schema);
                 Map<String, String> files = new LinkedHashMap<>(renderer.render(renderContext));
                 files.put(AcpWorkspaceLayout.BRIDGE_SCRIPT, scriptRepository.bridgeScript());
                 files.put(AcpWorkspaceLayout.TURN_SCRIPT, scriptRepository.turnScript());
+                files.put(AcpWorkspaceLayout.EXEC_WRAPPER, scriptRepository.execWrapperScript());
                 Map<String, String> rendererEnv = renderer.env(renderContext);
                 if (!rendererEnv.isEmpty()) {
                     engineEnv.putAll(rendererEnv);
@@ -164,7 +171,12 @@ public class AcpAgentEngine {
                     turnEnv.putAll(rendererEnv);
                 }
                 files.put(AcpWorkspaceLayout.ENGINE_FILE, engineConfig(profileConfig, snapshot, engineEnv));
-                files.put(AcpWorkspaceLayout.ENV_TURN_FILE, turnEnv(turnEnv, credential, sessionNum));
+                Map<String, String> turnEnvFile = turnEnvMap(turnEnv, credential);
+                files.put(AcpWorkspaceLayout.ENV_TURN_FILE, turnEnvJson(turnEnvFile));
+                String turnSh = HeaderEnvInjector.renderEnvFile(turnEnvFile);
+                files.put(AcpWorkspaceLayout.ENV_TURN_SH_FILE, turnSh);
+                log.info("[acp] turn env artifacts written sessionNum={} shBytes={}",
+                        sessionNum, turnSh == null ? 0 : turnSh.length());
                 // 本地 FunctionCall MCP：脚本与工具清单必须一起落盘，否则引擎启动 MCP 会失败
                 String fcToolsJson = fcToolsJson(snapshot, inbound);
                 boolean includeFc = !fcToolsJson.isBlank();
@@ -179,6 +191,7 @@ public class AcpAgentEngine {
                         skillStamp(files, renderer.skillPrefixes()));
 
                 bridgeClient.pushWorkspace(instanceId, sessionNum, env, root, files);
+                turnArtifactsPushed.set(true);
                 bridgeClient.ensureBridge(instanceId, sessionNum, env, root);
                 phase(sessionNum, runId, "acp_bridge_ready", t0);
 
@@ -231,8 +244,15 @@ public class AcpAgentEngine {
                 finished.set(true);
                 emitter.complete();
             } catch (BusinessException ex) {
+                // 桥未就绪 / runTurn 异常且桥 finally 未跑到时，平台清理含密钥 turn 文件
+                if (turnArtifactsPushed.get() && instanceRef.get() != null) {
+                    bridgeClient.cleanupTurnEnvFiles(instanceRef.get(), sessionNum, envRef, root);
+                }
                 emitter.error(ex);
             } catch (Exception ex) {
+                if (turnArtifactsPushed.get() && instanceRef.get() != null) {
+                    bridgeClient.cleanupTurnEnvFiles(instanceRef.get(), sessionNum, envRef, root);
+                }
                 emitter.error(new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
                         "ACP 执行失败: " + ex.getMessage()));
             } finally {
@@ -241,6 +261,41 @@ public class AcpAgentEngine {
                 }
             }
         });
+    }
+
+    /**
+     * headerEnv 开启时追加包装脚本调用约定；不改共享 {@link OpenCodeAgentEngine#buildPrompt}。
+     *
+     * @param prompt                 基础提示词
+     * @param headerEnvInjectEnabled Agent 开关
+     * @return 可能追加说明后的提示词
+     */
+    static String appendExecWrapperHint(String prompt, Boolean headerEnvInjectEnabled) {
+        String base = prompt == null ? "" : prompt;
+        if (!Boolean.TRUE.equals(headerEnvInjectEnabled)) {
+            return base;
+        }
+        return base + "\n\n执行工作区内的 Python / Shell 脚本时，请使用："
+                + "bash .agentops-exec.sh <命令...>，以便继承本轮注入的环境变量。"
+                + "不要直接调用 python3 / bash 跑技能脚本。\n";
+    }
+
+    /**
+     * 本轮 turn 环境（含模型号），同时写入 JSON 与可 source 的 shell 文件。
+     *
+     * @param turnEnv    已合并 header 映射 / 启动环境 / renderer / runId
+     * @param credential 模型凭证
+     * @return 有序 env（含 {@code OC_MODEL_ID}）
+     */
+    static Map<String, String> turnEnvMap(Map<String, String> turnEnv, ModelCredential credential) {
+        Map<String, String> merged = new LinkedHashMap<>();
+        if (turnEnv != null) {
+            merged.putAll(turnEnv);
+        }
+        if (credential != null && credential.modelId() != null && !credential.modelId().isBlank()) {
+            merged.put("OC_MODEL_ID", credential.modelId());
+        }
+        return merged;
     }
 
     /**
@@ -579,12 +634,15 @@ public class AcpAgentEngine {
                 String.valueOf(Math.max(30, engineProps.getToolTimeout().toSeconds())));
     }
 
-    /** 每轮环境变量，桥写入 .agentops-env.turn 供工具桥读取。 */
-    private String turnEnv(Map<String, String> env, ModelCredential credential, String sessionNum) {
+    /**
+     * 每轮环境变量 JSON，桥可重写 .agentops-env.turn 供工具桥读取。
+     *
+     * @param turnEnv 已含 {@code OC_MODEL_ID} 的本轮 env
+     * @return JSON 对象字符串
+     */
+    private String turnEnvJson(Map<String, String> turnEnv) {
         try {
-            Map<String, Object> merged = new LinkedHashMap<>(env);
-            merged.put("OC_MODEL_ID", credential.modelId());
-            return objectMapper.writeValueAsString(merged);
+            return objectMapper.writeValueAsString(turnEnv == null ? Map.of() : turnEnv);
         } catch (Exception ex) {
             return "{}";
         }
