@@ -106,7 +106,9 @@ class AcpRuntimeScriptsTest {
         assertThat(script).contains("def read_skills_stamp():");
         assertThat(script).contains("skills_stamp = read_skills_stamp()");
         assertThat(script).contains("skills_changed = skills_stamp != state.get(\"skills_stamp\", \"\")");
-        assertThat(script).contains("force_new_extra=skills_changed");
+        assertThat(script).contains("def read_opencode_config_stamp():");
+        assertThat(script).contains("config_changed = config_stamp != state.get(\"opencode_config_stamp\", \"\")");
+        assertThat(script).contains("force_new_extra=skills_changed or config_changed");
         assertThat(script).contains("state[\"skills_stamp\"] = read_skills_stamp()");
     }
 

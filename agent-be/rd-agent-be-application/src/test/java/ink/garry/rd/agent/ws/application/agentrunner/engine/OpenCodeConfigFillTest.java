@@ -198,14 +198,20 @@ class OpenCodeConfigFillTest {
 
         assertEquals(0.35, root.path("providers").path("agentops").path("models")
                 .path("gpt-test").path("temperature").asDouble(), 1e-9);
-        JsonNode remote = root.path("mcp").path("TOOL-MCP");
+        JsonNode servers = root.path("mcp").path("servers");
+        assertFalse(root.path("mcp").has("TOOL-MCP"));
+        assertFalse(root.path("mcp").has(OpenCodeAgentEngine.FC_MCP_NAME));
+        JsonNode remote = servers.path("TOOL-MCP");
         assertEquals("remote", remote.path("type").asText());
+        assertFalse(remote.path("codemode").asBoolean());
         assertEquals("https://mcp.example.com/sse", remote.path("url").asText());
         assertEquals("Bearer x", remote.path("headers").path("Authorization").asText());
-        JsonNode local = root.path("mcp").path(OpenCodeAgentEngine.FC_MCP_NAME);
+        JsonNode local = servers.path(OpenCodeAgentEngine.FC_MCP_NAME);
         assertEquals("local", local.path("type").asText());
-        assertEquals("python3", local.path("command").asText());
-        assertEquals(OpenCodeAgentEngine.FC_MCP_SCRIPT, local.path("args").get(0).asText());
+        assertFalse(local.path("codemode").asBoolean());
+        assertEquals("python3", local.path("command").get(0).asText());
+        assertEquals(OpenCodeAgentEngine.FC_MCP_SCRIPT, local.path("command").get(1).asText());
+        assertFalse(local.has("args"));
     }
 
     @Test
@@ -216,9 +222,9 @@ class OpenCodeConfigFillTest {
         JsonNode model = objectMapper.readTree(json).path("providers").path("agentops")
                 .path("models").path("m1");
         assertFalse(model.has("temperature"));
-        assertTrue(objectMapper.readTree(json).path("mcp").isEmpty()
-                || objectMapper.readTree(json).path("mcp").isObject()
-                && objectMapper.readTree(json).path("mcp").isEmpty());
+        JsonNode mcp = objectMapper.readTree(json).path("mcp");
+        assertTrue(mcp.isObject());
+        assertTrue(mcp.isEmpty());
     }
 
     @Test
@@ -284,8 +290,12 @@ class OpenCodeConfigFillTest {
         assertFalse(files.containsKey(OpenCodeAgentEngine.FC_TOOLS_FILE));
         assertTrue(engine.fcToolsFileContent(List.of(fc)).contains("ping_api"));
         JsonNode mcp = objectMapper.readTree(files.get("opencode.json")).path("mcp")
+                .path("servers")
                 .path(OpenCodeAgentEngine.FC_MCP_NAME);
         assertEquals("local", mcp.path("type").asText());
+        assertFalse(mcp.path("codemode").asBoolean());
+        assertEquals("python3", mcp.path("command").get(0).asText());
+        assertEquals(OpenCodeAgentEngine.FC_MCP_SCRIPT, mcp.path("command").get(1).asText());
     }
 
     private static void setField(Object target, String name, Object value) throws Exception {

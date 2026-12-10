@@ -43,7 +43,9 @@ class OpenCodeAgentEngineCommandTest {
         assertTrue(s.contains(".agentops-env"));
         assertTrue(s.contains("set -a; . ./.agentops-env; set +a"));
         assertTrue(s.contains("/etc/profile.d/agentops-env.sh"));
-        assertTrue(s.contains("SERVE_ENV_SHELL_ONLY"));
+        assertTrue(s.contains("SERVE_NEED_RELOAD"));
+        assertTrue(s.contains(".agentops-env.sha.pending"));
+        assertFalse(s.contains("SERVE_ENV_SHELL_ONLY"));
         assertTrue(s.contains("/proc/1/comm"));
         assertTrue(s.contains("SERVE_RESTART"));
     }
@@ -80,7 +82,7 @@ class OpenCodeAgentEngineCommandTest {
 
     @Test
     void workspaceScriptVersion_bumpedForConfigFill() {
-        assertEquals("v17-secret-perms-runtime-refresh", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
+        assertEquals("v19-reload-before-session", OpenCodeAgentEngine.WORKSPACE_SCRIPT_VERSION);
     }
 
     @Test
