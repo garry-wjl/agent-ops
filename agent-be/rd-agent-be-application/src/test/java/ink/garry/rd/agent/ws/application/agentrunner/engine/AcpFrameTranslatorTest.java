@@ -47,6 +47,8 @@ class AcpFrameTranslatorTest {
                 "parseUsage 应能解析 tokens");
         assertTrue(end.get(1).getAgentEvent().getMessage().getChatUsage() != null,
                 "AGENT_RESULT 应携带用量，metadata=" + end.get(1).getAgentEvent().getMessage().getMetadata());
+        assertTrue(end.get(1).getAgentEvent().getMessage().getUsage() != null,
+                "对外 SSE 依赖 message.usage，不能只写 metadata");
     }
 
     @Test

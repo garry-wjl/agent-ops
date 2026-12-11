@@ -259,6 +259,30 @@ class OpenCodeAgentEngineCommandTest {
     }
 
     @Test
+    void parseUsage_readsOpenCodeNativeCacheShape() {
+        var usage = OpenCodeAgentEngine.parseUsage(
+                "{\"input\":10,\"output\":2,\"cache\":{\"read\":4,\"write\":0}}");
+
+        assertEquals(10, usage.getInputTokens());
+        assertEquals(2, usage.getOutputTokens());
+        assertEquals(4, usage.getCachedTokens());
+    }
+
+    @Test
+    void turnScript_extractsUsageFromNestedInfoAndSessionSnapshot() {
+        String script = OpenCodeAgentEngine.turnScript();
+
+        assertTrue(script.contains("usage_find"), script);
+        assertTrue(script.contains("usage_tuple"), script);
+        assertTrue(script.contains("usage_message_id"), script);
+        assertTrue(script.contains("fetch_session_tokens"), script);
+        assertTrue(script.contains("usage_baseline"), script);
+        assertTrue(script.contains("emit_final_usage"), script);
+        assertTrue(script.contains("session.usage.recorded"), script);
+        assertTrue(script.contains("cachedTokens"), script);
+    }
+
+    @Test
     void awaitPrefetchWarmup_ignoresWarmedAndWaitsForPrepared() throws Exception {
         OpenCodeAgentEngine engine = new OpenCodeAgentEngine();
         RedissonClient redisson = mock(RedissonClient.class);

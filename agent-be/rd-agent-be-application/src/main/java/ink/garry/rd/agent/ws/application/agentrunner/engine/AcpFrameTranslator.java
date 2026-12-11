@@ -144,6 +144,8 @@ public class AcpFrameTranslator {
         }
         ChatUsage usage = OpenCodeAgentEngine.parseUsage(rawUsage);
         if (usage != null) {
+            // 同时写 Msg.usage，保证对外 SSE / 开放接口能直接读到 message.usage
+            result.usage(usage);
             Map<String, Object> meta = new HashMap<>(metadata());
             meta.put(MessageMetadataKeys.CHAT_USAGE, usage);
             result.metadata(meta);

@@ -795,7 +795,9 @@ public class OpenCodeAgentEngine {
             JsonNode node = new ObjectMapper().readTree(raw);
             int input = node.path("inputTokens").asInt(node.path("input").asInt(0));
             int output = node.path("outputTokens").asInt(node.path("output").asInt(0));
-            int cached = node.path("cachedTokens").asInt(node.path("cache_read").asInt(0));
+            // OpenCode 原生结构是 cache.read / cache.write，平台结构是 cachedTokens / cache_read
+            int cached = node.path("cachedTokens").asInt(
+                    node.path("cache").path("read").asInt(node.path("cache_read").asInt(0)));
             double time = node.path("time").asDouble(0);
             if (input <= 0 && output <= 0) {
                 return null;
@@ -2092,6 +2094,102 @@ public class OpenCodeAgentEngine {
                 tool_names = {}
                 tool_inputs = {}
                 first_delta_marked = False
+                usage_by_message = {}
+                usage_snapshot = None
+                usage_last = None
+
+                def usage_tuple(obj):
+                    # OpenCode TokenUsage.Info：{input, output, reasoning, cache:{read,write}}
+                    # 兼容平台 camelCase：{inputTokens, outputTokens, cachedTokens}
+                    if not isinstance(obj, dict):
+                        return None
+                    inp = obj.get("inputTokens")
+                    if inp is None:
+                        inp = obj.get("input")
+                    out = obj.get("outputTokens")
+                    if out is None:
+                        out = obj.get("output")
+                    if inp is None and out is None:
+                        return None
+                    cached = obj.get("cachedTokens")
+                    if cached is None and isinstance(obj.get("cache"), dict):
+                        cached = obj.get("cache").get("read")
+                    if cached is None:
+                        cached = obj.get("cache_read")
+                    try:
+                        return (int(inp or 0), int(out or 0), int(cached or 0))
+                    except (TypeError, ValueError):
+                        return None
+
+                def usage_find(obj, depth=0):
+                    # 用量位置在不同版本不一致：顶层 / tokens / info / data / part，逐层兜底
+                    if not isinstance(obj, dict) or depth > 4:
+                        return None
+                    direct = usage_tuple(obj)
+                    if direct is not None:
+                        return direct
+                    for key in ("tokens", "usage", "info", "message", "data", "part"):
+                        child = obj.get(key)
+                        found = usage_find(child, depth + 1) if isinstance(child, dict) else None
+                        if found is not None:
+                            return found
+                    return None
+
+                def usage_message_id(obj, depth=0):
+                    if not isinstance(obj, dict) or depth > 3:
+                        return ""
+                    for key in ("messageID", "messageId"):
+                        val = obj.get(key)
+                        if isinstance(val, str) and val:
+                            return val
+                    for key in ("info", "message", "part"):
+                        child = obj.get(key)
+                        if isinstance(child, dict):
+                            mid = usage_message_id(child, depth + 1)
+                            if mid:
+                                return mid
+                    val = obj.get("id")
+                    return val if isinstance(val, str) and val.startswith("msg_") else ""
+
+                def fetch_session_tokens():
+                    try:
+                        sess = call("GET", "/api/session/" + session_id)
+                        info = sess.get("data") if isinstance(sess.get("data"), dict) else sess
+                        return usage_tuple(info.get("tokens")) if isinstance(info, dict) else None
+                    except Exception:
+                        return None
+
+                def usage_diff(end, base):
+                    if end is None:
+                        return None
+                    if base is None:
+                        return end
+                    diff = (max(0, end[0] - base[0]), max(0, end[1] - base[1]),
+                            max(0, end[2] - base[2]))
+                    return diff if (diff[0] or diff[1] or diff[2]) else None
+
+                def emit_final_usage():
+                    total = None
+                    if usage_by_message:
+                        summary = [0, 0, 0]
+                        for item in usage_by_message.values():
+                            summary[0] += item[0]
+                            summary[1] += item[1]
+                            summary[2] += item[2]
+                        total = tuple(summary)
+                    elif usage_snapshot is not None:
+                        total = usage_diff(usage_snapshot, usage_baseline) or usage_snapshot
+                    elif usage_last is not None:
+                        total = usage_last
+                    if total is not None and (total[0] or total[1] or total[2]):
+                        emit("U" + chr(9) + json.dumps({
+                            "inputTokens": total[0],
+                            "outputTokens": total[1],
+                            "cachedTokens": total[2],
+                        }))
+
+                # 本轮开始前的会话累计用量；结束时做差得到本轮 token（会话跨轮复用）
+                usage_baseline = fetch_session_tokens()
 
                 def emit_form(form_obj):
                     if not isinstance(form_obj, dict):
@@ -2335,10 +2433,18 @@ public class OpenCodeAgentEngine {
                             if piece:
                                 prefix = "T" if kind == "session.text.delta" else "R"
                                 emit(prefix + "\\t" + json.dumps(piece))
-                        usage = data.get("usage") or data.get("tokens")
-                        if isinstance(usage, dict) and (usage.get("inputTokens") or usage.get("outputTokens")
-                                or usage.get("input") or usage.get("output")):
-                            emit("U\\t" + json.dumps(usage))
+                        if kind == "session.usage.recorded":
+                            # 标题/压缩等辅助调用的用量不计入本轮
+                            continue
+                        found_usage = usage_find(data)
+                        if found_usage is not None:
+                            mid = usage_message_id(data)
+                            if mid:
+                                usage_by_message[mid] = found_usage
+                            elif kind.startswith("session.usage."):
+                                usage_snapshot = found_usage
+                            else:
+                                usage_last = found_usage
                         if time.time() - last_poll >= 2.0:
                             poll_forms()
                             last_poll = time.time()
@@ -2346,6 +2452,7 @@ public class OpenCodeAgentEngine {
                             if kind != "session.execution.succeeded":
                                 emit("F\\t" + json.dumps(kind))
                             break
+                emit_final_usage()
                 emit("Z")
                 """;
     }
