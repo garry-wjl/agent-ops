@@ -120,6 +120,8 @@
 | `timestamp` | string? | 时间戳 |
 | `metadata` | object? | 扩展 |
 
+> `usage` 在三类引擎（默认 / OpenCode / ACP）上位置一致：`REASONING` 的 `isLast=true` 末帧携带本轮用量，`AGENT_RESULT.message.usage` 携带同一份本轮汇总；调用方二选一读取即可，**不要**重复累加两处。
+
 ### 4.3 ContentBlock
 
 | type | JSON 要点 | 处理 |

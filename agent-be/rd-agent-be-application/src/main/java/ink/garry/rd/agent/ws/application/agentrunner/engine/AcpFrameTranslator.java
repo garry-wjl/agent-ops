@@ -123,6 +123,7 @@ public class AcpFrameTranslator {
      * @return 需要下发的帧
      */
     public List<AgentInvokeFrame> onEnd() {
+        ChatUsage usage = OpenCodeAgentEngine.parseUsage(rawUsage);
         List<AgentInvokeFrame> frames = new ArrayList<>();
         if (!blocks.isEmpty()) {
             Msg.Builder snapshot = Msg.builder()
@@ -133,6 +134,10 @@ public class AcpFrameTranslator {
             if (agentName != null && !agentName.isBlank()) {
                 snapshot.name(agentName);
             }
+            // 对齐默认引擎：REASONING 末帧携带本轮用量，客户端逐帧读取或按帧累加都能拿到 token
+            if (usage != null) {
+                snapshot.usage(usage);
+            }
             frames.add(AgentInvokeFrame.agent(new Event(EventType.REASONING, snapshot.build(), true)));
         }
         Msg.Builder result = Msg.builder()
@@ -142,8 +147,9 @@ public class AcpFrameTranslator {
         if (agentName != null && !agentName.isBlank()) {
             result.name(agentName);
         }
-        ChatUsage usage = OpenCodeAgentEngine.parseUsage(rawUsage);
         if (usage != null) {
+            // 同时写 Msg.usage，保证对外 SSE / 开放接口能直接读到 message.usage
+            result.usage(usage);
             Map<String, Object> meta = new HashMap<>(metadata());
             meta.put(MessageMetadataKeys.CHAT_USAGE, usage);
             result.metadata(meta);
