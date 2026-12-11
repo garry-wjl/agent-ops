@@ -403,11 +403,14 @@ public class OpenCodeAgentEngine {
                     }
                 });
         if (!failure.isEmpty()) {
+            // 对齐默认引擎：执行失败时已完成的调用也要把 usage 带给客户端，便于结算已发生 token
+            emitStepSnapshot(state, emitter, true);
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
                     "OpenCode 执行失败: " + failure);
         }
         if (!finished[0]) {
             if (state.answer.isEmpty() && !state.emittedTextChunk) {
+                emitStepSnapshot(state, emitter, true);
                 throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "OpenCode 执行超时");
             }
             log.warn("[opencode] stream ended without Z sessionNum={} chars={}",
@@ -675,7 +678,7 @@ public class OpenCodeAgentEngine {
      */
     private static void emitStepSnapshot(StreamEmitState state, FluxSink<AgentInvokeFrame> emitter,
                                          boolean withUsage) {
-        if (state.stepBlocks.isEmpty()) {
+        if (state.stepBlocks.isEmpty() && !(withUsage && state.usage != null)) {
             return;
         }
         Msg.Builder builder = Msg.builder()
@@ -2168,25 +2171,37 @@ public class OpenCodeAgentEngine {
                             max(0, end[2] - base[2]))
                     return diff if (diff[0] or diff[1] or diff[2]) else None
 
-                def emit_final_usage():
-                    total = None
+                def usage_total():
                     if usage_by_message:
                         summary = [0, 0, 0]
                         for item in usage_by_message.values():
                             summary[0] += item[0]
                             summary[1] += item[1]
                             summary[2] += item[2]
-                        total = tuple(summary)
-                    elif usage_snapshot is not None:
-                        total = usage_diff(usage_snapshot, usage_baseline) or usage_snapshot
-                    elif usage_last is not None:
-                        total = usage_last
-                    if total is not None and (total[0] or total[1] or total[2]):
-                        emit("U" + chr(9) + json.dumps({
-                            "inputTokens": total[0],
-                            "outputTokens": total[1],
-                            "cachedTokens": total[2],
-                        }))
+                        return tuple(summary)
+                    if usage_snapshot is not None:
+                        return usage_diff(usage_snapshot, usage_baseline) or usage_snapshot
+                    return usage_last
+
+                usage_sent = {"total": None}
+
+                def emit_usage():
+                    # 与默认引擎一致：用量一拿到就下发，执行中断也能保留已发生调用的 token；
+                    # 重复值不重发，最终汇总由最后一条覆盖。
+                    total = usage_total()
+                    if total is None or not (total[0] or total[1] or total[2]):
+                        return
+                    if usage_sent["total"] == total:
+                        return
+                    usage_sent["total"] = total
+                    emit("U" + chr(9) + json.dumps({
+                        "inputTokens": total[0],
+                        "outputTokens": total[1],
+                        "cachedTokens": total[2],
+                    }))
+
+                def emit_final_usage():
+                    emit_usage()
 
                 # 本轮开始前的会话累计用量；结束时做差得到本轮 token（会话跨轮复用）
                 usage_baseline = fetch_session_tokens()
@@ -2445,6 +2460,7 @@ public class OpenCodeAgentEngine {
                                 usage_snapshot = found_usage
                             else:
                                 usage_last = found_usage
+                            emit_usage()
                         if time.time() - last_poll >= 2.0:
                             poll_forms()
                             last_poll = time.time()

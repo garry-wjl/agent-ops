@@ -45,6 +45,8 @@ class AcpFrameTranslatorTest {
         List<AgentInvokeFrame> end = translator.onEnd();
         assertTrue(OpenCodeAgentEngine.parseUsage("{\"inputTokens\":12,\"outputTokens\":3}") != null,
                 "parseUsage 应能解析 tokens");
+        assertTrue(end.get(0).getAgentEvent().getMessage().getChatUsage() != null,
+                "REASONING 末帧应携带用量，与默认引擎一致");
         assertTrue(end.get(1).getAgentEvent().getMessage().getChatUsage() != null,
                 "AGENT_RESULT 应携带用量，metadata=" + end.get(1).getAgentEvent().getMessage().getMetadata());
         assertTrue(end.get(1).getAgentEvent().getMessage().getUsage() != null,

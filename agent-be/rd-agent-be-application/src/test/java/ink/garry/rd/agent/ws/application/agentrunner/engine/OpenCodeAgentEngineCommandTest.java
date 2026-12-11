@@ -278,6 +278,9 @@ class OpenCodeAgentEngineCommandTest {
         assertTrue(script.contains("fetch_session_tokens"), script);
         assertTrue(script.contains("usage_baseline"), script);
         assertTrue(script.contains("emit_final_usage"), script);
+        // 用量拿到即下发（失败也能保留已发生调用的 token），最终汇总复用同一函数
+        assertTrue(script.contains("emit_usage"), script);
+        assertTrue(script.contains("usage_total"), script);
         assertTrue(script.contains("session.usage.recorded"), script);
         assertTrue(script.contains("cachedTokens"), script);
     }
