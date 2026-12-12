@@ -4,6 +4,7 @@ import cn.hutool.core.lang.Assert;
 import cn.hutool.core.util.StrUtil;
 import ink.garry.rd.agent.ws.client.common.BizCode;
 import ink.garry.rd.agent.ws.client.sandbox.constant.SandboxConstants;
+import ink.garry.rd.agent.ws.client.sandbox.constant.SandboxSpecPreset;
 import ink.garry.rd.agent.ws.client.sandbox.dto.SandboxSpecParam;
 import ink.garry.rd.agent.ws.domain.sandbox.Sandbox;
 import ink.garry.rd.agent.ws.domain.sandbox.factory.SandboxFactory;
@@ -63,13 +64,14 @@ public class SandboxSpecService {
         if (Boolean.FALSE.equals(spec.getEnabled())) {
             return null;
         }
-        // enabled=true 或未传 enabled：需要完整规格
-        BigDecimal cpu = spec.getCpu() != null ? spec.getCpu() : new BigDecimal("0.5");
-        int memoryMb = spec.getMemoryMb() != null ? spec.getMemoryMb() : 1024;
+        // enabled=true 或未传 enabled：只接受三档固定规格
+        SandboxSpecPreset preset = resolvePreset(spec);
+        BigDecimal cpu = preset.getCpu();
+        int memoryMb = preset.getMemoryMb();
         int aliveMinutes = spec.getAliveMinutes() != null ? spec.getAliveMinutes() : 10;
         int maxConcurrent = spec.getMaxConcurrent() != null ? spec.getMaxConcurrent() : 8;
         int idleTtl = spec.getSessionIdleTtlMinutes() != null ? spec.getSessionIdleTtlMinutes() : 10;
-        validateSpec(cpu, memoryMb, aliveMinutes);
+        validateAlive(aliveMinutes);
         final boolean envProvided = spec.getEnv() != null;
         Map<String, String> envNormalized = Map.of();
         if (envProvided) {
@@ -227,17 +229,43 @@ public class SandboxSpecService {
         return name.substring(0, SandboxConstants.NAME_MAX_LENGTH);
     }
 
-    private static void validateSpec(BigDecimal cpu, int memoryMb, int aliveMinutes) {
-        BigDecimal cpuMin = new BigDecimal(SandboxConstants.CPU_MIN);
-        BigDecimal cpuMax = new BigDecimal(SandboxConstants.CPU_MAX);
-        BigDecimal cpuStep = new BigDecimal(SandboxConstants.CPU_STEP);
-        if (cpu.compareTo(cpuMin) < 0 || cpu.compareTo(cpuMax) > 0
-                || cpu.remainder(cpuStep).compareTo(BigDecimal.ZERO) != 0) {
-            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "CPU 需为 0.5 核的整数倍，区间 0.5~16");
+    /**
+     * 解析三档规格：优先 code，其次 CPU/内存精确匹配。
+     * <p>为兼容旧编辑器，缺省 0.5C/1024MB 映射到实际模板对应的 2C4G；其余非预设值拒绝。
+     */
+    static SandboxSpecPreset resolvePreset(SandboxSpecParam spec) {
+        SandboxSpecPreset byCode = SandboxSpecPreset.fromCode(spec.getSpec());
+        if (byCode != null) {
+            if (spec.getCpu() != null && spec.getCpu().compareTo(byCode.getCpu()) != 0) {
+                throw invalidSpec("规格 " + byCode.getCode() + " 与 CPU 不一致");
+            }
+            if (spec.getMemoryMb() != null && spec.getMemoryMb() != byCode.getMemoryMb()) {
+                throw invalidSpec("规格 " + byCode.getCode() + " 与内存不一致");
+            }
+            return byCode;
         }
-        if (memoryMb < SandboxConstants.MEMORY_MIN || memoryMb > SandboxConstants.MEMORY_MAX) {
-            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "内存需在 128~65536 MB 之间");
+        if (StrUtil.isNotBlank(spec.getSpec())) {
+            throw invalidSpec("未知规格：" + spec.getSpec());
         }
+        SandboxSpecPreset byMemory = SandboxSpecPreset.fromCpuMemory(spec.getCpu(), spec.getMemoryMb());
+        if (byMemory != null) {
+            return byMemory;
+        }
+        boolean legacyDefault = (spec.getCpu() == null
+                || spec.getCpu().compareTo(new BigDecimal("0.5")) == 0)
+                && (spec.getMemoryMb() == null || spec.getMemoryMb() == 1024);
+        if (legacyDefault) {
+            log.warn("[sandbox-spec] legacy 0.5C/1024MB mapped to 2C4G");
+            return SandboxSpecPreset.TWO_C_FOUR_G;
+        }
+        throw invalidSpec("沙箱规格仅支持 1C2G / 2C4G / 4C8G");
+    }
+
+    private static BusinessException invalidSpec(String message) {
+        return new BusinessException(BizCode.INVALID_PARAM.getCode(), message);
+    }
+
+    private static void validateAlive(int aliveMinutes) {
         if (aliveMinutes < SandboxConstants.ALIVE_MIN || aliveMinutes > SandboxConstants.ALIVE_MAX) {
             throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "容器存活时间需在 1~1440 分钟之间");
         }

@@ -83,7 +83,8 @@ public class AcpWarmupService {
             // 不写 MCP 文件：桥缺失时按空列表建会话，首问落盘真实工具后由桥按指纹重建；
             // 预热写 "[]" 会覆盖首问已写入的 FunctionCall MCP，导致工具永久不可见。
             bridgeClient.pushWorkspace(instanceId, sessionNum, env, root, files);
-            bridgeClient.ensureBridge(instanceId, sessionNum, env, root);
+            bridgeClient.ensureBridge(instanceId, sessionNum,
+                    sandboxProperties.withLoongsuiteEnv(env), root);
             log.info("[acp] 预热完成 sessionNum={} profile={} costMs={}",
                     sessionNum, profile, System.currentTimeMillis() - started);
         } catch (Exception ex) {

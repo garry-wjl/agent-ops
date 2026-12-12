@@ -202,7 +202,8 @@ public class AcpAgentEngine {
 
                 bridgeClient.pushWorkspace(instanceId, sessionNum, env, root, files);
                 turnArtifactsPushed.set(true);
-                bridgeClient.ensureBridge(instanceId, sessionNum, env, root);
+                bridgeClient.ensureBridge(instanceId, sessionNum,
+                        sandboxProperties.withLoongsuiteEnv(env), root);
                 phase(sessionNum, runId, "acp_bridge_ready", t0);
 
                 // 引擎侧会话是新建的（沙箱重建/续接失败）时，回灌最近历史，避免 Agent 失忆

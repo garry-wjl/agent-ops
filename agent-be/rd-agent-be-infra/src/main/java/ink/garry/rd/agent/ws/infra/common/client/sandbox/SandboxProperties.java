@@ -2,8 +2,11 @@ package ink.garry.rd.agent.ws.infra.common.client.sandbox;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import lombok.Data;
+import lombok.ToString;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
@@ -60,8 +63,17 @@ public class SandboxProperties {
     /** ACS SandboxSet / E2B template 名，默认 {@code code-interpreter}。 */
     private String template = "code-interpreter";
 
-    /** OpenCode 使用的沙箱模板，不替换默认 code-interpreter 池。 */
+    /** OpenCode 使用的沙箱模板，不替换默认 code-interpreter 池；也是规格模板未配置时的兜底。 */
     private String opencodeTemplate = "opencode";
+
+    /** 1C2G 规格对应模板；空则回退 {@link #opencodeTemplate}。 */
+    private String template1c2g = "opencode-1c2g";
+
+    /** 2C4G 规格对应模板；空则回退 {@link #opencodeTemplate}。 */
+    private String template2c4g = "opencode-2c4g";
+
+    /** 4C8G 规格对应模板；空则回退 {@link #opencodeTemplate}。 */
+    private String template4c8g = "opencode-4c8g";
 
     /**
      * 极速版：创建时挂载的 OSS 卷名（同 Team / Region）。
@@ -81,6 +93,14 @@ public class SandboxProperties {
      * 需要与池内 Ready 实例的预启动配置保持一致，才能在领取后直接复用已启动的 server。
      */
     private String opencodeServerPassword = "agentops-opencode";
+
+    /**
+     * LoongSuite（Agent Loop）采集配置。
+     * <p>
+     * 模板构建阶段只安装 installer；运行时由 BE 把凭证注入沙箱进程，
+     * 禁止把凭证写入模板、Agent 配置或工作区文件。
+     */
+    private LoongSuite loongsuite = new LoongSuite();
 
     /**
      * 是否启用 OpenCode 池级 provider 预热（按模型维度预领取并 dummy prompt）。
@@ -118,8 +138,13 @@ public class SandboxProperties {
     /** 长任务期间续期间隔（秒），默认 60。 */
     private int keepAliveIntervalSeconds = 60;
 
-    /** 每次续期把容器到期时间推后的分钟数，默认 60。 */
-    private int renewalMinutes = 60;
+    /**
+     * 每次续期把容器到期时间推后的分钟数，默认 10，与 {@link #ttlMinutes} 对齐。
+     * <p>
+     * 该值同时是轮次结束后的空闲回收窗口：轮内每 {@link #keepAliveIntervalSeconds} 秒续一次，
+     * 轮次结束停止续期，容器在最后一次续期后该时长到期。
+     */
+    private int renewalMinutes = 10;
 
     /** SDK HTTP 请求超时（秒），默认 30。 */
     private int requestTimeoutSeconds = 30;
@@ -163,6 +188,24 @@ public class SandboxProperties {
      * 越界不下发，避免沙箱卡在 {@code InplaceUpdating/dead} 把预热池打挂。
      */
     private InplaceResize inplaceResize = new InplaceResize();
+
+    /**
+     * LoongSuite collector 运行时配置。
+     */
+    @Data
+    public static class LoongSuite {
+
+        /** 是否启用运行时 collector；关闭时不向沙箱注入任何凭证。 */
+        private boolean enabled = false;
+
+        /** SLS API Key；只允许环境变量注入。 */
+        @ToString.Exclude
+        private String slsApiKey;
+
+        /** CMS License Key；只允许环境变量注入。 */
+        @ToString.Exclude
+        private String cmsLicenseKey;
+    }
 
     /** 原地 resize 开关与边界（默认按当前 0.5C/1Gi 预热池的 ACS 原地范围）。 */
     @Data
@@ -223,6 +266,57 @@ public class SandboxProperties {
     /** 是否 OpenSandbox 后端（且非 mock）。 */
     public boolean isOpenSandbox() {
         return !mock && !isAcs() && !isFast();
+    }
+
+    /**
+     * collector 需要注入沙箱进程的凭证环境；未启用或凭证为空时返回空表。
+     */
+    public Map<String, String> loongsuiteEnv() {
+        if (loongsuite == null || !loongsuite.isEnabled()) {
+            return Map.of();
+        }
+        Map<String, String> env = new LinkedHashMap<>();
+        if (loongsuite.getSlsApiKey() != null && !loongsuite.getSlsApiKey().isBlank()) {
+            env.put("LOONGSUITE_SLS_API_KEY", loongsuite.getSlsApiKey().trim());
+        }
+        if (loongsuite.getCmsLicenseKey() != null && !loongsuite.getCmsLicenseKey().isBlank()) {
+            env.put("LOONGSUITE_PILOT_CMS_LICENSE_KEY", loongsuite.getCmsLicenseKey().trim());
+        }
+        return env;
+    }
+
+    /**
+     * 把 LoongSuite 凭证叠加到一次性的沙箱执行环境；无凭证时原样返回，避免改动调用方 map。
+     */
+    public Map<String, String> withLoongsuiteEnv(Map<String, String> env) {
+        Map<String, String> credentials = loongsuiteEnv();
+        if (credentials.isEmpty()) {
+            return env;
+        }
+        Map<String, String> merged = new LinkedHashMap<>(env == null ? Map.of() : env);
+        merged.putAll(credentials);
+        return merged;
+    }
+
+    /**
+     * 按三档规格解析沙箱模板：仅精确匹配 1C2G / 2C4G / 4C8G；
+     * 非预设规格或对应模板未配置时返回 {@code fallback}。
+     */
+    public String resolveSandboxTemplate(BigDecimal cpu, Integer memoryMb, String fallback) {
+        if (cpu == null || memoryMb == null || memoryMb <= 0) {
+            return fallback;
+        }
+        String configured;
+        if (cpu.compareTo(BigDecimal.ONE) == 0 && memoryMb == 2048) {
+            configured = template1c2g;
+        } else if (cpu.compareTo(new BigDecimal("2")) == 0 && memoryMb == 4096) {
+            configured = template2c4g;
+        } else if (cpu.compareTo(new BigDecimal("4")) == 0 && memoryMb == 8192) {
+            configured = template4c8g;
+        } else {
+            return fallback;
+        }
+        return configured == null || configured.isBlank() ? fallback : configured.trim();
     }
 
     /**

@@ -1,10 +1,11 @@
 /**
  * Agent 编辑页「沙箱」独立区块。
  * 放在系统提示词与「工具与上下文」之间，不进 Tab。默认开启。
- * 启用后可配置规格、容器环境变量，以及 Invoke 请求头→环境变量映射。
+ * 启用后选择三档固定规格，并配置容器环境变量与 Invoke 请求头→环境变量映射。
  */
-import { Button, Empty, Input, InputNumber, Space, Switch, Typography } from 'antd';
+import { Button, Empty, Input, Radio, Space, Switch, Typography } from 'antd';
 import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons';
+import type { SandboxSpecLevel } from '@/types';
 import type { ToolsContextValue } from './ToolsContextSection';
 
 const COLOR = {
@@ -13,13 +14,59 @@ const COLOR = {
   border: '#E2E8F0',
 } as const;
 
+/** 三档固定规格；与后端 SandboxSpecPreset 保持一致。 */
+export interface SandboxSpecOption {
+  level: SandboxSpecLevel;
+  label: string;
+  cpu: number;
+  memoryMb: number;
+}
+
+export const SANDBOX_SPEC_OPTIONS: readonly SandboxSpecOption[] = [
+  { level: '1C2G', label: '1核2G', cpu: 1, memoryMb: 2048 },
+  { level: '2C4G', label: '2核4G', cpu: 2, memoryMb: 4096 },
+  { level: '4C8G', label: '4核8G', cpu: 4, memoryMb: 8192 },
+] as const;
+
+/** 新建 Agent 默认 2核4G（与当前 OpenCode 模板一致）。 */
+export const DEFAULT_SANDBOX_SPEC_LEVEL: SandboxSpecLevel = '2C4G';
+
+/** 按规格编码取固定值；未知编码回退默认档。 */
+export function sandboxSpecOption(level?: string | null): SandboxSpecOption {
+  return (
+    SANDBOX_SPEC_OPTIONS.find((option) => option.level === level) ??
+    SANDBOX_SPEC_OPTIONS.find((option) => option.level === DEFAULT_SANDBOX_SPEC_LEVEL)!
+  );
+}
+
+/** 从沙箱资产 CPU/内存反推规格档位；旧规格（如 0.5C/1G）回退默认档。 */
+export function resolveSandboxSpecLevel(
+  cpu?: number | null,
+  memoryMb?: number | null,
+): SandboxSpecLevel {
+  return (
+    SANDBOX_SPEC_OPTIONS.find(
+      (option) => option.cpu === cpu && option.memoryMb === memoryMb,
+    )?.level ?? DEFAULT_SANDBOX_SPEC_LEVEL
+  );
+}
+
+/** 规格展示文案；非三档旧值标注「旧规格」。 */
+export function sandboxSpecLabel(
+  cpu?: number | null,
+  memoryMb?: number | null,
+): string {
+  const matched = SANDBOX_SPEC_OPTIONS.find(
+    (option) => option.cpu === cpu && option.memoryMb === memoryMb,
+  );
+  if (matched) return matched.label;
+  return `${cpu ?? '-'} 核 / ${memoryMb ?? '-'} MB（旧规格）`;
+}
+
 /** 新建 Agent 时的沙箱默认值（默认开启）。 */
 export const DEFAULT_SANDBOX_SPEC = {
   sandboxEnabled: true,
-  sandboxCpu: 0.5,
-  sandboxMemoryMb: 1024,
-  sandboxAliveMinutes: 10,
-  sandboxMaxConcurrent: 8,
+  sandboxSpecLevel: DEFAULT_SANDBOX_SPEC_LEVEL,
   sandboxEnv: [] as SandboxEnvRow[],
   headerEnvInjectEnabled: false,
   headerEnvMappings: [] as HeaderEnvMappingRow[],
@@ -87,6 +134,7 @@ export default function SandboxSpecSection({
 }: SandboxSpecSectionProps) {
   const patch = (p: Partial<ToolsContextValue>) => onChange({ ...value, ...p });
   const enabled = value.sandboxEnabled !== false;
+  const selectedSpec = sandboxSpecOption(value.sandboxSpecLevel);
   const envRows = value.sandboxEnv ?? [];
   const headerInject = Boolean(value.headerEnvInjectEnabled);
   const headerRows = value.headerEnvMappings ?? [];
@@ -122,7 +170,7 @@ export default function SandboxSpecSection({
   return (
     <div style={{ maxWidth: 880, display: 'flex', flexDirection: 'column', gap: 12 }}>
       <Typography.Text type="secondary" style={{ fontSize: 13 }}>
-        为本 Agent 独占配置沙箱规格（存元数据）。真正容器在创建会话时启动；可在沙箱管理只读查看。
+        为本 Agent 配置沙箱规格。规格决定容器资源与对应沙箱模板；真正容器在创建会话时启动，可在沙箱管理只读查看。
       </Typography.Text>
       <Space align="center">
         <span style={{ color: COLOR.textSecondary }}>启用沙箱</span>
@@ -131,13 +179,8 @@ export default function SandboxSpecSection({
           onChange={(checked) =>
             patch({
               sandboxEnabled: checked,
-              sandboxCpu: value.sandboxCpu ?? DEFAULT_SANDBOX_SPEC.sandboxCpu,
-              sandboxMemoryMb:
-                value.sandboxMemoryMb ?? DEFAULT_SANDBOX_SPEC.sandboxMemoryMb,
-              sandboxAliveMinutes:
-                value.sandboxAliveMinutes ?? DEFAULT_SANDBOX_SPEC.sandboxAliveMinutes,
-              sandboxMaxConcurrent:
-                value.sandboxMaxConcurrent ?? DEFAULT_SANDBOX_SPEC.sandboxMaxConcurrent,
+              sandboxSpecLevel:
+                value.sandboxSpecLevel ?? DEFAULT_SANDBOX_SPEC.sandboxSpecLevel,
               sandboxEnv: value.sandboxEnv ?? [],
               headerEnvInjectEnabled: value.headerEnvInjectEnabled ?? false,
               headerEnvMappings: value.headerEnvMappings ?? [],
@@ -152,46 +195,37 @@ export default function SandboxSpecSection({
       </Space>
       {enabled ? (
         <>
-          <Space wrap size="middle">
-            <span>
-              CPU（核）{' '}
-              <InputNumber
-                min={0.5}
-                max={16}
-                step={0.5}
-                value={value.sandboxCpu ?? DEFAULT_SANDBOX_SPEC.sandboxCpu}
-                onChange={(v) => patch({ sandboxCpu: Number(v) || 0.5 })}
-              />
-            </span>
-            <span>
-              内存（MB）{' '}
-              <InputNumber
-                min={128}
-                max={65536}
-                step={128}
-                value={value.sandboxMemoryMb ?? DEFAULT_SANDBOX_SPEC.sandboxMemoryMb}
-                onChange={(v) => patch({ sandboxMemoryMb: Number(v) || 1024 })}
-              />
-            </span>
-            <span>
-              存活（分钟）{' '}
-              <InputNumber
-                min={1}
-                max={1440}
-                value={value.sandboxAliveMinutes ?? DEFAULT_SANDBOX_SPEC.sandboxAliveMinutes}
-                onChange={(v) => patch({ sandboxAliveMinutes: Number(v) || 10 })}
-              />
-            </span>
-            <span>
-              最大并发{' '}
-              <InputNumber
-                min={1}
-                max={64}
-                value={value.sandboxMaxConcurrent ?? DEFAULT_SANDBOX_SPEC.sandboxMaxConcurrent}
-                onChange={(v) => patch({ sandboxMaxConcurrent: Number(v) || 8 })}
-              />
-            </span>
-          </Space>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <span style={{ color: COLOR.textSecondary }}>沙箱规格</span>
+            <Radio.Group
+              value={selectedSpec.level}
+              onChange={(e) =>
+                patch({ sandboxSpecLevel: e.target.value as SandboxSpecLevel })
+              }
+              style={{ display: 'flex', gap: 12, width: '100%' }}
+            >
+              {SANDBOX_SPEC_OPTIONS.map((option) => (
+                <Radio.Button
+                  key={option.level}
+                  value={option.level}
+                  style={{
+                    flex: 1,
+                    height: 'auto',
+                    padding: '12px 16px',
+                    textAlign: 'left',
+                  }}
+                >
+                  <div style={{ fontWeight: 600 }}>{option.label}</div>
+                  <div style={{ fontSize: 12, color: COLOR.textMuted, marginTop: 2 }}>
+                    {option.cpu} vCPU · {option.memoryMb / 1024} GB 内存
+                  </div>
+                </Radio.Button>
+              ))}
+            </Radio.Group>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              平台按所选规格自动匹配对应沙箱模板；切换规格对新会话生效。
+            </Typography.Text>
+          </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <Typography.Text style={{ color: COLOR.textSecondary, fontSize: 13 }}>
               环境变量

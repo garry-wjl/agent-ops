@@ -894,22 +894,26 @@ public class OpenCodeAgentEngine {
                 return pooled;
             }
         }
+        String chosenTemplate = target == null || StrUtil.isBlank(target.template())
+                ? sandboxProperties.getOpencodeTemplate() : target.template();
         try {
             long t = System.currentTimeMillis();
             String created = sandboxContainerGateway.createWithTemplate(
                     target == null ? null : target.cpu(), target == null ? 0 : target.memoryMb(),
                     (int) sandboxProperties.getTtlMinutes(),
-                    null, env, sandboxProperties.getOpencodeTemplate());
+                    null, env, chosenTemplate);
             bucket.set(created, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
             timing.phase("sandbox_created id=" + created + " costMs=" + (System.currentTimeMillis() - t)
-                    + (target == null ? "" : " spec=" + target.cpu().toPlainString() + "C/" + target.memoryMb() + "MB"));
+                    + (target == null ? "" : " spec=" + target.cpu().toPlainString() + "C/" + target.memoryMb() + "MB")
+                    + " template=" + chosenTemplate);
             return created;
         } catch (RuntimeException ex) {
-            if (target != null) {
+            if (target != null && StrUtil.isBlank(target.template())) {
                 log.warn("[opencode] create with spec={}C/{}MB failed, fallback default: {}",
                         target.cpu().toPlainString(), target.memoryMb(), ex.getMessage());
                 return createDefaultSandbox(bucket, env);
             }
+            log.warn("[opencode] create with template={} failed: {}", chosenTemplate, ex.getMessage());
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "会话工作目录不可用");
         }
     }
@@ -947,7 +951,8 @@ public class OpenCodeAgentEngine {
             if (cpu.compareTo(new BigDecimal("0.5")) == 0 && memoryMb == 1024) {
                 return null;
             }
-            return new TargetSpec(cpu, memoryMb);
+            return new TargetSpec(cpu, memoryMb,
+                    sandboxProperties.resolveSandboxTemplate(cpu, memoryMb, null));
         } catch (Exception ex) {
             log.warn("[opencode] resolve target spec failed ref={}: {}",
                     snapshot.getSandboxRef(), ex.getMessage());
@@ -955,8 +960,8 @@ public class OpenCodeAgentEngine {
         }
     }
 
-    /** 目标规格：CPU 核数 / 内存 MB。 */
-    private record TargetSpec(BigDecimal cpu, int memoryMb) {
+    /** 目标规格：CPU 核数 / 内存 MB / 规格模板（旧规格为空，走默认模板）。 */
+    private record TargetSpec(BigDecimal cpu, int memoryMb, String template) {
     }
 
     /**
@@ -1186,7 +1191,8 @@ public class OpenCodeAgentEngine {
                 + " bytes=" + bundleJson.length());
         String unpack = unpackBundleCommand(root, startServe);
         long tu = System.currentTimeMillis();
-        OpenSandboxCommandResult applied = execBridge.exec(instanceId, sessionNum, env,
+        Map<String, String> execEnv = startServe ? sandboxProperties.withLoongsuiteEnv(env) : env;
+        OpenSandboxCommandResult applied = execBridge.exec(instanceId, sessionNum, execEnv,
                 sandboxProperties.getTtlMinutes(), unpack);
         String serveOut = applied.stdout() == null ? "" : applied.stdout().trim();
         timing.phase("unpack" + (startServe ? "+serve" : "") + " costMs="
@@ -1325,7 +1331,8 @@ public class OpenCodeAgentEngine {
     private String ensureServeReady(String instanceId, String sessionNum, Map<String, String> env, String root,
                                   TimingCtx timing) throws Exception {
         long ts = System.currentTimeMillis();
-        OpenSandboxCommandResult started = execBridge.exec(instanceId, sessionNum, env,
+        OpenSandboxCommandResult started = execBridge.exec(instanceId, sessionNum,
+                sandboxProperties.withLoongsuiteEnv(env),
                 sandboxProperties.getTtlMinutes(),
                 "cd " + shellQuote(root)
                         + " && { chmod 600 .agentops-env 2>/dev/null || true; } && bash .agentops-serve.sh");

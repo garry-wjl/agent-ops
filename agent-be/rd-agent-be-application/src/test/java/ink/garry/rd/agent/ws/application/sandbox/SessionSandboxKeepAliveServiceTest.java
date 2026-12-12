@@ -1,5 +1,6 @@
 package ink.garry.rd.agent.ws.application.sandbox;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -18,6 +19,15 @@ import org.redisson.api.RedissonClient;
  * 长任务沙箱续期：容器到期时间后移 + 绑定 key 滑动 TTL。
  */
 class SessionSandboxKeepAliveServiceTest {
+
+    @Test
+    @DisplayName("默认续期窗口与 TTL 对齐为 10 分钟")
+    void defaults_matchTenMinuteIdleWindow() {
+        SandboxProperties properties = new SandboxProperties();
+
+        assertEquals(10L, properties.getTtlMinutes());
+        assertEquals(10, properties.getRenewalMinutes());
+    }
 
     @Test
     @DisplayName("续期容器并滑动 Redis 绑定 TTL")
@@ -45,7 +55,7 @@ class SessionSandboxKeepAliveServiceTest {
     void renewOnce_skipsBindingWhenContainerRenewFails() {
         SandboxContainerGateway gateway = mock(SandboxContainerGateway.class);
         RedissonClient redissonClient = mock(RedissonClient.class);
-        doThrow(new IllegalStateException("dead")).when(gateway).renew("ins1", 60);
+        doThrow(new IllegalStateException("dead")).when(gateway).renew("ins1", 10);
 
         SessionSandboxKeepAliveService service =
                 new SessionSandboxKeepAliveService(gateway, new SandboxProperties(), redissonClient);

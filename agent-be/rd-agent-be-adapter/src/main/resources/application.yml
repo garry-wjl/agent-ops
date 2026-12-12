@@ -206,12 +206,23 @@ sandbox:
   image: ${SANDBOX_IMAGE:opensandbox/code-interpreter:v1.0.2}
   template: ${SANDBOX_TEMPLATE:code-interpreter}
   opencode-template: ${SANDBOX_OPENCODE_TEMPLATE:opencode}
+  # Agent 沙箱三档规格对应模板；仅在精确匹配对应 CPU/内存时使用。
+  # 模板须先在沙箱平台创建；缺失时对应规格的会话创建会直接失败，不会降级到其他规格。
+  template-1c2g: ${SANDBOX_TEMPLATE_1C2G:opencode-1c2g}
+  template-2c4g: ${SANDBOX_TEMPLATE_2C4G:opencode-2c4g}
+  template-4c8g: ${SANDBOX_TEMPLATE_4C8G:opencode-4c8g}
   # 极速版：创建时挂载的 OSS 卷名（同 Team/Region）；为空不挂载
   e2b-volume-name: ${SANDBOX_E2B_VOLUME_NAME:}
   # 极速版：OSS 卷容器内挂载路径；未显式配置 workspace-root 时作为工作区根
   e2b-volume-mount-path: ${SANDBOX_E2B_VOLUME_MOUNT_PATH:/home/user/workspace}
   # 需与 opencode 预热池模板里的 serve 启动密码保持一致，领取后才能直接复用已启动 server
   opencode-server-password: ${SANDBOX_OPENCODE_SERVER_PASSWORD:agentops-opencode}
+  # LoongSuite / Agent Loop：模板只装 installer，运行时把凭证注入沙箱进程并拉起 collector。
+  # 凭证必须走 K8s Secret / 环境变量，禁止写入模板或 Agent 配置。
+  loongsuite:
+    enabled: ${LOONGSUITE_ENABLED:false}
+    sls-api-key: ${LOONGSUITE_SLS_API_KEY:}
+    cms-license-key: ${LOONGSUITE_CMS_LICENSE_KEY:}
   # 池级 provider 预热（按模型维度）：BE 预领取并 dummy /prompt，会话优先取温实例
   opencode-pool-warmup-enabled: ${SANDBOX_OPENCODE_POOL_WARMUP_ENABLED:true}
   opencode-pool-warmup-model-nums: ${SANDBOX_OPENCODE_POOL_WARMUP_MODEL_NUMS:}
@@ -221,9 +232,9 @@ sandbox:
   workspace-root: ${SANDBOX_WORKSPACE_ROOT:}
   # 容器存活 / Redis 映射 / 滑动续期窗口（分钟），默认 10
   ttl-minutes: ${SANDBOX_TTL_MINUTES:10}
-  # 长任务期间续期：每 60s 把容器到期时间推后 60 分钟
+  # 长任务期间续期：每 60s 把容器到期时间推后 10 分钟；轮次结束停止续期，10 分钟后回收
   keep-alive-interval-seconds: ${SANDBOX_KEEP_ALIVE_INTERVAL_SECONDS:60}
-  renewal-minutes: ${SANDBOX_RENEWAL_MINUTES:60}
+  renewal-minutes: ${SANDBOX_RENEWAL_MINUTES:10}
   request-timeout-seconds: ${SANDBOX_REQUEST_TIMEOUT_SECONDS:30}
   # E2B 领取/就绪超时（秒），需小于 request-timeout，避免 manager 长时间不返回
   e2b-claim-timeout-seconds: ${SANDBOX_E2B_CLAIM_TIMEOUT_SECONDS:25}

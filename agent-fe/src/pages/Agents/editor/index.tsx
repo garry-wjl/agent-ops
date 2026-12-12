@@ -60,9 +60,12 @@ import ToolsContextSection, {
 } from '../components/ToolsContextSection';
 import SandboxSpecSection, {
   DEFAULT_SANDBOX_SPEC,
+  DEFAULT_SANDBOX_SPEC_LEVEL,
   envRecordToRows,
   envRowsToRecord,
   headerEnvMappingsToParam,
+  resolveSandboxSpecLevel,
+  sandboxSpecOption,
 } from '../components/SandboxSpecSection';
 import type { AssetOption } from '../components/AssetPickerModal';
 import PromptPickerModal from '../components/PromptPickerModal';
@@ -296,10 +299,7 @@ export default function AgentEditorPage() {
                 : (snap?.toolNums ?? []).map((n) => ({ toolNum: n })),
             sandboxRef: snap?.sandboxRef,
             sandboxEnabled: Boolean(snap?.sandboxRef),
-            sandboxCpu: 0.5,
-            sandboxMemoryMb: 1024,
-            sandboxAliveMinutes: 10,
-            sandboxMaxConcurrent: 8,
+            sandboxSpecLevel: DEFAULT_SANDBOX_SPEC_LEVEL,
             sandboxEnv: [],
             headerEnvInjectEnabled: snap?.headerEnvInjectEnabled ?? false,
             headerEnvMappings: (snap?.headerEnvMappings ?? []).map((m) => ({
@@ -319,10 +319,7 @@ export default function AgentEditorPage() {
                   ...d.ctx,
                   sandboxEnabled: true,
                   sandboxRef: s.num,
-                  sandboxCpu: s.cpu ?? 0.5,
-                  sandboxMemoryMb: s.memoryMb ?? 1024,
-                  sandboxAliveMinutes: s.aliveMinutes ?? 10,
-                  sandboxMaxConcurrent: s.maxConcurrent ?? 8,
+                  sandboxSpecLevel: resolveSandboxSpecLevel(s.cpu, s.memoryMb),
                   sandboxEnv: envRecordToRows(s.env),
                 },
               }));
@@ -362,14 +359,16 @@ export default function AgentEditorPage() {
     return null;
   };
 
-  const buildSandboxSpec = () => ({
-    enabled: Boolean(draft.ctx.sandboxEnabled),
-    cpu: draft.ctx.sandboxCpu ?? 0.5,
-    memoryMb: draft.ctx.sandboxMemoryMb ?? 1024,
-    aliveMinutes: draft.ctx.sandboxAliveMinutes ?? 10,
-    maxConcurrent: draft.ctx.sandboxMaxConcurrent ?? 8,
-    env: envRowsToRecord(draft.ctx.sandboxEnv) ?? {},
-  });
+  const buildSandboxSpec = () => {
+    const spec = sandboxSpecOption(draft.ctx.sandboxSpecLevel);
+    return {
+      enabled: Boolean(draft.ctx.sandboxEnabled),
+      spec: spec.level,
+      cpu: spec.cpu,
+      memoryMb: spec.memoryMb,
+      env: envRowsToRecord(draft.ctx.sandboxEnv) ?? {},
+    };
+  };
 
   /** 组装提交快照 / 入参。Harness 不消费的字段在此剥掉。 */
   const buildSnapshot = (): ConfigSnapshot =>

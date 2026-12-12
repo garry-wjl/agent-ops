@@ -73,6 +73,7 @@ import CfgVersionHistoryTab from './CfgVersionHistoryTab';
 import A2aVersionHistoryTab from './A2aVersionHistoryTab';
 import SessionHistoryTab from './SessionHistoryTab';
 import { ModelMetaCard } from '../components/EditorShared';
+import { sandboxSpecLabel } from '../components/SandboxSpecSection';
 import { toolBindingKey, groupMountableChildren } from '../components/toolBinding';
 
 const COLOR = {
@@ -247,7 +248,7 @@ export default function AgentDetailPage() {
       { key: 'modelCfg', label: '模型配置' },
       { key: 'skillCfg', label: 'Skill 配置' },
       { key: 'mcpCfg', label: '工具配置' },
-      { key: 'sandboxCfg', label: '沙箱配置' },
+      { key: 'sandboxCfg', label: '沙箱规格' },
       { key: 'apiInfo', label: 'API 信息' },
       { key: 'apiKey', label: '秘钥管理' },
       { key: 'sessions', label: '会话历史' },
@@ -1004,7 +1005,7 @@ function ToolCfgTab({
   );
 }
 
-/** 2026-06-11 配置优化：CONFIG 模式 - 沙箱配置 Tab（按 sandboxRef 反查沙箱管理） */
+/** 2026-06-11 配置优化：CONFIG 模式 - 沙箱规格 Tab（按 sandboxRef 反查沙箱管理） */
 function SandboxCfgTab({
   detail,
   sandboxes,
@@ -1030,8 +1031,11 @@ function SandboxCfgTab({
       <Field label="沙箱名称" value={sb.name} />
       <Field label="沙箱编号" value={sb.num} mono />
       <Field label="类型" value={sb.type} />
-      <Field label="规格" value={`${sb.cpu} 核 / ${sb.memoryMb} MB`} />
+      <Field label="规格" value={sandboxSpecLabel(sb.cpu, sb.memoryMb)} />
       <Field label="状态" value={sb.status} />
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        平台按规格自动匹配对应沙箱模板；切换规格后对新会话生效。
+      </Typography.Text>
     </div>
   );
 }
