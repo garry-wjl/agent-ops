@@ -628,12 +628,12 @@ export interface AgentPageQuery
   pageNo: number;
   pageSize: number;
 }
-/** ACP 引擎画像选项（与后端 AcpEngineProfile 对齐） */
+/**
+ * ACP 引擎画像选项（与后端 AcpEngineProfile 对齐）。
+ * 当前仅开放 OpenCode；其余画像待接入验证后逐步开通。
+ */
 export const ENGINE_PROFILES: { value: string; label: string }[] = [
   { value: 'OPENCODE', label: 'OpenCode' },
-  { value: 'CODEBUDDY', label: 'CodeBuddy' },
-  { value: 'QWEN_CODE', label: 'Qwen Code' },
-  { value: 'CLAUDE_CODE', label: 'Claude Code' },
 ];
 
 /**
