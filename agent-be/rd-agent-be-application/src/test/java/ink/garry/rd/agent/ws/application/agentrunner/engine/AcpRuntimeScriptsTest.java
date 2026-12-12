@@ -128,6 +128,21 @@ class AcpRuntimeScriptsTest {
     }
 
     @Test
+    @DisplayName("新沙箱续接失效会话（session not found）时清指针并重建会话重试一次")
+    void bridgeScript_recoversLostSession() throws Exception {
+        Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");
+        Assumptions.assumeTrue(Files.exists(tpl), "脚本模板不在预期路径，跳过");
+        String script = Files.readString(tpl, StandardCharsets.UTF_8);
+
+        assertThat(script).contains("def clear_session():");
+        assertThat(script).contains("def is_session_lost(error):");
+        assertThat(script).contains("\"session not found\" in message");
+        assertThat(script).contains("engine.forwarded == 0 and is_session_lost(err)");
+        assertThat(script).contains("clear_session()");
+        assertThat(script).contains("会话在引擎侧不存在，重建会话后重试本轮");
+    }
+
+    @Test
     @DisplayName("桥轮次 finally 同时删除 turn JSON 与 turn.sh，避免密钥残留")
     void bridgeScript_deletesTurnShInFinally() throws Exception {
         Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");
@@ -136,6 +151,21 @@ class AcpRuntimeScriptsTest {
 
         assertThat(script).contains("ENV_TURN_SH_FILE = \".agentops-env.turn.sh\"");
         assertThat(script).contains("for name in (ENV_TURN_FILE, ENV_TURN_SH_FILE):");
+    }
+
+    @Test
+    @DisplayName("turn 客户端下发 attachments，桥以 file:// resource_link 组块")
+    void attachmentScripts_useResourceLink() throws Exception {
+        Path turn = ENGINE_DIR.resolve("acp-turn.py.tpl");
+        Path bridge = ENGINE_DIR.resolve("acp-bridge.py.tpl");
+        Assumptions.assumeTrue(Files.exists(turn) && Files.exists(bridge), "脚本模板不在预期路径，跳过");
+
+        assertThat(Files.readString(turn, StandardCharsets.UTF_8))
+                .contains("ATTACHMENTS_FILE = \".agentops-attachments.json\"")
+                .contains("\"attachments\": attachments");
+        assertThat(Files.readString(bridge, StandardCharsets.UTF_8))
+                .contains("\"type\": \"resource_link\"")
+                .contains("attachment.get(\"uri\")");
     }
 
     @Test

@@ -220,6 +220,47 @@ class AcsE2bSandboxClientTest {
     }
 
     @Test
+    void createFastPostsVolumeMountsAndOmitsAcsMetadata() {
+        props.setProvider("fast");
+        props.setE2bVolumeName("garry-oss-agent");
+        props.setE2bVolumeMountPath("/home/user/workspace");
+
+        client.create(new BigDecimal("0.5"), 1024, 10, Map.of("K", "V"), "opencode-v242", null);
+
+        String body = lastCreateBody.get();
+        assertTrue(body != null && body.contains("\"volumeMounts\""), body);
+        assertTrue(body.contains("\"name\":\"garry-oss-agent\""), body);
+        assertTrue(body.contains("\"path\":\"/home/user/workspace\""), body);
+        assertFalse(body.contains("csi-volume-config"), body);
+        assertFalse(body.contains("e2b.agents.kruise.io/claim-timeout-seconds"), body);
+        assertFalse(body.contains("cpu-request"), body);
+    }
+
+    @Test
+    void createFastOmitsVolumeMountsWhenNoVolumeName() {
+        props.setProvider("fast");
+        props.setE2bVolumeName("");
+
+        client.create(new BigDecimal("0.5"), 1024, 10, Map.of(), "opencode-v242", null);
+
+        String body = lastCreateBody.get();
+        assertTrue(body != null && !body.contains("volumeMounts"), body);
+    }
+
+    @Test
+    void fastWorkspaceRootUsesMountPath() {
+        props.setProvider("fast");
+        props.setE2bVolumeMountPath("/home/user/workspace");
+        assertEquals("/home/user/workspace", props.resolveWorkspaceRoot());
+
+        props.setE2bVolumeMountPath("");
+        assertEquals("/home/user", props.resolveWorkspaceRoot());
+
+        props.setWorkspaceRoot("/custom/root");
+        assertEquals("/custom/root", props.resolveWorkspaceRoot());
+    }
+
+    @Test
     void execRejectsNullSandboxId() {
         IOException ex = assertThrows(IOException.class, () -> client.exec(null, "echo hi"));
         assertTrue(ex.getMessage() != null && ex.getMessage().contains("sandboxId"), ex.getMessage());

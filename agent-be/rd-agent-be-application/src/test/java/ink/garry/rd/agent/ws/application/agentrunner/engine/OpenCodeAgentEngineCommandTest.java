@@ -102,6 +102,8 @@ class OpenCodeAgentEngineCommandTest {
         assertTrue(script.contains(".agentops-env.turn"));
         assertTrue(script.contains(".agentops-env.turn.sh"));
         assertTrue(script.contains("0o600"));
+        // ossfs2 卷不支持 chmod，必须吞掉 OSError，否则解包中断、serve 起不来
+        assertTrue(script.contains("except OSError:"));
     }
 
     @Test

@@ -14,7 +14,8 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * {@link #provider}：
  * <ul>
  *   <li>{@code opensandbox} — 既有 OpenSandbox SDK（默认，兼容存量）；</li>
- *   <li>{@code acs} — ACS Agent Sandbox（E2B / ack-sandbox-manager）。</li>
+ *   <li>{@code acs} — ACS Agent Sandbox 容器版（E2B / ack-sandbox-manager）；</li>
+ *   <li>{@code fast} — Agent Sandbox 极速版（E2B 托管协议，公网 API）。</li>
  * </ul>
  * 会话级 OSS subPath 隔离已下线：{@link OssWorkspace#enabled} 应保持 {@code false}。
  */
@@ -23,7 +24,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 public class SandboxProperties {
 
     /**
-     * 沙箱后端：{@code opensandbox}（默认）或 {@code acs}。
+     * 沙箱后端：{@code opensandbox}（默认）、{@code acs} 或 {@code fast}。
      * {@code sandbox.mock=true} 时强制走本机 Docker，忽略本字段。
      */
     private String provider = "opensandbox";
@@ -61,6 +62,18 @@ public class SandboxProperties {
 
     /** OpenCode 使用的沙箱模板，不替换默认 code-interpreter 池。 */
     private String opencodeTemplate = "opencode";
+
+    /**
+     * 极速版：创建时挂载的 OSS 卷名（同 Team / Region）。
+     * <p>为空则不挂载；仅 {@code provider=fast} 生效。
+     */
+    private String e2bVolumeName;
+
+    /**
+     * 极速版：OSS 卷在容器内的挂载路径，默认 {@code /home/user/workspace}。
+     * <p>{@link #workspaceRoot} 未显式配置时，极速版用它作为工作区根。
+     */
+    private String e2bVolumeMountPath = "/home/user/workspace";
 
     /**
      * OpenCode HTTP serve 认证密码。
@@ -197,22 +210,34 @@ public class SandboxProperties {
         private String pvcClaimName;
     }
 
-    /** 是否 ACS 后端。 */
+    /** 是否 ACS 容器版后端。 */
     public boolean isAcs() {
         return "acs".equalsIgnoreCase(provider);
     }
 
+    /** 是否 Agent Sandbox 极速版后端。 */
+    public boolean isFast() {
+        return "fast".equalsIgnoreCase(provider);
+    }
+
     /** 是否 OpenSandbox 后端（且非 mock）。 */
     public boolean isOpenSandbox() {
-        return !mock && !isAcs();
+        return !mock && !isAcs() && !isFast();
     }
 
     /**
-     * 解析容器内 workspace 根：显式配置优先，否则 ACS 用 {@code /home/user}，其余用 {@code /workspace}。
+     * 解析容器内 workspace 根：显式配置优先；否则极速版用 OSS 挂载路径，
+     * ACS 用 {@code /home/user}，其余用 {@code /workspace}。
      */
     public String resolveWorkspaceRoot() {
         if (workspaceRoot != null && !workspaceRoot.isBlank()) {
             return workspaceRoot.trim();
+        }
+        if (isFast()) {
+            if (e2bVolumeMountPath != null && !e2bVolumeMountPath.isBlank()) {
+                return e2bVolumeMountPath.trim();
+            }
+            return "/home/user";
         }
         return isAcs() ? "/home/user" : "/workspace";
     }

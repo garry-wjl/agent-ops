@@ -1605,10 +1605,14 @@ public class OpenCodeAgentEngine {
                     else:
                         with open(path, "w", encoding="utf-8") as out:
                             out.write(content if content is not None else "")
-                    if rel in secret_files:
-                        os.chmod(path, 0o600)
-                    elif rel.endswith(".sh"):
-                        os.chmod(path, 0o755)
+                    # OSS 卷（ossfs2）不支持 chmod，失败不能阻断解包
+                    try:
+                        if rel in secret_files:
+                            os.chmod(path, 0o600)
+                        elif rel.endswith(".sh"):
+                            os.chmod(path, 0o755)
+                    except OSError:
+                        pass
                 os.remove(".agentops-bundle.json")
                 """;
     }

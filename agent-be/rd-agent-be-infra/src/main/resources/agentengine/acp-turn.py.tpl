@@ -20,6 +20,7 @@ TOKEN_FILE = ".agentops-acp.token"
 PROMPT_FILE = ".agentops-prompt.txt"
 ENV_TURN_FILE = ".agentops-env.turn"
 IMAGE_FILE = ".agentops-images.json"
+ATTACHMENTS_FILE = ".agentops-attachments.json"
 
 
 def read(path):
@@ -115,8 +116,17 @@ def main(argv):
                 images = json.load(handle) or []
         except Exception:
             images = []
+    attachments = []
+    attachments_file = os.path.join(ROOT, ATTACHMENTS_FILE)
+    if os.path.exists(attachments_file):
+        try:
+            with open(attachments_file, encoding="utf-8") as handle:
+                attachments = json.load(handle) or []
+        except Exception:
+            attachments = []
 
     conn = send({"type": "turn", "prompt": prompt, "env": env, "images": images,
+                 "attachments": attachments,
                  "timeoutSeconds": turn_idle_timeout(),
                  "maxDurationSeconds": turn_max_duration(),
                  "hitlTimeoutSeconds": hitl_timeout_seconds(),

@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
+import ink.garry.rd.agent.ws.domain.agent.valueobject.AcpEngineProfile;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -24,10 +25,25 @@ class AcpEngineStartEnvTest {
     @Test
     @DisplayName("引擎启动环境只含会话稳定项，不含入站头映射")
     void engineStartEnv_containsOnlyStableKeys() {
-        Map<String, String> env = AcpAgentEngine.engineStartEnv("SES1");
+        Map<String, String> env = AcpAgentEngine.engineStartEnv("SES1",
+                "/workspace/opencode/SES1/.agentops-data");
 
-        assertThat(env).containsOnlyKeys("PYTHONUNBUFFERED", "AGENTOPS_SESSION_NUM");
+        assertThat(env).containsOnlyKeys("PYTHONUNBUFFERED", "AGENTOPS_SESSION_NUM", "XDG_DATA_HOME");
         assertThat(env.get("AGENTOPS_SESSION_NUM")).isEqualTo("SES1");
+        assertThat(env.get("XDG_DATA_HOME")).isEqualTo("/workspace/opencode/SES1/.agentops-data");
+    }
+
+    @Test
+    @DisplayName("会话目录按引擎小写名与会话号隔离，并拒绝路径注入")
+    void sessionDir_isolatesByEngineAndSession() {
+        assertThat(AcpAgentEngine.sessionDir("/workspace/", AcpEngineProfile.OPENCODE, "SES1"))
+                .isEqualTo("/workspace/opencode/SES1");
+        assertThat(AcpAgentEngine.sessionDir("/workspace", AcpEngineProfile.QWEN_CODE, "SES1"))
+                .isEqualTo("/workspace/qwen_code/SES1");
+        assertThat(AcpAgentEngine.sessionDir("/workspace", null, "SES1"))
+                .isEqualTo("/workspace/opencode/SES1");
+        assertThat(AcpAgentEngine.sessionDir("/workspace", AcpEngineProfile.OPENCODE, "../a/b"))
+                .isEqualTo("/workspace/opencode/___a_b");
     }
 
     @Test

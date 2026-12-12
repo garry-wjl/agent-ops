@@ -30,6 +30,10 @@ public class AcpBridgeClient {
     private static final long BRIDGE_POLL_MILLIS = 500L;
     /** 桥启动互斥锁文件（沙箱内） */
     private static final String LOCK_FILE = ".agentops-acp.lock";
+    /** 沙箱内下载片段：python3 为运行时必装，避免依赖 curl；超时防止网络黑洞挂死 */
+    private static final String DOWNLOAD_SNIPPET =
+            "import sys,urllib.request;d=urllib.request.urlopen(sys.argv[1],timeout=20).read();"
+                    + "open(sys.argv[2],\"wb\").write(d)";
 
     private final com.fasterxml.jackson.databind.ObjectMapper objectMapper =
             new com.fasterxml.jackson.databind.ObjectMapper();
@@ -83,6 +87,56 @@ public class AcpBridgeClient {
         } catch (IllegalArgumentException ex) {
             log.warn("[acp] 工作区二进制内容 Base64 非法，按文本落盘: {}", ex.getMessage());
             return null;
+        }
+    }
+
+    /**
+     * 在沙箱内按预签名链接落盘附件（存在即复用，跨轮缓存）。
+     * <p>
+     * 任一下载失败或超过大小上限即整体返回 {@code false}，由调用方回退 Base64；日志不回显签名 URL。
+     *
+     * @param instanceId 沙箱实例
+     * @param sessionNum 会话编号
+     * @param env        执行环境
+     * @param pathToUrl  沙箱绝对路径 → 预签名 URL
+     * @param maxBytes   单文件字节上限
+     * @return 全部文件是否就绪
+     */
+    public boolean materializeAttachments(String instanceId, String sessionNum, Map<String, String> env,
+                                          Map<String, String> pathToUrl, long maxBytes) {
+        if (pathToUrl == null || pathToUrl.isEmpty()) {
+            return true;
+        }
+        String dir = acpRunProperties.getAttachmentDir();
+        if (dir == null || dir.isBlank()) {
+            return false;
+        }
+        StringBuilder command = new StringBuilder("mkdir -p ").append(quote(dir));
+        for (Map.Entry<String, String> entry : pathToUrl.entrySet()) {
+            String path = entry.getKey();
+            String part = path + ".part";
+            command.append(" && { [ -s ").append(quote(path)).append(" ] || { python3 -c ")
+                    .append(quote(DOWNLOAD_SNIPPET)).append(' ').append(quote(entry.getValue()))
+                    .append(' ').append(quote(part))
+                    .append(" && mv ").append(quote(part)).append(' ').append(quote(path))
+                    .append(" || { rm -f ").append(quote(part)).append("; false; }; }; }");
+        }
+        for (String path : pathToUrl.keySet()) {
+            command.append(" && [ -s ").append(quote(path)).append(" ]")
+                    .append(" && [ $(wc -c < ").append(quote(path)).append(") -le ")
+                    .append(maxBytes).append(" ]");
+        }
+        try {
+            OpenSandboxCommandResult result = execBridge.exec(instanceId, sessionNum, env,
+                    sandboxProperties.getTtlMinutes(), command.toString());
+            boolean ready = result.exitCode() != null && result.exitCode() == 0;
+            if (!ready) {
+                log.warn("[acp] 附件下载未完成 sessionNum={} exitCode={}", sessionNum, result.exitCode());
+            }
+            return ready;
+        } catch (Exception ex) {
+            log.warn("[acp] 附件下载命令失败 sessionNum={}: {}", sessionNum, ex.getMessage());
+            return false;
         }
     }
 

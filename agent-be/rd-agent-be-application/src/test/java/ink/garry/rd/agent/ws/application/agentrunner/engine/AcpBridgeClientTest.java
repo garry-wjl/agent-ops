@@ -127,6 +127,42 @@ class AcpBridgeClientTest {
     }
 
     @Test
+    @DisplayName("附件落盘：按预签名链接在沙箱内下载，已存在则跳过")
+    void materializeAttachments_downloadsMissingFiles() throws Exception {
+        when(execBridge.exec(anyString(), anyString(), anyMap(), anyLong(), anyString()))
+                .thenReturn(new OpenSandboxCommandResult(0, "", ""));
+
+        Map<String, String> downloads = new LinkedHashMap<>();
+        downloads.put("/tmp/agentops-attachments/a1.png", "https://oss.example/a1?Signature=x");
+        downloads.put("/tmp/agentops-attachments/b2.jpg", "https://oss.example/b2?Signature=y");
+
+        boolean ready = client.materializeAttachments("inst-1", "SES1", Map.of(), downloads,
+                4 * 1024 * 1024);
+
+        assertThat(ready).isTrue();
+        ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
+        verify(execBridge).exec(eq("inst-1"), eq("SES1"), anyMap(), anyLong(), captor.capture());
+        assertThat(captor.getValue())
+                .contains("mkdir -p '/tmp/agentops-attachments'")
+                .contains("[ -s '/tmp/agentops-attachments/a1.png' ]")
+                .contains("urllib.request.urlopen")
+                .contains("mv '/tmp/agentops-attachments/a1.png.part' '/tmp/agentops-attachments/a1.png'")
+                .contains("[ -s '/tmp/agentops-attachments/b2.jpg' ]");
+    }
+
+    @Test
+    @DisplayName("附件落盘失败时返回 false，由引擎回退 Base64")
+    void materializeAttachments_reportsFailure() throws Exception {
+        when(execBridge.exec(anyString(), anyString(), anyMap(), anyLong(), anyString()))
+                .thenReturn(new OpenSandboxCommandResult(1, "", ""));
+
+        boolean ready = client.materializeAttachments("inst-1", "SES1", Map.of(),
+                Map.of("/tmp/agentops-attachments/a1.png", "https://oss.example/a1"), 4 * 1024 * 1024);
+
+        assertThat(ready).isFalse();
+    }
+
+    @Test
     @DisplayName("异常路径清理同时删除 turn JSON 与 turn.sh")
     void cleanupTurnEnvFiles_removesBothArtifacts() throws Exception {
         when(execBridge.exec(anyString(), anyString(), anyMap(), anyLong(), anyString()))

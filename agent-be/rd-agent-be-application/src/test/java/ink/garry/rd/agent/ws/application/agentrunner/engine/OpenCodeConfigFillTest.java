@@ -2,6 +2,7 @@ package ink.garry.rd.agent.ws.application.agentrunner.engine;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxProvisioner;
 import ink.garry.rd.agent.ws.application.skill.SkillQueryService;
 import ink.garry.rd.agent.ws.application.tool.ToolQueryService;
 import ink.garry.rd.agent.ws.application.tool.factory.ToolRunnerFactory;
@@ -78,6 +79,14 @@ class OpenCodeConfigFillTest {
         AcpScriptRepository acpScriptRepository = mock(AcpScriptRepository.class);
         when(acpScriptRepository.execWrapperScript()).thenReturn("#!/bin/bash\nexec \"$@\"\n");
         setField(engine, "acpScriptRepository", acpScriptRepository);
+
+        SessionSandboxProvisioner sessionSandboxProvisioner = mock(SessionSandboxProvisioner.class);
+        when(sessionSandboxProvisioner.mergeWithSandboxEnv(any(), anyMap()))
+                .thenAnswer(invocation -> {
+                    Map<String, String> overlay = invocation.getArgument(1);
+                    return new HashMap<>(overlay);
+                });
+        setField(engine, "sessionSandboxProvisioner", sessionSandboxProvisioner);
 
         when(toolBridgeService.loadInboundHeaders(any())).thenReturn(Map.of());
         when(toolBridgeService.buildBoundFunctionTools(any(), anyMap())).thenReturn(List.of());
