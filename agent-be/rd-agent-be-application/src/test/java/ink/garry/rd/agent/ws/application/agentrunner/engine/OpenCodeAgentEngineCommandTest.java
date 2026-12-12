@@ -8,6 +8,7 @@ import io.agentscope.core.message.TextBlock;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.redisson.api.RBucket;
@@ -138,6 +139,27 @@ class OpenCodeAgentEngineCommandTest {
         assertTrue(prompt.contains("你是助手"));
         assertTrue(prompt.contains("你好"));
         assertFalse(prompt.contains("JSON Schema"));
+    }
+
+    @Test
+    void buildPrompt_substitutesPlatformVariables() {
+        AgentDTO.ConfigSnapshot snapshot = AgentDTO.ConfigSnapshot.builder()
+                .systemPrompt("订单 {{orderId}}，会话 {{SESSION_NUM}}，缺失 {{absent}}")
+                .build();
+        NormalizedInvokeContent content = NormalizedInvokeContent.builder()
+                .text("你好")
+                .attachments(List.of())
+                .build();
+
+        String prompt = OpenCodeAgentEngine.buildPrompt(snapshot, content, true,
+                Map.of("orderId", "A100", "SESSION_NUM", "SES1"));
+
+        assertTrue(prompt.contains("订单 A100"));
+        assertTrue(prompt.contains("会话 SES1"));
+        assertFalse(prompt.contains("{{orderId}}"));
+        assertFalse(prompt.contains("{{SESSION_NUM}}"));
+        // 与平台既有语义一致：缺失变量替换为空串
+        assertFalse(prompt.contains("{{absent}}"));
     }
 
     @Test

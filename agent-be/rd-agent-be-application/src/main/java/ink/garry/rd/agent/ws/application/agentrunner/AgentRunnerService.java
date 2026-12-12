@@ -393,11 +393,11 @@ public class AgentRunnerService {
                 Flux<AgentInvokeFrame> engineFrames = channel == EngineRunChannel.ACP
                         ? rememberAssistant(
                                 acpAgentEngine.run(loadedAgent, content, sessionNum, operatorId, workspaceNum,
-                                        trackedRunId, schema, sink),
+                                        trackedRunId, schema, sink, vars),
                                 sessionNum, trackedRunId, operatorId)
                         : rememberAssistant(
                                 openCodeAgentEngine.run(loadedAgent, content, sessionNum, operatorId, workspaceNum,
-                                        trackedRunId, schema, sink),
+                                        trackedRunId, schema, sink, vars),
                                 sessionNum, trackedRunId, operatorId);
                 if (!trackRun) {
                     return engineFrames;

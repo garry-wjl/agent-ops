@@ -98,11 +98,13 @@ public class AcpAgentEngine {
      * @param runId        运行编号，可空
      * @param schema       结构化输出 Schema，可空
      * @param sink         同步结构化结果，可空（ACP 通道暂不产出原生结构化结果）
+     * @param promptVars   系统提示词变量，可空；平台侧先替换再下发
      * @return 既有帧
      */
     public Flux<AgentInvokeFrame> run(AgentDTO agent, NormalizedInvokeContent content, String sessionNum,
                                       String operatorId, String workspaceNum, String runId,
-                                      JsonNode schema, AtomicReference<StructuredInvokeVO> sink) {
+                                      JsonNode schema, AtomicReference<StructuredInvokeVO> sink,
+                                      Map<String, String> promptVars) {
         AgentDTO.ConfigSnapshot snapshot = agent == null ? null : agent.getConfigSnapshot();
         Map<String, String> inbound = HttpHeaderUtil.getHeaderMap();
         // 请求线程写 Redis：工具桥 FC 回调读 inbound-headers；空 map 也写，避免沿用上轮脏头
@@ -162,7 +164,7 @@ public class AcpAgentEngine {
 
                 String prompt = appendExecWrapperHint(
                         OpenCodeAgentEngine.buildPrompt(snapshot, content,
-                                StructuredOutputRules.thinkingOn(snapshot.getEnableThinking())),
+                                StructuredOutputRules.thinkingOn(snapshot.getEnableThinking()), promptVars),
                         snapshot.getHeaderEnvInjectEnabled());
 
                 EngineConfigContext renderContext = new EngineConfigContext(

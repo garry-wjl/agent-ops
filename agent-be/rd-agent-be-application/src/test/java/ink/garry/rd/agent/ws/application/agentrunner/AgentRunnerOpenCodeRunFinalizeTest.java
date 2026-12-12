@@ -114,7 +114,7 @@ class AgentRunnerOpenCodeRunFinalizeTest {
         when(eventStore.findRunningRunId("SES1")).thenReturn(Optional.empty());
         when(agentMsgFactory.toPersistPayload(any()))
                 .thenReturn(new AgentMsgFactory.PersistPayload("hi", InputType.TEXT));
-        when(openCodeAgentEngine.run(any(), any(), any(), any(), any(), any(), any(), any()))
+        when(openCodeAgentEngine.run(any(), any(), any(), any(), any(), any(), any(), any(), any()))
                 .thenAnswer(invocation -> {
                     AtomicReference<StructuredInvokeVO> sink = invocation.getArgument(7);
                     return Flux.defer(() -> {
