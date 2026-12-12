@@ -11,6 +11,7 @@ import ink.garry.rd.agent.ws.application.agentrunner.NormalizedInvokeContent;
 import ink.garry.rd.agent.ws.application.agentrunner.hitl.RequestUserInputTool;
 import ink.garry.rd.agent.ws.application.agentrunner.hitl.UserInputHitlService;
 import ink.garry.rd.agent.ws.application.agentrunner.sandbox.HeaderEnvInjector;
+import ink.garry.rd.agent.ws.application.common.prompt.SysPromptVariableSubstitutor;
 import ink.garry.rd.agent.ws.application.sandbox.SandboxQueryService;
 import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxKeepAliveService;
 import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxProvisioner;
@@ -248,17 +249,19 @@ public class OpenCodeAgentEngine {
      * @param runId       运行编号，可空
      * @param schema      结构化输出的 Schema，可空
      * @param sink        同步结构化结果，可空
+     * @param promptVars  系统提示词变量，可空；平台侧先替换再下发
      * @return 现有帧
      */
     public Flux<AgentInvokeFrame> run(AgentDTO agent, NormalizedInvokeContent content, String sessionNum,
                                       String operatorId, String workspaceNum, String runId,
-                                      JsonNode schema, AtomicReference<StructuredInvokeVO> sink) {
+                                      JsonNode schema, AtomicReference<StructuredInvokeVO> sink,
+                                      Map<String, String> promptVars) {
         // 请求线程抓头，再进异步 Flux
         rememberInboundHeaders(sessionNum, agent == null ? null : agent.getConfigSnapshot());
         return Flux.create(emitter -> {
             try {
                 TurnStream turn = invoke(agent, content, sessionNum, operatorId, workspaceNum, runId, schema,
-                        emitter);
+                        promptVars, emitter);
                 if (sink != null) {
                     sink.set(StructuredInvokeVO.builder()
                             .sessionNum(sessionNum)
@@ -291,7 +294,7 @@ public class OpenCodeAgentEngine {
 
     private TurnStream invoke(AgentDTO agent, NormalizedInvokeContent content, String sessionNum,
                               String operatorId, String workspaceNum, String runId, JsonNode schema,
-                              FluxSink<AgentInvokeFrame> emitter) {
+                              Map<String, String> promptVars, FluxSink<AgentInvokeFrame> emitter) {
         AgentDTO.ConfigSnapshot snapshot = agent.getConfigSnapshot();
         if (snapshot == null || snapshot.getModelId() == null || snapshot.getModelId().isBlank()) {
             throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "OpenCode 需要选择已启用的模型");
@@ -316,7 +319,7 @@ public class OpenCodeAgentEngine {
             // 长任务期间容器必须持续续期，否则 10 分钟窗口到期后流被截断
             keepAlive = sandboxKeepAlive.start(SANDBOX_KEY + sessionNum, instanceId);
             String root = sandboxProperties.resolveWorkspaceRoot();
-            String prompt = buildPrompt(snapshot, content, thinkingOn);
+            String prompt = buildPrompt(snapshot, content, thinkingOn, promptVars);
             prepareWorkspace(instanceId, sessionNum, root, workspaceNum, snapshot, credential, prompt, schema,
                     env, timing);
             Map<String, String> turnEnv = new LinkedHashMap<>(env);
@@ -2505,8 +2508,21 @@ public class OpenCodeAgentEngine {
     }
 
     static String buildPrompt(AgentDTO.ConfigSnapshot snapshot, NormalizedInvokeContent content,
-                             boolean thinkingOn) {
+                              boolean thinkingOn) {
+        return buildPrompt(snapshot, content, thinkingOn, null);
+    }
+
+    /**
+     * 构造本轮 prompt；系统提示词中的 {@code {{变量}}} 由平台先替换再下发。
+     *
+     * @param vars 会话/业务变量；空表示不替换（保持原文）
+     */
+    static String buildPrompt(AgentDTO.ConfigSnapshot snapshot, NormalizedInvokeContent content,
+                              boolean thinkingOn, Map<String, String> vars) {
         String system = snapshot == null || snapshot.getSystemPrompt() == null ? "" : snapshot.getSystemPrompt();
+        if (!system.isBlank() && vars != null && !vars.isEmpty()) {
+            system = SysPromptVariableSubstitutor.substitute(system, vars);
+        }
         String user = content.getText() == null ? "" : content.getText();
         StringBuilder prompt = new StringBuilder();
         if (!system.isBlank()) {
