@@ -15,6 +15,7 @@
 import hashlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -37,6 +38,9 @@ ENV_TURN_FILE = ".agentops-env.turn"
 ENV_TURN_SH_FILE = ".agentops-env.turn.sh"
 LOG_FILE = ".agentops-acp.log"
 PROTOCOL_VERSION = 1
+# 冷启动期间引擎可能先于 ACP 握手退出（慢盘/冷缓存，例如 opencode 的 serve 就绪超时），
+# 有限重试并用独立进程组回收残留 serve，避免把"假就绪"交给上层。
+STARTUP_MAX_ATTEMPTS = 3
 
 
 def log(message):
@@ -97,9 +101,15 @@ class Engine:
             env=self.env,
             bufsize=1,
             universal_newlines=True,
+            # 独立进程组：重试/退出时可连同引擎拉起的 serve 子进程一起回收
+            start_new_session=True,
         )
         self.process = process
         threading.Thread(target=self.reader, args=(generation, process), daemon=True).start()
+
+    def alive(self):
+        """引擎进程是否仍存活（启动握手的每个阶段都要以此为准，避免假就绪）。"""
+        return self.process is not None and self.process.poll() is None
 
     def restart(self, form_enabled):
         """重启引擎进程并重建会话，用于回收异常结束的轮次。
@@ -120,10 +130,19 @@ class Engine:
     def stop(self):
         # 先作废当前代号：主动重启时旧读线程不得再把退出信号写给正在进行的 turn
         self.generation += 1
+        process = self.process
+        if process is None or process.poll() is not None:
+            return
+        # 子进程自成一个进程组：连引擎拉起的 serve 一起回收，重试时不留孤儿占端口
         try:
-            if self.process is not None and self.process.poll() is None:
-                self.process.kill()
-                self.process.wait(timeout=5)
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+        try:
+            process.wait(timeout=5)
         except Exception:
             pass
 
@@ -147,7 +166,9 @@ class Engine:
                 if request_id in self.pending:
                     return self.pending.pop(request_id)
             if self.process is None or self.process.poll() is not None:
-                break
+                code = self.process.poll() if self.process is not None else "none"
+                # 区分"引擎先死"与"单纯超时"：前者由启动重试逻辑回收重拉
+                raise RuntimeError("引擎进程提前退出（code=%s）: %s" % (code, method))
             time.sleep(0.02)
         raise RuntimeError("ACP 请求超时: " + method)
 
@@ -747,6 +768,47 @@ def cleanup():
             pass
 
 
+def start_engine_with_retry(engine, state, form_enabled):
+    """冷启动：拉起引擎并完成 initialize + session/new，失败时回收重试。
+
+    慢盘（如挂载 NAS 的 XDG 数据目录）或冷缓存下，引擎可能先于 ACP 握手退出；
+    只有握手完成且进程仍存活才算就绪，避免把“假就绪”交给上层导致整轮失败。
+    """
+    last_error = None
+    for attempt in range(1, STARTUP_MAX_ATTEMPTS + 1):
+        engine.stop()
+        if attempt > 1:
+            # 重试前给慢盘/冷缓存留出恢复时间
+            time.sleep(min(2 ** (attempt - 2), 4))
+        engine.start()
+        # 记录本次引擎进程启动时看到的技能指纹；之后只有变化才重启（技能扫描是进程级缓存）
+        state["skills_stamp"] = read_skills_stamp()
+        state["opencode_config_stamp"] = read_opencode_config_stamp()
+        try:
+            initialize(engine, form_enabled)
+            if not engine.alive():
+                raise RuntimeError("引擎在 initialize 后退出（code=%s）" % engine.process.poll())
+            # 续接会话不会补注册 mcpServers：若会话建立时的 MCP 指纹缺失或与当前
+            # 配置不符，必须重建会话，否则重启后 FunctionCall 工具仍然不可见。
+            force_new = session_mcp_mismatch()
+            if force_new:
+                log("会话 MCP 指纹不匹配，启动即重建会话")
+            session_id, session_new = open_session(engine, force_new=force_new)
+            if not engine.alive():
+                raise RuntimeError("引擎在 session/new 后退出（code=%s）" % engine.process.poll())
+            engine.session_id = session_id
+            state["session_new"] = session_new
+            state["mcp_fingerprint"] = read_session_mcp() or "[]"
+            if attempt > 1:
+                log("引擎重试启动成功（第 %d 次）" % attempt)
+            return
+        except Exception as exc:
+            last_error = exc
+            log("引擎启动失败（第 %d/%d 次）: %s" % (attempt, STARTUP_MAX_ATTEMPTS, exc))
+            engine.stop()
+    raise RuntimeError("引擎启动失败，已重试 %d 次: %s" % (STARTUP_MAX_ATTEMPTS, last_error))
+
+
 def main():
     config = read_json(ENGINE_FILE, {})
     env = dict(os.environ)
@@ -771,18 +833,7 @@ def main():
     engine = Engine(config.get("command"), config.get("args") or [], env)
     engine.startup_timeout = max(15, int(config.get("startupTimeoutSeconds") or 60))
     engine.turn_heartbeat = max(5, int(config.get("heartbeatIntervalSeconds") or 10))
-    engine.start()
-    # 记录本次引擎进程启动时看到的技能指纹；之后只有变化才重启（技能扫描是进程级缓存）
-    state["skills_stamp"] = read_skills_stamp()
-    state["opencode_config_stamp"] = read_opencode_config_stamp()
-    initialize(engine, form_enabled)
-    # 续接会话不会补注册 mcpServers：若会话建立时的 MCP 指纹缺失或与当前
-    # 配置不符，必须重建会话，否则重启后 FunctionCall 工具仍然不可见。
-    force_new = session_mcp_mismatch()
-    if force_new:
-        log("会话 MCP 指纹不匹配，启动即重建会话")
-    engine.session_id, state["session_new"] = open_session(engine, force_new=force_new)
-    state["mcp_fingerprint"] = read_session_mcp() or "[]"
+    start_engine_with_retry(engine, state, form_enabled)
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
