@@ -129,7 +129,7 @@ class AcpWarmupServiceTest {
         service.warmup(agent(), "SES1", "user-1", "WS1");
 
         ArgumentCaptor<Map<String, String>> filesCaptor = ArgumentCaptor.forClass(Map.class);
-        verify(bridgeClient).pushWorkspace(eq("inst-1"), eq("SES1"), anyMap(), eq("/workspace"),
+        verify(bridgeClient).pushWorkspace(eq("inst-1"), eq("SES1"), anyMap(), eq("/workspace/opencode/SES1/workspace"),
                 filesCaptor.capture());
         Map<String, String> files = filesCaptor.getValue();
 
@@ -145,8 +145,8 @@ class AcpWarmupServiceTest {
 
         InOrder order = inOrder(bridgeClient);
         order.verify(bridgeClient).pushWorkspace(eq("inst-1"), eq("SES1"), anyMap(),
-                eq("/workspace"), anyMap());
-        order.verify(bridgeClient).ensureBridge(eq("inst-1"), eq("SES1"), anyMap(), eq("/workspace"));
+                eq("/workspace/opencode/SES1/workspace"), anyMap());
+        order.verify(bridgeClient).ensureBridge(eq("inst-1"), eq("SES1"), anyMap(), eq("/workspace/opencode/SES1/workspace"));
     }
 
     @Test
@@ -155,7 +155,7 @@ class AcpWarmupServiceTest {
         service.warmup(agent(), "SES1", "user-1", "WS1");
 
         ArgumentCaptor<Map<String, String>> filesCaptor = ArgumentCaptor.forClass(Map.class);
-        verify(bridgeClient).pushWorkspace(eq("inst-1"), eq("SES1"), anyMap(), eq("/workspace"),
+        verify(bridgeClient).pushWorkspace(eq("inst-1"), eq("SES1"), anyMap(), eq("/workspace/opencode/SES1/workspace"),
                 filesCaptor.capture());
         assertThat(filesCaptor.getValue()).doesNotContainKey(MCP_FILE);
     }

@@ -40,6 +40,7 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -63,6 +64,7 @@ public class AcpAgentEngine {
 
     private static final String MCP_FILE = ".agentops-mcp.json";
     private static final String IMAGES_FILE = ".agentops-images.json";
+    private static final String ATTACHMENTS_FILE = ".agentops-attachments.json";
     /** 上下文重建时回灌的历史轮数上限 */
     private static final int HISTORY_LIMIT = 10;
     /** 单张图片字节上限（4MB），超限不进 prompt，避免上下文爆炸 */
@@ -105,13 +107,17 @@ public class AcpAgentEngine {
         Map<String, String> inbound = HttpHeaderUtil.getHeaderMap();
         // 请求线程写 Redis：工具桥 FC 回调读 inbound-headers；空 map 也写，避免沿用上轮脏头
         toolBridgeService.storeInboundHeaders(sessionNum, inbound);
+        AcpEngineProfile profile = snapshot == null ? AcpEngineProfile.FALLBACK
+                : AcpEngineProfile.fromNullable(snapshot.getEngineProfile(), AgentEngine.ACP);
+        String sessionDir = sessionDir(sandboxProperties.resolveWorkspaceRoot(), profile, sessionNum);
+        String root = sessionDir + "/workspace";
+        String dataDir = sessionDir + "/" + AcpWorkspaceLayout.DATA_DIR;
         return Flux.create(emitter -> {
             AtomicReference<String> instanceRef = new AtomicReference<>();
             Map<String, String> envRef = new LinkedHashMap<>();
             java.util.concurrent.atomic.AtomicBoolean finished = new java.util.concurrent.atomic.AtomicBoolean();
             java.util.concurrent.atomic.AtomicBoolean turnArtifactsPushed =
                     new java.util.concurrent.atomic.AtomicBoolean();
-            String root = sandboxProperties.resolveWorkspaceRoot();
             reactor.core.Disposable keepAlive = null;
             // 只有未正常收尾（客户端断开/超时/异常）才取消引擎；正常完成不取消
             emitter.onDispose(() -> {
@@ -124,7 +130,6 @@ public class AcpAgentEngine {
                     throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "ACP 引擎需要选择已启用的模型");
                 }
                 ModelCredential credential = modelCredentialResolver.resolve(snapshot.getModelId());
-                AcpEngineProfile profile = AcpEngineProfile.fromNullable(snapshot.getEngineProfile(), AgentEngine.ACP);
                 AcpRunProperties.Profile profileConfig = properties.profileOf(profile);
                 EngineConfigRenderer renderer = rendererOf(profile);
                 long t0 = System.currentTimeMillis();
@@ -135,7 +140,7 @@ public class AcpAgentEngine {
                 // 引擎启动环境必须与会话绑定、跨轮稳定：入站头（如 API_TOKEN）每轮可能不同，
                 // 一旦写进 .agentops-engine.json，桥会判定"启动环境变化"并在本轮开头重启引擎。
                 // 入站头与管理页沙箱静态 env 进 .agentops-env.turn / .turn.sh，供工具桥与脚本包装读取。
-                Map<String, String> engineEnv = engineStartEnv(sessionNum);
+                Map<String, String> engineEnv = engineStartEnv(sessionNum, dataDir);
                 // 沙箱资产 env 垫底 → 请求头映射覆盖 → 会话稳定键；并用于创建容器与 turn 文件。
                 Map<String, String> env = sandboxProvisioner.mergeWithSandboxEnv(snapshot,
                         HeaderEnvInjector.resolve(snapshot, inbound));
@@ -187,14 +192,18 @@ public class AcpAgentEngine {
                     files.put(OpenCodeAgentEngine.FC_TOOLS_FILE, fcToolsJson);
                     files.put(OpenCodeAgentEngine.FC_MCP_SCRIPT, OpenCodeAgentEngine.fcMcpScript());
                 }
-                files.put(IMAGES_FILE, images(content));
+                // 图片附件：优先沙箱内落盘 + file:// resource_link，失败回退 Base64
+                AttachmentPayload attachments = attachmentPayload(content, instanceId, sessionNum, env);
+                files.put(IMAGES_FILE, attachments.imagesJson());
+                files.put(ATTACHMENTS_FILE, attachments.attachmentsJson());
                 // Skill 文件树指纹：引擎只在进程启动时扫描技能目录并缓存，桥据此决定是否重启引擎
                 files.put(AcpWorkspaceLayout.SKILLS_STAMP_FILE,
                         skillStamp(files, renderer.skillPrefixes()));
 
                 bridgeClient.pushWorkspace(instanceId, sessionNum, env, root, files);
                 turnArtifactsPushed.set(true);
-                bridgeClient.ensureBridge(instanceId, sessionNum, env, root);
+                bridgeClient.ensureBridge(instanceId, sessionNum,
+                        sandboxProperties.withLoongsuiteEnv(env), root);
                 phase(sessionNum, runId, "acp_bridge_ready", t0);
 
                 // 引擎侧会话是新建的（沙箱重建/续接失败）时，回灌最近历史，避免 Agent 失忆
@@ -301,6 +310,53 @@ public class AcpAgentEngine {
     }
 
     /**
+     * 会话目录：{@code baseRoot/engineProfile/sessionNum}，同一卷下按引擎与会话隔离。
+     * <p>
+     * 会话号来自平台生成，仍做路径字符清洗，避免异常值破坏目录层级。
+     *
+     * @param baseRoot    沙箱内工作区挂载点
+     * @param profile     引擎画像；空时按兜底画像
+     * @param sessionNum  平台会话编号
+     * @return 会话目录绝对路径
+     */
+    static String sessionDir(String baseRoot, AcpEngineProfile profile, String sessionNum) {
+        if (baseRoot == null || baseRoot.isBlank()) {
+            throw new IllegalArgumentException("工作区根目录为空，无法定位会话目录");
+        }
+        AcpEngineProfile effective = profile == null ? AcpEngineProfile.FALLBACK : profile;
+        String engine = effective.name().toLowerCase(Locale.ROOT);
+        String session = sessionNum == null ? "" : sessionNum.trim().replaceAll("[^A-Za-z0-9_-]", "_");
+        if (session.isEmpty()) {
+            throw new IllegalArgumentException("会话编号为空，无法定位会话目录");
+        }
+        return baseRoot.replaceAll("/+$", "") + "/" + engine + "/" + session;
+    }
+
+    /**
+     * 会话工作区根：引擎 cwd，平台配置面/运行面文件与用户产出都在这里。
+     *
+     * @param baseRoot    沙箱内工作区挂载点
+     * @param profile     引擎画像；空时按兜底画像
+     * @param sessionNum  平台会话编号
+     * @return 工作区绝对路径
+     */
+    static String sessionWorkspaceRoot(String baseRoot, AcpEngineProfile profile, String sessionNum) {
+        return sessionDir(baseRoot, profile, sessionNum) + "/workspace";
+    }
+
+    /**
+     * 会话引擎数据目录：XDG_DATA_HOME，OpenCode 会话库因此落到工作区卷。
+     *
+     * @param baseRoot    沙箱内工作区挂载点
+     * @param profile     引擎画像；空时按兜底画像
+     * @param sessionNum  平台会话编号
+     * @return 引擎数据目录绝对路径
+     */
+    static String sessionDataDir(String baseRoot, AcpEngineProfile profile, String sessionNum) {
+        return sessionDir(baseRoot, profile, sessionNum) + "/" + AcpWorkspaceLayout.DATA_DIR;
+    }
+
+    /**
      * 引擎进程启动环境：只放与会话绑定、跨轮稳定的值。
      * <p>
      * 入站请求头（如 API_TOKEN）每轮可能不同，一旦进入 {@code .agentops-engine.json}，
@@ -308,12 +364,14 @@ public class AcpAgentEngine {
      * turn，直接导致整轮失败。因此这类值只写 {@code .agentops-env.turn}。
      *
      * @param sessionNum 会话编号
+     * @param dataDir    引擎数据目录（XDG_DATA_HOME）
      * @return 启动环境（可变副本）
      */
-    static Map<String, String> engineStartEnv(String sessionNum) {
+    static Map<String, String> engineStartEnv(String sessionNum, String dataDir) {
         Map<String, String> env = new LinkedHashMap<>();
         env.put("PYTHONUNBUFFERED", "1");
         env.put("AGENTOPS_SESSION_NUM", sessionNum);
+        env.put("XDG_DATA_HOME", dataDir);
         return env;
     }
 
@@ -478,17 +536,40 @@ public class AcpAgentEngine {
     }
 
     /**
-     * 图片附件 → ACP image 内容块（base64）。
+     * 图片附件 → 本轮 prompt 附件载荷。
      * <p>
      * 只处理图片；文档类附件仍由平台既有能力处理，不进 prompt。
+     * 默认在沙箱本地落盘后以 {@code file://} resource_link 注入（OpenCode 读取后按图片附加）；
+     * 目录非法、预签名失败或下载失败时回退 Base64 内联，保证功能不因出网故障中断。
      *
-     * @param content 本轮输入
-     * @return JSON 数组：[{mimeType, data}]
+     * @param content    本轮输入
+     * @param instanceId 沙箱实例
+     * @param sessionNum 会话编号
+     * @param env        执行环境
+     * @return 图片与附件描述（各自为 JSON 数组）
      */
-    private String images(NormalizedInvokeContent content) {
-        List<Map<String, Object>> images = new ArrayList<>();
+    private AttachmentPayload attachmentPayload(NormalizedInvokeContent content, String instanceId,
+                                                String sessionNum, Map<String, String> env) {
+        List<ImageAttachment> images = imageAttachments(content);
+        if (images.isEmpty()) {
+            return new AttachmentPayload("[]", "[]");
+        }
+        if (properties.getAttachmentTransport() != AcpRunProperties.AttachmentTransport.BASE64) {
+            AttachmentPayload linked = fileLinkPayload(images, instanceId, sessionNum, env);
+            if (linked != null) {
+                log.info("[acp] 附件按 file-link 注入 sessionNum={} count={}", sessionNum, images.size());
+                return linked;
+            }
+            log.warn("[acp] 附件 file-link 注入失败，回退 Base64 sessionNum={} count={}",
+                    sessionNum, images.size());
+        }
+        return base64Payload(images);
+    }
+
+    private List<ImageAttachment> imageAttachments(NormalizedInvokeContent content) {
+        List<ImageAttachment> images = new ArrayList<>();
         if (content == null || !content.hasAttachments()) {
-            return "[]";
+            return images;
         }
         for (NormalizedInvokeContent.AttachmentRef ref : content.getAttachments()) {
             if (ref == null || ref.getFileId() == null) {
@@ -499,26 +580,127 @@ public class AcpAgentEngine {
             if (!isImage) {
                 continue;
             }
+            if (ref.getSize() != null && ref.getSize() > IMAGE_MAX_BYTES) {
+                log.warn("[acp] 跳过图片附件 fileId={} size={}", ref.getFileId(), ref.getSize());
+                continue;
+            }
+            images.add(new ImageAttachment(ref.getFileId(), ref.getName(),
+                    ref.getMimeType() == null ? "image/png" : ref.getMimeType()));
+        }
+        return images;
+    }
+
+    /**
+     * 沙箱内按预签名链接落盘，并以 {@code file://} resource_link 注入。
+     *
+     * @return 成功时的载荷；目录非法 / 预签名失败 / 下载失败时返回 {@code null}（调用方回退 Base64）
+     */
+    private AttachmentPayload fileLinkPayload(List<ImageAttachment> images, String instanceId,
+                                              String sessionNum, Map<String, String> env) {
+        String dir = properties.getAttachmentDir();
+        if (dir == null || !dir.startsWith("/") || !dir.matches("[A-Za-z0-9/_.-]+")) {
+            log.warn("[acp] 附件目录非法，跳过 file-link: {}", dir);
+            return null;
+        }
+        String base = dir.endsWith("/") ? dir.substring(0, dir.length() - 1) : dir;
+        Map<String, String> downloads = new LinkedHashMap<>();
+        List<Map<String, Object>> links = new ArrayList<>();
+        try {
+            for (ImageAttachment image : images) {
+                String fileName = attachmentFileName(image.fileId(), image.mimeType());
+                String path = base + "/" + fileName;
+                downloads.put(path, ossObjectGateway.generateDownloadUrl(image.fileId()));
+                Map<String, Object> link = new LinkedHashMap<>();
+                link.put("name", attachmentDisplayName(image.name(), fileName));
+                link.put("uri", "file://" + path);
+                link.put("mimeType", image.mimeType());
+                links.add(link);
+            }
+            if (!bridgeClient.materializeAttachments(instanceId, sessionNum, env, downloads,
+                    IMAGE_MAX_BYTES)) {
+                return null;
+            }
+            return new AttachmentPayload("[]", objectMapper.writeValueAsString(links));
+        } catch (Exception ex) {
+            log.warn("[acp] 附件链接注入异常 sessionNum={}: {}", sessionNum, ex.getMessage());
+            return null;
+        }
+    }
+
+    private AttachmentPayload base64Payload(List<ImageAttachment> images) {
+        List<Map<String, Object>> payload = new ArrayList<>();
+        for (ImageAttachment image : images) {
             try {
-                byte[] bytes = ossObjectGateway.downloadBytes(ref.getFileId());
+                byte[] bytes = ossObjectGateway.downloadBytes(image.fileId());
                 if (bytes == null || bytes.length == 0 || bytes.length > IMAGE_MAX_BYTES) {
-                    log.warn("[acp] 跳过图片附件 fileId={} size={}", ref.getFileId(),
+                    log.warn("[acp] 跳过图片附件 fileId={} size={}", image.fileId(),
                             bytes == null ? 0 : bytes.length);
                     continue;
                 }
                 Map<String, Object> one = new LinkedHashMap<>();
-                one.put("mimeType", ref.getMimeType() == null ? "image/png" : ref.getMimeType());
+                one.put("mimeType", image.mimeType());
                 one.put("data", java.util.Base64.getEncoder().encodeToString(bytes));
-                images.add(one);
+                payload.add(one);
             } catch (Exception ex) {
-                log.warn("[acp] 图片附件读取失败 fileId={}: {}", ref.getFileId(), ex.getMessage());
+                log.warn("[acp] 图片附件读取失败 fileId={}: {}", image.fileId(), ex.getMessage());
             }
         }
         try {
-            return objectMapper.writeValueAsString(images);
+            return new AttachmentPayload(objectMapper.writeValueAsString(payload), "[]");
         } catch (Exception ex) {
-            return "[]";
+            return new AttachmentPayload("[]", "[]");
         }
+    }
+
+    /** 沙箱内确定性文件名：fileId 哈希 + 按 MIME 推断的扩展名，避免重名与路径注入。 */
+    static String attachmentFileName(String fileId, String mimeType) {
+        return sha256Hex(fileId).substring(0, 32) + "." + attachmentExtension(mimeType);
+    }
+
+    static String attachmentExtension(String mimeType) {
+        if (mimeType == null || mimeType.isBlank()) {
+            return "png";
+        }
+        String lower = mimeType.toLowerCase(java.util.Locale.ROOT);
+        if (!lower.startsWith("image/")) {
+            return "bin";
+        }
+        String subtype = lower.substring("image/".length());
+        String ext = switch (subtype) {
+            case "jpeg", "jpg" -> "jpg";
+            case "png" -> "png";
+            case "webp" -> "webp";
+            case "gif" -> "gif";
+            default -> subtype.replaceAll("[^a-z0-9]", "");
+        };
+        return ext.isBlank() ? "bin" : ext;
+    }
+
+    /** resource_link 的展示名：去掉路径分隔等不安全字符，空则用沙箱文件名。 */
+    static String attachmentDisplayName(String name, String fallback) {
+        if (name == null || name.isBlank()) {
+            return fallback;
+        }
+        String safe = name.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").replaceFirst("^\\.+", "");
+        if (safe.isBlank()) {
+            return fallback;
+        }
+        return safe.length() <= 80 ? safe : safe.substring(0, 80);
+    }
+
+    private static String sha256Hex(String value) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(digest.digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception ex) {
+            return Integer.toHexString(value.hashCode());
+        }
+    }
+
+    private record ImageAttachment(String fileId, String name, String mimeType) {
+    }
+
+    private record AttachmentPayload(String imagesJson, String attachmentsJson) {
     }
 
     /**

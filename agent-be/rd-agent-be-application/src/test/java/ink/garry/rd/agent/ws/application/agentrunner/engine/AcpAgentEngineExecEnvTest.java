@@ -47,6 +47,7 @@ class AcpAgentEngineExecEnvTest {
         assertThat(sh)
                 .contains("export API_TOKEN='tok'")
                 .contains("export OC_MODEL_ID='gpt-test'");
-        assertThat(AcpAgentEngine.engineStartEnv("SES1")).doesNotContainKey("API_TOKEN");
+        assertThat(AcpAgentEngine.engineStartEnv("SES1", "/workspace/opencode/SES1/.agentops-data"))
+                .doesNotContainKey("API_TOKEN");
     }
 }

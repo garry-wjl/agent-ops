@@ -83,23 +83,26 @@ public class SessionSandboxProvisioner {
             return existing;
         }
         TargetSpec target = resolveTargetSpec(snapshot);
+        String chosenTemplate = target != null && StrUtil.isNotBlank(target.template())
+                ? target.template() : template;
         try {
             long started = System.currentTimeMillis();
             String created = sandboxContainerGateway.createWithTemplate(
                     target == null ? null : target.cpu(),
                     target == null ? 0 : target.memoryMb(),
                     (int) sandboxProperties.getTtlMinutes(),
-                    null, env, template);
+                    null, env, chosenTemplate);
             bucket.set(created, Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
             report(phase, "sandbox_created id=" + created
                     + " costMs=" + (System.currentTimeMillis() - started));
             return created;
         } catch (RuntimeException ex) {
-            if (target != null) {
-                // 指定规格创建失败时按模板默认规格降级，保证会话可用
+            if (target != null && StrUtil.isBlank(target.template())) {
+                // 仅旧规格（非三档模板）创建失败时降级；规格模板失败必须显式报错，避免跑错规格
                 log.warn("[sandbox] create with spec failed, fallback default: {}", ex.getMessage());
                 return createDefault(bucket, env, template, phase);
             }
+            log.warn("[sandbox] create with template failed template={}: {}", chosenTemplate, ex.getMessage());
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "会话工作目录不可用");
         }
     }
@@ -178,7 +181,8 @@ public class SessionSandboxProvisioner {
             if (cpu.compareTo(DEFAULT_CPU) == 0 && memoryMb == DEFAULT_MEMORY_MB) {
                 return null;
             }
-            return new TargetSpec(cpu, memoryMb);
+            return new TargetSpec(cpu, memoryMb,
+                    sandboxProperties.resolveSandboxTemplate(cpu, memoryMb, null));
         } catch (Exception ex) {
             log.warn("[sandbox] resolve target spec failed ref={}: {}",
                     snapshot.getSandboxRef(), ex.getMessage());
@@ -192,7 +196,7 @@ public class SessionSandboxProvisioner {
         }
     }
 
-    /** 目标规格：CPU 核数 / 内存 MB。 */
-    private record TargetSpec(BigDecimal cpu, int memoryMb) {
+    /** 目标规格：CPU 核数 / 内存 MB / 规格模板（旧规格为空，走调用方默认模板）。 */
+    private record TargetSpec(BigDecimal cpu, int memoryMb, String template) {
     }
 }

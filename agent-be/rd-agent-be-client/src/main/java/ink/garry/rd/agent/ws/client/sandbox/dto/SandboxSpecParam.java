@@ -20,10 +20,16 @@ public class SandboxSpecParam {
     /** 展示名；空则自动生成 */
     private String name;
 
-    /** CPU 核数（0.5 步进） */
+    /**
+     * 规格编码：{@code 1C2G} / {@code 2C4G} / {@code 4C8G}。
+     * <p>优先使用；为空时按 cpu + memoryMb 精确匹配，仍未匹配则拒绝。
+     */
+    private String spec;
+
+    /** CPU 核数（兼容字段；传 spec 时以 spec 为准） */
     private BigDecimal cpu;
 
-    /** 内存 MB */
+    /** 内存 MB（兼容字段；传 spec 时以 spec 为准） */
     private Integer memoryMb;
 
     /** 容器存活分钟 */

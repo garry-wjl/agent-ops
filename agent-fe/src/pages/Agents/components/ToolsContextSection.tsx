@@ -20,6 +20,7 @@ import {
 import { PlusOutlined, CloseOutlined, DownOutlined, RightOutlined } from '@ant-design/icons';
 import type {
   MountableToolItem,
+  SandboxSpecLevel,
   SkillRefParam,
   ToolRefParam,
 } from '@/types';
@@ -66,14 +67,8 @@ export interface ToolsContextValue {
   sandboxRef?: string;
   /** 是否启用沙箱 */
   sandboxEnabled?: boolean;
-  /** CPU 核数 */
-  sandboxCpu?: number;
-  /** 内存 MB */
-  sandboxMemoryMb?: number;
-  /** 存活分钟 */
-  sandboxAliveMinutes?: number;
-  /** 最大并发 */
-  sandboxMaxConcurrent?: number;
+  /** 沙箱规格（1C2G / 2C4G / 4C8G） */
+  sandboxSpecLevel?: SandboxSpecLevel;
   /** 沙箱环境变量编辑行 */
   sandboxEnv?: { key: string; value: string }[];
   /** 是否将接口请求头转换为沙箱环境变量 */

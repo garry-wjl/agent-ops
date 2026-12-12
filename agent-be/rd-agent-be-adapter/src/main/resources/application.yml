@@ -122,6 +122,10 @@ app:
       turn-max-duration: ${ACP_TURN_MAX_DURATION:24h}
       turn-heartbeat-interval: ${ACP_TURN_HEARTBEAT_INTERVAL:10s}
       hitl-timeout: ${ACP_HITL_TIMEOUT:4h}
+      # 图片附件注入：file-link=沙箱内按预签名链接下载后以 file:// resource_link 注入；base64=内联兼容
+      attachment-transport: ${ACP_ATTACHMENT_TRANSPORT:file-link}
+      # 附件缓存目录（沙箱本地盘）；不要指向 OSS 工作区卷，避免私密附件持久化与跨沙箱可见
+      attachment-dir: ${ACP_ATTACHMENT_DIR:/tmp/agentops-attachments}
       profiles:
         opencode:
           command: ${ACP_OPENCODE_COMMAND:opencode}
@@ -188,11 +192,11 @@ app:
 
 # 远程沙箱接入（会话级容器复用；会话内数据靠同实例保活，已去掉会话级 OSS subPath）
 sandbox:
-  # opensandbox（默认）| acs（ACS Agent Sandbox / E2B）
+  # opensandbox（默认）| acs（ACS 容器版 / E2B）| fast（Agent Sandbox 极速版 / E2B）
   provider: ${SANDBOX_PROVIDER:acs}
   # API Key 只允许环境变量 / K8s Secret 注入，禁止默认值落库
   api-key: ${SANDBOX_API_KEY:}
-  # 逻辑域名（ACS：E2B domain，如 agent-sandbox.yldfuture.com；OpenSandbox：网关 host）
+  # 逻辑域名（ACS/极速版：E2B domain，如 agent-sandbox.yldfuture.com / cn-shenzhen.sandbox.aliyuncs.com）
   domain: ${SANDBOX_DOMAIN:agent-sandbox.yldfuture.com}
   protocol: ${SANDBOX_PROTOCOL:https}
   # ACS 可选直连（本地 port-forward）；生产走 Ingress 时可留空
@@ -202,20 +206,35 @@ sandbox:
   image: ${SANDBOX_IMAGE:opensandbox/code-interpreter:v1.0.2}
   template: ${SANDBOX_TEMPLATE:code-interpreter}
   opencode-template: ${SANDBOX_OPENCODE_TEMPLATE:opencode}
+  # Agent 沙箱三档规格对应模板；仅在精确匹配对应 CPU/内存时使用。
+  # 模板须先在沙箱平台创建；缺失时对应规格的会话创建会直接失败，不会降级到其他规格。
+  template-1c2g: ${SANDBOX_TEMPLATE_1C2G:opencode-1c2g}
+  template-2c4g: ${SANDBOX_TEMPLATE_2C4G:opencode-2c4g}
+  template-4c8g: ${SANDBOX_TEMPLATE_4C8G:opencode-4c8g}
+  # 极速版：创建时挂载的 OSS 卷名（同 Team/Region）；为空不挂载
+  e2b-volume-name: ${SANDBOX_E2B_VOLUME_NAME:}
+  # 极速版：OSS 卷容器内挂载路径；未显式配置 workspace-root 时作为工作区根
+  e2b-volume-mount-path: ${SANDBOX_E2B_VOLUME_MOUNT_PATH:/home/user/workspace}
   # 需与 opencode 预热池模板里的 serve 启动密码保持一致，领取后才能直接复用已启动 server
   opencode-server-password: ${SANDBOX_OPENCODE_SERVER_PASSWORD:agentops-opencode}
+  # LoongSuite / Agent Loop：模板只装 installer，运行时把凭证注入沙箱进程并拉起 collector。
+  # 凭证必须走 K8s Secret / 环境变量，禁止写入模板或 Agent 配置。
+  loongsuite:
+    enabled: ${LOONGSUITE_ENABLED:false}
+    sls-api-key: ${LOONGSUITE_SLS_API_KEY:}
+    cms-license-key: ${LOONGSUITE_CMS_LICENSE_KEY:}
   # 池级 provider 预热（按模型维度）：BE 预领取并 dummy /prompt，会话优先取温实例
   opencode-pool-warmup-enabled: ${SANDBOX_OPENCODE_POOL_WARMUP_ENABLED:true}
   opencode-pool-warmup-model-nums: ${SANDBOX_OPENCODE_POOL_WARMUP_MODEL_NUMS:}
   opencode-pool-warmup-size-per-model: ${SANDBOX_OPENCODE_POOL_WARMUP_SIZE:1}
   opencode-pool-warmup-interval-ms: ${SANDBOX_OPENCODE_POOL_WARMUP_INTERVAL_MS:20000}
-  # 容器内 workspace 根；空则 ACS=/home/user、OpenSandbox=/workspace
+  # 容器内 workspace 根；空则极速版取 e2b-volume-mount-path，ACS=/home/user，OpenSandbox=/workspace
   workspace-root: ${SANDBOX_WORKSPACE_ROOT:}
   # 容器存活 / Redis 映射 / 滑动续期窗口（分钟），默认 10
   ttl-minutes: ${SANDBOX_TTL_MINUTES:10}
-  # 长任务期间续期：每 60s 把容器到期时间推后 60 分钟
+  # 长任务期间续期：每 60s 把容器到期时间推后 10 分钟；轮次结束停止续期，10 分钟后回收
   keep-alive-interval-seconds: ${SANDBOX_KEEP_ALIVE_INTERVAL_SECONDS:60}
-  renewal-minutes: ${SANDBOX_RENEWAL_MINUTES:60}
+  renewal-minutes: ${SANDBOX_RENEWAL_MINUTES:10}
   request-timeout-seconds: ${SANDBOX_REQUEST_TIMEOUT_SECONDS:30}
   # E2B 领取/就绪超时（秒），需小于 request-timeout，避免 manager 长时间不返回
   e2b-claim-timeout-seconds: ${SANDBOX_E2B_CLAIM_TIMEOUT_SECONDS:25}

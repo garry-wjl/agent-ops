@@ -61,9 +61,11 @@ public class AcpWarmupService {
                 ? sandboxProperties.getOpencodeTemplate() : profileConfig.getTemplate();
         // 预热与首问必须写出完全一致的引擎启动环境，否则首问会触发桥重启引擎。
         // 沙箱静态 env 只进创建容器参数，不进 .agentops-engine.json。
-        Map<String, String> engineEnv = AcpAgentEngine.engineStartEnv(sessionNum);
+        String baseRoot = sandboxProperties.resolveWorkspaceRoot();
+        String root = AcpAgentEngine.sessionWorkspaceRoot(baseRoot, profile, sessionNum);
+        Map<String, String> engineEnv = AcpAgentEngine.engineStartEnv(sessionNum,
+                AcpAgentEngine.sessionDataDir(baseRoot, profile, sessionNum));
         Map<String, String> env = sandboxProvisioner.mergeWithSandboxEnv(snapshot, engineEnv);
-        String root = sandboxProperties.resolveWorkspaceRoot();
         try {
             long started = System.currentTimeMillis();
             String instanceId = sandboxProvisioner.ensure(AcpAgentEngine.SANDBOX_KEY_PREFIX, sessionNum,
@@ -81,7 +83,8 @@ public class AcpWarmupService {
             // 不写 MCP 文件：桥缺失时按空列表建会话，首问落盘真实工具后由桥按指纹重建；
             // 预热写 "[]" 会覆盖首问已写入的 FunctionCall MCP，导致工具永久不可见。
             bridgeClient.pushWorkspace(instanceId, sessionNum, env, root, files);
-            bridgeClient.ensureBridge(instanceId, sessionNum, env, root);
+            bridgeClient.ensureBridge(instanceId, sessionNum,
+                    sandboxProperties.withLoongsuiteEnv(env), root);
             log.info("[acp] 预热完成 sessionNum={} profile={} costMs={}",
                     sessionNum, profile, System.currentTimeMillis() - started);
         } catch (Exception ex) {

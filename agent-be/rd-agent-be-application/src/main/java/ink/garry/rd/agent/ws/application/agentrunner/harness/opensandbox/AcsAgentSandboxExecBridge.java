@@ -9,6 +9,7 @@ import ink.garry.rd.agent.ws.infra.agentscope.harness.opensandbox.OpenSandboxExe
 import ink.garry.rd.agent.ws.infra.sandbox.acs.AcsE2bSandboxClient;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
@@ -16,13 +17,15 @@ import java.util.Map;
 import java.util.function.Consumer;
 
 /**
- * ACS Agent Sandbox 执行桥：exec / 写文件走 E2B envd，会话复用走 {@link SandboxPoolService}。
+ * ACS Agent Sandbox 执行桥（{@code sandbox.provider=acs|fast}）：exec / 写文件走 E2B envd，
+ * 会话复用走 {@link SandboxPoolService}。容器版与极速版共用同一套 E2B data plane。
  */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 @ConditionalOnProperty(prefix = "sandbox", name = "mock", havingValue = "false", matchIfMissing = true)
-@ConditionalOnProperty(prefix = "sandbox", name = "provider", havingValue = "acs")
+@ConditionalOnExpression("'${sandbox.provider:opensandbox}'.equalsIgnoreCase('acs')"
+        + " or '${sandbox.provider:opensandbox}'.equalsIgnoreCase('fast')")
 public class AcsAgentSandboxExecBridge implements OpenSandboxExecBridge {
 
     private final AcsE2bSandboxClient acsE2bSandboxClient;

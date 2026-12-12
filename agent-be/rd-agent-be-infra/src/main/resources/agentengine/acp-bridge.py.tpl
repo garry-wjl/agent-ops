@@ -80,6 +80,8 @@ class Engine:
         # 轮次序号 + 生命周期锁：旧轮次收尾不得重启已被新轮次接管的引擎
         self.turn_seq = 0
         self.lifecycle = threading.Lock()
+        # 本轮已向客户端转发的 session/update 数量；用于判断失败后能否安全重试
+        self.forwarded = 0
 
     # ---------- 进程 ----------
 
@@ -244,6 +246,9 @@ class Engine:
             self.write_client("FRAME\tP\t" + json.dumps(update, ensure_ascii=False))
         elif kind == "usage_update":
             self.write_client("FRAME\tU\t" + json.dumps(update, ensure_ascii=False))
+        else:
+            return
+        self.forwarded += 1
 
 
 def build_form(method, params):
@@ -319,6 +324,21 @@ def read_session_mcp():
             return handle.read().strip() or None
     except OSError:
         return None
+
+
+def clear_session():
+    """删除会话指针与 MCP 指纹，强制下一次 open_session 走 session/new。"""
+    for name in (SESSION_FILE, SESSION_MCP_FILE):
+        try:
+            os.remove(os.path.join(ROOT, name))
+        except OSError:
+            pass
+
+
+def is_session_lost(error):
+    """引擎明确表示会话不存在（典型：OSS 工作区带着上一沙箱的会话指针）。"""
+    message = str((error or {}).get("message") or error).lower()
+    return "session not found" in message or "unknown session" in message
 
 
 def read_skills_stamp():
@@ -578,6 +598,15 @@ def handle_client(conn, engine, token, state):
         for image in request.get("images") or []:
             content.append({"type": "image", "mimeType": image.get("mimeType"),
                             "data": image.get("data")})
+        # file:// resource_link：引擎自行读取沙箱本地文件并按图片/附件附加
+        for attachment in request.get("attachments") or []:
+            uri = attachment.get("uri")
+            if not uri:
+                continue
+            content.append({"type": "resource_link",
+                            "name": attachment.get("name") or "attachment",
+                            "uri": uri,
+                            "mimeType": attachment.get("mimeType")})
 
         # 本轮时间语义：空闲判死可选（0=关闭），最大时长兜底；心跳只用于保活，不算任务活动
         idle_timeout = max(0, int(request.get("timeoutSeconds") or 0))
@@ -586,72 +615,96 @@ def handle_client(conn, engine, token, state):
 
         # 串行化轮次切换：上一轮异常结束（客户端被杀/断流）时，引擎侧可能还挂着
         # active prompt，直接发新一轮会被拒绝，先重启引擎把残留轮次回收掉。
-        with engine.lifecycle:
-            if engine.prompt_pending:
-                log("上一轮 prompt 仍挂起，重启引擎回收")
-                state["session_new"] = engine.restart(state.get("form_enabled", False))
-                if state["session_new"]:
-                    engine.write_client("INFO\t" + json.dumps({"sessionNew": True}, ensure_ascii=False))
-            engine.turn_seq += 1
-            my_turn = engine.turn_seq
-            engine.forwarding = True
-            engine.prompt_pending = True
-            engine.pending_owner = None
-            my_generation = engine.generation
-            prompt_id = engine.send("session/prompt",
-                                    {"sessionId": engine.session_id, "prompt": content})
-            engine.pending_owner = prompt_id
-        started = time.time()
-        response = None
-        failure = None
+        attempt = 0
         while True:
-            if engine.generation != my_generation:
-                # 引擎已被别的轮次重启，本轮的 prompt 已作废
-                break
-            with engine.lock:
-                if prompt_id in engine.pending:
-                    response = engine.pending.pop(prompt_id)
+            attempt += 1
+            with engine.lifecycle:
+                if engine.prompt_pending:
+                    log("上一轮 prompt 仍挂起，重启引擎回收")
+                    state["session_new"] = engine.restart(state.get("form_enabled", False))
+                    if state["session_new"]:
+                        engine.write_client("INFO\t" + json.dumps({"sessionNew": True}, ensure_ascii=False))
+                engine.turn_seq += 1
+                my_turn = engine.turn_seq
+                engine.forwarding = True
+                engine.prompt_pending = True
+                engine.pending_owner = None
+                engine.forwarded = 0
+                my_generation = engine.generation
+                prompt_id = engine.send("session/prompt",
+                                        {"sessionId": engine.session_id, "prompt": content})
+                engine.pending_owner = prompt_id
+            started = time.time()
+            response = None
+            failure = None
+            while True:
+                if engine.generation != my_generation:
+                    # 引擎已被别的轮次重启，本轮的 prompt 已作废
                     break
-            if engine.process.poll() is not None:
-                break
-            if engine.client is None:
-                log("turn 客户端已断开，放弃本轮")
-                break
-            now = time.time()
-            if max_duration > 0 and now - started > max_duration:
-                failure = {"code": "PROMPT_MAX_DURATION", "message": "超过轮次最大时长"}
-                break
-            if idle_timeout > 0 and not engine.hitl and now - engine.last_activity > idle_timeout:
-                failure = {"code": "PROMPT_IDLE_TIMEOUT", "message": "引擎长时间无输出"}
-                break
-            time.sleep(0.05)
-        if failure is not None:
+                with engine.lock:
+                    if prompt_id in engine.pending:
+                        response = engine.pending.pop(prompt_id)
+                        break
+                if engine.process.poll() is not None:
+                    break
+                if engine.client is None:
+                    log("turn 客户端已断开，放弃本轮")
+                    break
+                now = time.time()
+                if max_duration > 0 and now - started > max_duration:
+                    failure = {"code": "PROMPT_MAX_DURATION", "message": "超过轮次最大时长"}
+                    break
+                if idle_timeout > 0 and not engine.hitl and now - engine.last_activity > idle_timeout:
+                    failure = {"code": "PROMPT_IDLE_TIMEOUT", "message": "引擎长时间无输出"}
+                    break
+                time.sleep(0.05)
+            if failure is not None:
+                engine.forwarding = False
+                engine.write_client("ERR\t" + json.dumps(failure, ensure_ascii=False))
+                return
+            if response is not None and engine.pending_owner == prompt_id:
+                engine.prompt_pending = False
+                engine.pending_owner = None
+            if response is not None and response.get("error"):
+                err = response.get("error") or {}
+                # 快速沙箱的引擎本地会话随沙箱销毁，但会话指针在工作区（OSS）里：
+                # 新沙箱续接会得到 session not found。未输出任何内容时重建会话重试一次。
+                if attempt == 1 and engine.forwarded == 0 and is_session_lost(err):
+                    log("会话在引擎侧不存在，重建会话后重试本轮: %s"
+                        % json.dumps(err, ensure_ascii=False)[:300])
+                    engine.forwarding = False
+                    clear_session()
+                    try:
+                        with engine.lifecycle:
+                            state["session_new"] = engine.restart(state.get("form_enabled", False))
+                        engine.write_client("INFO\t" + json.dumps({"sessionNew": True}, ensure_ascii=False))
+                        continue
+                    except Exception as retry_exc:
+                        log("重建会话失败: %s" % retry_exc)
+                        engine.write_client("ERR\t" + json.dumps(
+                            {"code": "PROMPT_FAILED",
+                             "message": "会话已失效且重建失败: " + str(retry_exc)},
+                            ensure_ascii=False))
+                        return
+                log("session/prompt 失败: %s" % json.dumps(err, ensure_ascii=False)[:500])
+                engine.forwarding = False
+                engine.write_client("ERR\t" + json.dumps(
+                    {"code": "PROMPT_FAILED", "message": str(err.get("message") or err)},
+                    ensure_ascii=False))
+                return
+            if response is None:
+                log("session/prompt 超时或引擎退出")
+                engine.forwarding = False
+                engine.write_client("ERR\t" + json.dumps(
+                    {"code": "PROMPT_TIMEOUT", "message": "引擎未在限定时间内返回"},
+                    ensure_ascii=False))
+                return
+            result = (response or {}).get("result") or {}
             engine.forwarding = False
-            engine.write_client("ERR\t" + json.dumps(failure, ensure_ascii=False))
-            return
-        if response is not None and engine.pending_owner == prompt_id:
-            engine.prompt_pending = False
-            engine.pending_owner = None
-        if response is not None and response.get("error"):
-            err = response.get("error") or {}
-            log("session/prompt 失败: %s" % json.dumps(err, ensure_ascii=False)[:500])
-            engine.forwarding = False
-            engine.write_client("ERR\t" + json.dumps(
-                {"code": "PROMPT_FAILED", "message": str(err.get("message") or err)},
+            engine.write_client("END\t" + json.dumps(
+                {"stopReason": result.get("stopReason", "end_turn"), "usage": result.get("usage") or {}},
                 ensure_ascii=False))
-            return
-        if response is None:
-            log("session/prompt 超时或引擎退出")
-            engine.forwarding = False
-            engine.write_client("ERR\t" + json.dumps(
-                {"code": "PROMPT_TIMEOUT", "message": "引擎未在限定时间内返回"},
-                ensure_ascii=False))
-            return
-        result = (response or {}).get("result") or {}
-        engine.forwarding = False
-        engine.write_client("END\t" + json.dumps(
-            {"stopReason": result.get("stopReason", "end_turn"), "usage": result.get("usage") or {}},
-            ensure_ascii=False))
+            break
     except Exception as exc:
         log("turn 失败: %s" % exc)
         try:

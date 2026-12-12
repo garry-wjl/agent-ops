@@ -6,6 +6,7 @@ import ink.garry.rd.agent.ws.infra.common.client.sandbox.SandboxProperties;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
@@ -32,13 +33,16 @@ import java.util.function.Consumer;
 /**
  * ACS Agent Sandbox（ack-sandbox-manager / E2B 协议）HTTP 客户端。
  * <p>
- * Control plane：{@code /sandboxes}；Data plane：envd（Host {@code 49983-&#123;id&#125;.&#123;domain&#125;}）。
- * 不挂会话级 OSS；会话内数据靠同会话复用同一 sandboxId。
+ * 容器版（{@code provider=acs}）：Control plane {@code /sandboxes}，Data plane envd
+ * （Host {@code 49983-&#123;id&#125;.&#123;domain&#125;}），不挂会话级 OSS。
+ * 极速版（{@code provider=fast}）：同一套 E2B 协议，公网域名
+ * {@code cn-shenzhen.sandbox.aliyuncs.com}，创建时可按卷名挂载 OSS。
  */
 @Slf4j
 @Component
 @ConditionalOnProperty(prefix = "sandbox", name = "mock", havingValue = "false", matchIfMissing = true)
-@ConditionalOnProperty(prefix = "sandbox", name = "provider", havingValue = "acs")
+@ConditionalOnExpression("'${sandbox.provider:opensandbox}'.equalsIgnoreCase('acs')"
+        + " or '${sandbox.provider:opensandbox}'.equalsIgnoreCase('fast')")
 public class AcsE2bSandboxClient {
 
     private static final String DEFAULT_USER = "user";
@@ -74,7 +78,8 @@ public class AcsE2bSandboxClient {
     }
 
     /**
-     * 创建沙箱。只有 OpenCode 模板且目录前缀非空时才挂对象存储。
+     * 创建沙箱。
+     * <p>容器版仅在 OpenCode 模板且目录前缀非空时挂 CSI 卷；极速版按配置的 OSS 卷名挂载。
      *
      * @param template         模板名，空则用默认模板
      * @param workspaceSubPath 会话目录前缀，可空
@@ -91,38 +96,42 @@ public class AcsE2bSandboxClient {
             if (env != null && !env.isEmpty()) {
                 bodyNode.set("envVars", objectMapper.valueToTree(env));
             }
-            var metadata = objectMapper.createObjectNode();
-            boolean hasMetadata = false;
-            if (shouldMountSession(templateId, workspaceSubPath)) {
-                metadata.put("e2b.agents.kruise.io/csi-volume-config",
-                        mountConfig(properties.getOss().getPvcClaimName(),
-                                properties.resolveWorkspaceRoot(), workspaceSubPath));
-                hasMetadata = true;
-            }
-            // 通过 E2B metadata 触发原地规格调整（ACS InplaceUpdate），不直接操作 K8s。
-            // 仅当开关开启且目标落在 ACS 原地边界内才下发，避免越界把沙箱卡成 InplaceUpdating/dead。
-            if (shouldApplyInplaceResize(cpu, memoryMb)) {
-                String cpuQuantity = cpu.stripTrailingZeros().toPlainString();
-                String memoryQuantity = memoryMb + "Mi";
-                metadata.put("e2b.agents.kruise.io/cpu-request", cpuQuantity);
-                metadata.put("e2b.agents.kruise.io/cpu-limit", cpuQuantity);
-                metadata.put("e2b.agents.kruise.io/memory-request", memoryQuantity);
-                metadata.put("e2b.agents.kruise.io/memory-limit", memoryQuantity);
-                hasMetadata = true;
-            }
-            // E2B 领取/就绪超时：需小于 BE 的 request-timeout，避免 manager 长时间不返回导致客户端先超时。
-            if (properties.getE2bClaimTimeoutSeconds() > 0) {
-                metadata.put("e2b.agents.kruise.io/claim-timeout-seconds",
-                        String.valueOf(properties.getE2bClaimTimeoutSeconds()));
-                hasMetadata = true;
-            }
-            if (properties.getE2bWaitReadySeconds() > 0) {
-                metadata.put("e2b.agents.kruise.io/wait-ready-timeout-seconds",
-                        String.valueOf(properties.getE2bWaitReadySeconds()));
-                hasMetadata = true;
-            }
-            if (hasMetadata) {
-                bodyNode.set("metadata", metadata);
+            if (properties.isFast()) {
+                appendFastVolumeMounts(bodyNode);
+            } else {
+                var metadata = objectMapper.createObjectNode();
+                boolean hasMetadata = false;
+                if (shouldMountSession(templateId, workspaceSubPath)) {
+                    metadata.put("e2b.agents.kruise.io/csi-volume-config",
+                            mountConfig(properties.getOss().getPvcClaimName(),
+                                    properties.resolveWorkspaceRoot(), workspaceSubPath));
+                    hasMetadata = true;
+                }
+                // 通过 E2B metadata 触发原地规格调整（ACS InplaceUpdate），不直接操作 K8s。
+                // 仅当开关开启且目标落在 ACS 原地边界内才下发，避免越界把沙箱卡成 InplaceUpdating/dead。
+                if (shouldApplyInplaceResize(cpu, memoryMb)) {
+                    String cpuQuantity = cpu.stripTrailingZeros().toPlainString();
+                    String memoryQuantity = memoryMb + "Mi";
+                    metadata.put("e2b.agents.kruise.io/cpu-request", cpuQuantity);
+                    metadata.put("e2b.agents.kruise.io/cpu-limit", cpuQuantity);
+                    metadata.put("e2b.agents.kruise.io/memory-request", memoryQuantity);
+                    metadata.put("e2b.agents.kruise.io/memory-limit", memoryQuantity);
+                    hasMetadata = true;
+                }
+                // E2B 领取/就绪超时：需小于 BE 的 request-timeout，避免 manager 长时间不返回导致客户端先超时。
+                if (properties.getE2bClaimTimeoutSeconds() > 0) {
+                    metadata.put("e2b.agents.kruise.io/claim-timeout-seconds",
+                            String.valueOf(properties.getE2bClaimTimeoutSeconds()));
+                    hasMetadata = true;
+                }
+                if (properties.getE2bWaitReadySeconds() > 0) {
+                    metadata.put("e2b.agents.kruise.io/wait-ready-timeout-seconds",
+                            String.valueOf(properties.getE2bWaitReadySeconds()));
+                    hasMetadata = true;
+                }
+                if (hasMetadata) {
+                    bodyNode.set("metadata", metadata);
+                }
             }
             String body = bodyNode.toString();
             HttpRequest request = baseManager(HttpRequest.newBuilder(URI.create(managerUrl("/sandboxes"))))
@@ -144,8 +153,9 @@ public class AcsE2bSandboxClient {
             if (token != null && !token.isBlank()) {
                 accessTokens.put(id, token);
             }
-            log.info("ACS sandbox created id={} cpuHint={} memoryHint={} aliveMinutes={} envKeys={}",
-                    id, cpu, memoryMb, aliveMinutes, env == null ? 0 : env.size());
+            log.info("{} sandbox created id={} cpuHint={} memoryHint={} aliveMinutes={} envKeys={} volume={}",
+                    properties.isFast() ? "FAST" : "ACS", id, cpu, memoryMb, aliveMinutes,
+                    env == null ? 0 : env.size(), properties.isFast() ? properties.getE2bVolumeName() : null);
             return id;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -153,6 +163,24 @@ public class AcsE2bSandboxClient {
         } catch (IOException e) {
             throw new IllegalStateException("ACS create sandbox IO failed: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * 极速版创建参数：按配置的 OSS 卷名挂载到容器内路径。
+     * <p>未配置卷名时不挂载，工作区退回容器本地目录。
+     */
+    private void appendFastVolumeMounts(com.fasterxml.jackson.databind.node.ObjectNode bodyNode) {
+        String volumeName = properties.getE2bVolumeName();
+        if (volumeName == null || volumeName.isBlank()) {
+            return;
+        }
+        String mountPath = properties.getE2bVolumeMountPath();
+        String path = mountPath == null || mountPath.isBlank()
+                ? "/home/user/workspace" : mountPath.trim();
+        var mount = objectMapper.createObjectNode()
+                .put("name", volumeName.trim())
+                .put("path", path);
+        bodyNode.set("volumeMounts", objectMapper.createArrayNode().add(mount));
     }
 
     /**

@@ -55,8 +55,27 @@ public class AcpRunProperties {
     /** 表单追问等待超时 */
     private Duration hitlTimeout = Duration.ofMinutes(30);
 
+    /**
+     * 图片附件注入方式。
+     * <p>
+     * {@link AttachmentTransport#FILE_LINK} 在沙箱本地落盘后以 {@code file://} resource_link 注入，
+     * 失败时自动回退 {@link AttachmentTransport#BASE64}；{@code BASE64} 为兼容模式。
+     */
+    private AttachmentTransport attachmentTransport = AttachmentTransport.FILE_LINK;
+
+    /** 附件在沙箱内的本地缓存目录；必须为绝对路径，且不要指向 OSS 工作区卷 */
+    private String attachmentDir = "/tmp/agentops-attachments";
+
     /** 按画像声明的引擎配置，key 为画像的小写名（opencode / codebuddy / ...） */
     private Map<String, Profile> profiles = new LinkedHashMap<>();
+
+    /** 附件注入方式。 */
+    public enum AttachmentTransport {
+        /** 沙箱内按预签名链接下载后以 file:// resource_link 注入 */
+        FILE_LINK,
+        /** 内联 Base64 图片块（兼容模式） */
+        BASE64
+    }
 
     /**
      * 取某个画像的配置。

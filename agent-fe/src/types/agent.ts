@@ -367,12 +367,18 @@ export interface AgentDraftVO {
   lockUntil?: string;
 }
 
+/** Agent 沙箱规格（三档固定值，一档对应一个沙箱模板）。 */
+export type SandboxSpecLevel = '1C2G' | '2C4G' | '4C8G';
+
 /**
  * Agent 内嵌沙箱规格（只存元数据，会话时再起容器）。
  */
 export interface SandboxSpecParam {
   enabled?: boolean;
   name?: string;
+  /** 规格编码；优先于 cpu/memoryMb */
+  spec?: SandboxSpecLevel;
+  /** 兼容字段；传 spec 时由后端按 spec 取固定值 */
   cpu?: number;
   memoryMb?: number;
   aliveMinutes?: number;

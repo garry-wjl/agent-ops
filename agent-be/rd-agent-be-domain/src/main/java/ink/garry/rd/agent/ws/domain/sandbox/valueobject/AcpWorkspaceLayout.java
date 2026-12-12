@@ -16,6 +16,11 @@ public final class AcpWorkspaceLayout {
     /** 前缀约束：平台自管文件统一使用该前缀 */
     public static final String PREFIX = ".agentops-";
 
+    /**
+     * 运行面：引擎持久化数据目录，XDG_DATA_HOME 指向该目录，使会话库随工作区卷持久化。
+     */
+    public static final String DATA_DIR = ".agentops-data";
+
     /** 配置面：引擎/模型/能力快照 */
     public static final String ENGINE_FILE = ".agentops-engine.json";
     /** 配置面：本轮渲染后的完整提示词 */
