@@ -64,6 +64,24 @@ class AcpRuntimeScriptsTest {
     }
 
     @Test
+    @DisplayName("引擎冷启动先于握手退出时，桥回收进程组并重试，只在存活时写就绪")
+    void bridgeScript_retriesEngineStartup() throws Exception {
+        Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");
+        Assumptions.assumeTrue(Files.exists(tpl), "脚本模板不在预期路径，跳过");
+        String script = Files.readString(tpl, StandardCharsets.UTF_8);
+
+        assertThat(script).contains("STARTUP_MAX_ATTEMPTS = 3");
+        assertThat(script).contains("def start_engine_with_retry(engine, state, form_enabled):");
+        assertThat(script).contains("start_engine_with_retry(engine, state, form_enabled)");
+        assertThat(script).contains("def alive(self):");
+        assertThat(script).contains("引擎在 initialize 后退出");
+        assertThat(script).contains("引擎在 session/new 后退出");
+        assertThat(script).contains("引擎启动失败（第 %d/%d 次）");
+        assertThat(script).contains("start_new_session=True");
+        assertThat(script).contains("os.killpg(os.getpgid(process.pid), signal.SIGKILL)");
+    }
+
+    @Test
     @DisplayName("MCP 配置变化时强制 session/new，FunctionCall 本地 MCP 才能注册")
     void bridgeScript_rebuildsSessionWhenMcpChanges() throws Exception {
         Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");
@@ -91,7 +109,8 @@ class AcpRuntimeScriptsTest {
         assertThat(script).contains("def read_session_mcp():");
         assertThat(script).contains("def session_mcp_mismatch():");
         assertThat(script).contains("force_new = session_mcp_mismatch()");
-        assertThat(script).contains("engine.session_id, state[\"session_new\"] = open_session(engine, force_new=force_new)");
+        assertThat(script).contains("session_id, session_new = open_session(engine, force_new=force_new)");
+        assertThat(script).contains("engine.session_id = session_id");
         assertThat(script).contains("state[\"mcp_fingerprint\"] = read_session_mcp() or \"[]\"");
     }
 
