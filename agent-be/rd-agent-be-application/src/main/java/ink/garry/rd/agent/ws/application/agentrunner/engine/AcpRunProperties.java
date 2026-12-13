@@ -55,6 +55,15 @@ public class AcpRunProperties {
     /** 表单追问等待超时 */
     private Duration hitlTimeout = Duration.ofMinutes(30);
 
+    /** 子 Agent 后台收尾：连续无事件多久结束本轮（PING 不算业务活动） */
+    private Duration subagentTailIdleTimeout = Duration.ofSeconds(30);
+
+    /** 子 Agent 后台收尾：最长等待；到点强制结束，未完成的子 Agent 标记 detached */
+    private Duration subagentTailMaxDuration = Duration.ofMinutes(10);
+
+    /** 子 Agent 后台收尾：prompt 返回后的观察窗，用于补齐晚到的子会话事件；0=关闭 */
+    private Duration subagentTailSettle = Duration.ofSeconds(3);
+
     /**
      * 图片附件注入方式。
      * <p>

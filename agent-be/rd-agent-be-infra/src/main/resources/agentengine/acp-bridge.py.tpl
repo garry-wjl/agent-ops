@@ -779,6 +779,7 @@ def handle_client(conn, engine, token, state):
                 engine.write_client("INFO\t" + json.dumps({
                     "subagentTail": {
                         "costSeconds": round(time.time() - tail_started, 1),
+                        "idleSeconds": SUBAGENT_TAIL_IDLE_SECONDS,
                         "childSeen": engine.child_seen,
                         "toolSeen": engine.subagent_tool_seen,
                     }
@@ -895,6 +896,15 @@ def main():
     engine = Engine(config.get("command"), config.get("args") or [], env)
     engine.startup_timeout = max(15, int(config.get("startupTimeoutSeconds") or 60))
     engine.turn_heartbeat = max(5, int(config.get("heartbeatIntervalSeconds") or 10))
+    global SUBAGENT_TAIL_IDLE_SECONDS, SUBAGENT_TAIL_MAX_SECONDS, SUBAGENT_TAIL_SETTLE_SECONDS
+    if config.get("subagentTailIdleSeconds") is not None:
+        SUBAGENT_TAIL_IDLE_SECONDS = max(5, int(config.get("subagentTailIdleSeconds")))
+    if config.get("subagentTailMaxSeconds") is not None:
+        SUBAGENT_TAIL_MAX_SECONDS = max(30, int(config.get("subagentTailMaxSeconds")))
+    if config.get("subagentTailSettleSeconds") is not None:
+        SUBAGENT_TAIL_SETTLE_SECONDS = max(0, int(config.get("subagentTailSettleSeconds")))
+    log("子会话收尾配置 idle=%ss max=%ss settle=%ss" % (
+        SUBAGENT_TAIL_IDLE_SECONDS, SUBAGENT_TAIL_MAX_SECONDS, SUBAGENT_TAIL_SETTLE_SECONDS))
     start_engine_with_retry(engine, state, form_enabled)
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

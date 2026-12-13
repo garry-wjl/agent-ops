@@ -87,6 +87,10 @@ class AcpRuntimeScriptsTest {
         assertThat(script).contains("SUBAGENT_TOOL_NAMES");
         assertThat(script).contains("engine.child_seen");
         assertThat(script).contains("engine.subagent_tool_seen");
+        assertThat(script).contains("global SUBAGENT_TAIL_IDLE_SECONDS");
+        assertThat(script).contains("subagentTailIdleSeconds");
+        assertThat(script).contains("subagentTailMaxSeconds");
+        assertThat(script).contains("subagentTailSettleSeconds");
         assertThat(script).contains("\"cancelled\"");
         assertThat(script).contains("子会话收尾开始");
     }
