@@ -3,6 +3,7 @@ package ink.garry.rd.agent.ws.application.agentrunner.agui;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunStreamEvent;
+import ink.garry.rd.agent.ws.client.agent.agui.AgUiRunInput;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -34,8 +35,8 @@ class AgUiEventMapperTest {
         assertEquals(List.of("TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END"), types(second));
 
         List<ObjectNode> done = m.map(ev("run_finished", "{\"runId\":\"R1\",\"status\":\"DONE\"}"));
-        assertEquals(List.of("RUN_FINISHED"), types(done));
-        assertEquals("success", done.get(0).path("outcome").path("type").asText());
+        assertEquals(List.of("STATE_DELTA", "RUN_FINISHED"), types(done));
+        assertEquals("success", done.get(1).path("outcome").path("type").asText());
     }
 
     @Test
@@ -53,10 +54,43 @@ class AgUiEventMapperTest {
     void synthesizesRunStartedOnResumeFinish() {
         AgUiEventMapper m = new AgUiEventMapper(mapper, "TH1", null, "R1");
         List<ObjectNode> out = m.map(ev("run_finished", "{\"status\":\"DONE\"}"));
-        assertEquals(List.of("RUN_STARTED", "RUN_FINISHED"), types(out));
+        assertEquals(List.of("RUN_STARTED", "STATE_DELTA", "RUN_FINISHED"), types(out));
         assertEquals("TH1", out.get(0).get("threadId").asText());
         assertEquals("R1", out.get(0).get("runId").asText());
-        assertEquals("R1", out.get(1).get("runId").asText());
+        assertEquals("R1", out.get(2).get("runId").asText());
+    }
+
+    @Test
+    void emitsMessagesSnapshotAtStart() {
+        AgUiRunInput.Message message = new AgUiRunInput.Message();
+        message.setId("m1");
+        message.setRole("user");
+        message.setContent("hi");
+        AgUiEventMapper m = new AgUiEventMapper(mapper, "TH1", null, null, List.of(message));
+        List<ObjectNode> out = m.map(ev("run_started", "{\"runId\":\"R1\",\"sessionNum\":\"S1\"}"));
+        assertEquals(List.of("RUN_STARTED", "MESSAGES_SNAPSHOT"), types(out));
+        assertEquals("hi", out.get(1).path("messages").get(0).path("content").asText());
+    }
+
+    @Test
+    void mapsSubagentToolLifecycle() {
+        AgUiEventMapper m = new AgUiEventMapper(mapper, null, null);
+        m.map(ev("run_started", "{\"runId\":\"R1\",\"sessionNum\":\"S1\"}"));
+        String call = "{\"type\":\"REASONING\",\"message\":{\"id\":\"m1\",\"content\":["
+                + "{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"task\","
+                + "\"input\":{\"subagent_type\":\"explore\"}}]}}";
+        List<ObjectNode> started = m.map(ev("", call));
+        assertEquals(List.of("SUBAGENT_STARTED", "TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"),
+                types(started));
+        assertEquals("c1", started.get(0).get("subagentRunId").asText());
+        assertEquals("explore", started.get(0).get("name").asText());
+        assertEquals("c1", started.get(1).get("subagentRunId").asText());
+
+        String result = "{\"type\":\"TOOL_RESULT\",\"message\":{\"id\":\"m2\",\"content\":["
+                + "{\"type\":\"tool_result\",\"id\":\"c1\",\"output\":[{\"type\":\"text\",\"text\":\"done\"}]}]}}";
+        List<ObjectNode> finished = m.map(ev("", result));
+        assertEquals(List.of("TOOL_CALL_RESULT", "SUBAGENT_FINISHED"), types(finished));
+        assertEquals("c1", finished.get(1).get("subagentRunId").asText());
     }
 
     @Test
@@ -96,11 +130,19 @@ class AgUiEventMapperTest {
         AgUiEventMapper m = new AgUiEventMapper(mapper, null, null);
         m.map(ev("run_started", "{\"runId\":\"R1\",\"sessionNum\":\"S1\"}"));
         List<ObjectNode> sandbox = m.map(ev("Sandbox.Status", "{\"phase\":\"READY\"}"));
-        assertEquals(List.of("CUSTOM"), types(sandbox));
+        assertEquals(List.of("CUSTOM", "STATE_DELTA"), types(sandbox));
         assertEquals("agentops.sandbox_status", sandbox.get(0).get("name").asText());
+        assertEquals("add", sandbox.get(1).path("delta").get(0).path("op").asText());
 
-        List<ObjectNode> form = m.map(ev("user_input.required", "{\"replyId\":\"r1\"}"));
-        assertEquals("agentops.user_input_required", form.get(0).get("name").asText());
+        List<ObjectNode> form = m.map(ev("user_input.required",
+                "{\"requestId\":\"req1\",\"replyId\":\"rep1\",\"form\":{\"title\":\"填写\"}}"));
+        assertTrue(types(form).contains("CUSTOM"));
+        ObjectNode interrupt = (ObjectNode) form.stream()
+                .filter(e -> "RUN_FINISHED".equals(e.get("type").asText()))
+                .findFirst().orElseThrow();
+        assertEquals("interrupt", interrupt.path("outcome").path("type").asText());
+        assertEquals("req1", interrupt.path("outcome").path("interrupts").get(0).get("id").asText());
+        assertTrue(m.isInterrupted());
     }
 
     @Test

@@ -29,6 +29,11 @@ public class OssObjectGatewayImpl implements OssObjectGateway {
     }
 
     @Override
+    public String uploadBytes(String fileName, String contentType, byte[] bytes) {
+        return ossClient.uploadBytes(fileName, contentType, bytes);
+    }
+
+    @Override
     public String generateDownloadUrl(String fileId) {
         return ossClient.generateDownloadUrl(fileId);
     }

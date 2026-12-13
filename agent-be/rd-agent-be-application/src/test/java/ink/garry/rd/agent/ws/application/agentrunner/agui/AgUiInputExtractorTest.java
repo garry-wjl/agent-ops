@@ -38,6 +38,28 @@ class AgUiInputExtractorTest {
     }
 
     @Test
+    void parsesInlineMultimodalAndResume() throws Exception {
+        String json = "{\"threadId\":\"t1\",\"messages\":[{\"id\":\"m1\",\"role\":\"user\","
+                + "\"content\":[{\"type\":\"text\",\"text\":\"看图\"},"
+                + "{\"type\":\"binary\",\"mimeType\":\"image/png\",\"data\":\"aGk=\"}]}],"
+                + "\"forwardedProps\":{\"multimodal\":[{\"mimeType\":\"text/plain\","
+                + "\"dataBase64\":\"aGk=\",\"name\":\"a.txt\"}]}}";
+        AgUiRunInput input = mapper.readValue(json, AgUiRunInput.class);
+        AgUiInputExtractor.Extracted extracted = AgUiInputExtractor.extract(input, mapper);
+        assertEquals("看图", extracted.text());
+        assertEquals(2, extracted.inlineAttachments().size());
+        assertEquals("image/png", extracted.inlineAttachments().get(0).mimeType());
+
+        AgUiRunInput resumeInput = mapper.readValue("{\"threadId\":\"t1\",\"resume\":["
+                + "{\"interruptId\":\"i1\",\"status\":\"resolved\",\"payload\":{\"a\":1}}]}",
+                AgUiRunInput.class);
+        AgUiInputExtractor.Extracted resumed = AgUiInputExtractor.extract(resumeInput, mapper);
+        assertTrue(resumed.resume());
+        assertEquals(1, resumed.resumeItems().size());
+        assertEquals("i1", resumed.resumeItems().get(0).getInterruptId());
+    }
+
+    @Test
     void resumeByLastEventIdWithoutInput() throws Exception {
         String json = "{\"threadId\":\"SES1\",\"forwardedProps\":{\"lastEventId\":\"RUN1:3\"}}";
         AgUiRunInput input = mapper.readValue(json, AgUiRunInput.class);

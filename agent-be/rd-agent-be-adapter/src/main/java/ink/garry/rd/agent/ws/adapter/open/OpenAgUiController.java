@@ -50,8 +50,8 @@ public class OpenAgUiController {
     })
     public Flux<ServerSentEvent<String>> invoke(@RequestBody AgUiRunInput input, HttpServletRequest req) {
         String agentNum = authoritativeAgentNum(req);
-        bindOpenWorkspace(req);
-        Flux<ServerSentEvent<String>> events = agUiInvokeService.events(agentNum, input)
+        String workspaceNum = bindOpenWorkspace(req);
+        Flux<ServerSentEvent<String>> events = agUiInvokeService.events(agentNum, workspaceNum, input)
                 .map(this::toSse);
         return SseKeepAlive.withHeartbeat(events);
     }
@@ -78,15 +78,17 @@ public class OpenAgUiController {
         return String.valueOf(authoritative);
     }
 
-    private void bindOpenWorkspace(HttpServletRequest req) {
+    private String bindOpenWorkspace(HttpServletRequest req) {
         Object ws = req.getAttribute(ApiKeyAuthenticationFilter.ATTR_OPEN_WORKSPACE_NUM);
         if (ws == null || String.valueOf(ws).isBlank()) {
             throw new BusinessException(BizCode.API_KEY_INVALID.getCode(), "秘钥缺少工作空间归属");
         }
+        String workspaceNum = String.valueOf(ws);
         WorkspaceContextHolder.set(WorkspaceContext.builder()
-                .workspaceNum(String.valueOf(ws))
+                .workspaceNum(workspaceNum)
                 .role("API")
                 .member(true)
                 .build());
+        return workspaceNum;
     }
 }

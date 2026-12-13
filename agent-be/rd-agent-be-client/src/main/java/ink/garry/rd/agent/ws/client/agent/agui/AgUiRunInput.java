@@ -36,8 +36,8 @@ public class AgUiRunInput {
     /** 前端状态快照；平台不使用，但会在流开始时原样回传 STATE_SNAPSHOT */
     private Object state;
 
-    /** AG-UI 中断恢复数据（保留字段，当前平台不消费） */
-    private Object resume;
+    /** AG-UI 中断恢复数据（interrupt resume） */
+    private List<ResumeItem> resume = new ArrayList<>();
 
     /** 平台扩展参数 */
     private Map<String, Object> forwardedProps = new LinkedHashMap<>();
@@ -64,5 +64,14 @@ public class AgUiRunInput {
     public static class ContextItem {
         private String description;
         private Object value;
+    }
+
+    /** AG-UI 中断恢复项。 */
+    @Data
+    public static class ResumeItem {
+        private String interruptId;
+        private String status;
+        private Object payload;
+        private Map<String, Object> metadata;
     }
 }

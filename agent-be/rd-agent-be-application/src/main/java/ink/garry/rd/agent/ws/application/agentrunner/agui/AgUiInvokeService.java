@@ -2,6 +2,7 @@ package ink.garry.rd.agent.ws.application.agentrunner.agui;
 
 import cn.hutool.core.util.IdUtil;
 import cn.hutool.core.util.StrUtil;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -10,11 +11,15 @@ import ink.garry.rd.agent.ws.application.agent.OpenAgentInvokeService;
 import ink.garry.rd.agent.ws.application.agentrunner.InvokeContentNormalizer;
 import ink.garry.rd.agent.ws.application.agentrunner.NormalizedInvokeContent;
 import ink.garry.rd.agent.ws.application.agentrunner.StructuredReply;
+import ink.garry.rd.agent.ws.application.agentrunner.hitl.UserInputHitlService;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunCoordinator;
 import ink.garry.rd.agent.ws.application.agentrunner.run.AgentRunStreamEvent;
+import ink.garry.rd.agent.ws.application.attachment.command.AttachmentCommandService;
 import ink.garry.rd.agent.ws.client.agent.agui.AgUiRunInput;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
 import ink.garry.rd.agent.ws.client.agentrunner.StructuredInvokeVO;
+import ink.garry.rd.agent.ws.client.agentrunner.UserInputRespondParam;
+import ink.garry.rd.agent.ws.client.attachment.AttachmentRefParam;
 import ink.garry.rd.agent.ws.client.common.BizCode;
 import ink.garry.rd.agent.ws.facade.exception.BusinessException;
 import lombok.RequiredArgsConstructor;
@@ -24,15 +29,22 @@ import reactor.core.publisher.Flux;
 import reactor.core.scheduler.Schedulers;
 
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 
 /**
  * AG-UI 开放调用编排：会话映射 → 复用现有 run 运行时 → 翻译为 AG-UI 事件。
+ * <p>
+ * 额外补齐：内联多模态附件（服务端上传 OSS）、HITL interrupt/resume、
+ * STATE_DELTA/MESSAGES_SNAPSHOT/子 Agent 事件（由翻译层产出）。
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class AgUiInvokeService {
+
+    private static final String INTERRUPT_EVENT = "user_input.required";
 
     private final ObjectMapper objectMapper;
     private final AgUiThreadService threadService;
@@ -40,16 +52,26 @@ public class AgUiInvokeService {
     private final AgentRunCoordinator agentRunCoordinator;
     private final OpenAgentInvokeService openAgentInvokeService;
     private final AgentQueryService agentQueryService;
+    private final AttachmentCommandService attachmentCommandService;
+    private final UserInputHitlService userInputHitlService;
+    private final AgUiInterruptStore interruptStore;
 
     /**
      * 执行一轮 AG-UI 调用。
      *
-     * @param agentNum 目标 Agent（由开放秘钥归属确定）
-     * @param input    AG-UI RunAgentInput
+     * @param agentNum    目标 Agent（由开放秘钥归属确定）
+     * @param workspaceNum 秘钥归属工作空间
+     * @param input       AG-UI RunAgentInput
      * @return AG-UI 事件流
      */
-    public Flux<AgUiEventFrame> events(String agentNum, AgUiRunInput input) {
+    public Flux<AgUiEventFrame> events(String agentNum, String workspaceNum, AgUiRunInput input) {
         AgUiInputExtractor.Extracted extracted = AgUiInputExtractor.extract(input, objectMapper);
+        List<AttachmentRefParam> attachments = uploadInline(agentNum, workspaceNum, extracted);
+
+        if (!extracted.resumeItems().isEmpty()) {
+            return resumeFromInterrupt(agentNum, input, extracted);
+        }
+
         AgentDTO agent = agentQueryService.loadAgentForDebug(agentNum, null);
         if (StructuredReply.enabled(agent)) {
             if (extracted.resume()) {
@@ -58,8 +80,9 @@ public class AgUiInvokeService {
             }
             String sessionNum = threadService.resolveSession(agentNum, extracted.threadId(),
                     extracted.operatorId(), extracted.context(), true);
-            return structured(agentNum, extracted, sessionNum, stateNode(input.getState()));
+            return structured(agentNum, extracted, attachments, sessionNum, stateNode(input.getState()));
         }
+
         String sessionNum = threadService.resolveSession(agentNum, extracted.threadId(),
                 extracted.operatorId(), extracted.context(), !extracted.resume());
         Flux<AgentRunStreamEvent> stream;
@@ -69,23 +92,147 @@ public class AgUiInvokeService {
                     extracted.operatorId(), null, "API", extracted.context());
         } else {
             NormalizedInvokeContent content = invokeContentNormalizer.normalize(
-                    extracted.text(), extracted.attachments());
+                    extracted.text(), attachments);
             stream = agentRunCoordinator.invokeOrResume(false, null, extracted.runId(), agentNum,
                     content, sessionNum, extracted.operatorId(), null, "API", extracted.context());
         }
-        AgUiEventMapper mapper = new AgUiEventMapper(objectMapper, extracted.threadId(),
-                stateNode(input.getState()), runIdHint(extracted));
-        return stream
-                .concatMap(event -> Flux.fromIterable(mapper.map(event))
-                        .map(node -> new AgUiEventFrame(event.getId(), node)))
-                .concatWith(Flux.defer(() -> Flux.fromIterable(mapper.finish())
-                        .map(node -> new AgUiEventFrame(null, node))));
+        return mapRun(input, extracted, sessionNum, runIdHint(extracted), stream, extracted.resume());
     }
 
-    /**
-     * 结构化输出 Agent：同步拿到 JSON 后以单条文本消息 + RUN_FINISHED.result 下发。
-     */
+    private List<AttachmentRefParam> uploadInline(String agentNum, String workspaceNum,
+                                                  AgUiInputExtractor.Extracted extracted) {
+        List<AttachmentRefParam> out = new ArrayList<>(extracted.attachments());
+        for (AgUiInputExtractor.InlineAttachment inline : extracted.inlineAttachments()) {
+            byte[] bytes;
+            try {
+                String base64 = inline.dataBase64();
+                int comma = base64.indexOf(',');
+                if (base64.startsWith("data:") && comma > 0) {
+                    base64 = base64.substring(comma + 1);
+                }
+                bytes = Base64.getDecoder().decode(base64);
+            } catch (IllegalArgumentException ex) {
+                throw new BusinessException(BizCode.INVALID_PARAM.getCode(),
+                        "内联附件 base64 非法: " + inline.name());
+            }
+            out.add(attachmentCommandService.uploadInline(workspaceNum, agentNum,
+                    inline.name(), inline.mimeType(), bytes, extracted.operatorId()));
+        }
+        return out;
+    }
+
+    private Flux<AgUiEventFrame> resumeFromInterrupt(String agentNum, AgUiRunInput input,
+                                                     AgUiInputExtractor.Extracted extracted) {
+        List<AgUiInterruptStore.InterruptContext> contexts = new ArrayList<>();
+        for (AgUiRunInput.ResumeItem item : extracted.resumeItems()) {
+            if (item == null || StrUtil.isBlank(item.getInterruptId())) {
+                throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "resume.interruptId 不能为空");
+            }
+            AgUiInterruptStore.InterruptContext context = interruptStore.get(item.getInterruptId());
+            if (context == null) {
+                throw new BusinessException(BizCode.INVALID_PARAM.getCode(),
+                        "中断已失效或不存在: " + item.getInterruptId());
+            }
+            if (StrUtil.isNotBlank(extracted.threadId()) && StrUtil.isNotBlank(context.getThreadId())
+                    && !extracted.threadId().equals(context.getThreadId())) {
+                throw new BusinessException(BizCode.INVALID_PARAM.getCode(), "resume 必须使用同一 threadId");
+            }
+            contexts.add(context);
+            if (!context.isAnswered()) {
+                respondInterrupt(context, item);
+                interruptStore.markAnswered(context.getRequestId());
+            }
+        }
+        AgUiInterruptStore.InterruptContext context = contexts.get(0);
+        for (AgUiInterruptStore.InterruptContext item : contexts) {
+            if (!StrUtil.equals(item.getRunId(), context.getRunId())) {
+                throw new BusinessException(BizCode.INVALID_PARAM.getCode(),
+                        "一次只能恢复同一轮的中断");
+            }
+        }
+        Flux<AgentRunStreamEvent> stream = agentRunCoordinator.invokeOrResume(true,
+                context.getLastEventId(), context.getRunId(), agentNum,
+                NormalizedInvokeContent.builder().text(null).build(), context.getSessionNum(),
+                extracted.operatorId(), null, "API", extracted.context());
+        return mapRun(input, extracted, context.getSessionNum(), context.getRunId(), stream, true);
+    }
+
+    private void respondInterrupt(AgUiInterruptStore.InterruptContext context,
+                                  AgUiRunInput.ResumeItem item) {
+        boolean cancelled = "cancelled".equalsIgnoreCase(item.getStatus());
+        if (!cancelled && !"resolved".equalsIgnoreCase(item.getStatus())) {
+            throw new BusinessException(BizCode.INVALID_PARAM.getCode(),
+                    "resume.status 须为 resolved 或 cancelled");
+        }
+        UserInputRespondParam param = new UserInputRespondParam();
+        param.setRequestId(context.getRequestId());
+        param.setSessionNum(context.getSessionNum());
+        param.setRunId(context.getRunId());
+        param.setReplyId(context.getReplyId());
+        param.setAction(cancelled ? "cancel" : "submit");
+        param.setValues(cancelled ? Map.of() : asMap(item.getPayload()));
+        userInputHitlService.respond(param);
+    }
+
+    private Map<String, Object> asMap(Object payload) {
+        if (payload == null) {
+            return Map.of();
+        }
+        if (payload instanceof Map<?, ?> map) {
+            Map<String, Object> values = new java.util.LinkedHashMap<>();
+            map.forEach((k, v) -> values.put(String.valueOf(k), v));
+            return values;
+        }
+        return objectMapper.convertValue(payload, new TypeReference<Map<String, Object>>() {
+        });
+    }
+
+    private Flux<AgUiEventFrame> mapRun(AgUiRunInput input, AgUiInputExtractor.Extracted extracted,
+                                        String sessionNum, String runIdHint,
+                                        Flux<AgentRunStreamEvent> stream, boolean resumeMode) {
+        AgUiEventMapper mapper = new AgUiEventMapper(objectMapper, extracted.threadId(),
+                stateNode(input.getState()), runIdHint, input.getMessages());
+        Flux<AgUiEventFrame> body = stream
+                .takeUntil(event -> INTERRUPT_EVENT.equals(event.getEvent()))
+                .concatMap(event -> {
+                    if (INTERRUPT_EVENT.equals(event.getEvent())) {
+                        saveInterrupt(extracted, sessionNum, runIdHint, event);
+                    }
+                    return Flux.fromIterable(mapper.map(event))
+                            .map(node -> new AgUiEventFrame(event.getId(), node));
+                })
+                .concatWith(Flux.defer(() -> Flux.fromIterable(mapper.finish())
+                        .map(node -> new AgUiEventFrame(null, node))));
+        if (!resumeMode) {
+            return body;
+        }
+        return Flux.concat(
+                Flux.fromIterable(mapper.start())
+                        .map(node -> new AgUiEventFrame(null, node)),
+                body);
+    }
+
+    private void saveInterrupt(AgUiInputExtractor.Extracted extracted, String sessionNum,
+                               String runIdHint, AgentRunStreamEvent event) {
+        JsonNode data = parse(event.getData());
+        String requestId = firstNonBlank(text(data, "requestId"), text(data, "replyId"));
+        if (StrUtil.isBlank(requestId)) {
+            return;
+        }
+        String runId = firstNonBlank(text(data, "runId"), runIdHint);
+        AgUiInterruptStore.InterruptContext context = new AgUiInterruptStore.InterruptContext(
+                StrUtil.blankToDefault(extracted.threadId(), sessionNum),
+                firstNonBlank(text(data, "sessionNum"), sessionNum),
+                runId,
+                event.getId(),
+                requestId,
+                text(data, "replyId"),
+                false);
+        interruptStore.save(context);
+    }
+
     private Flux<AgUiEventFrame> structured(String agentNum, AgUiInputExtractor.Extracted extracted,
+                                            List<AttachmentRefParam> attachments,
                                             String sessionNum, JsonNode inputState) {
         return Flux.defer(() -> {
             List<ObjectNode> out = new ArrayList<>();
@@ -93,7 +240,7 @@ public class AgUiInvokeService {
             String threadId = StrUtil.blankToDefault(extracted.threadId(), sessionNum);
             try {
                 StructuredInvokeVO vo = openAgentInvokeService.invokeJson(agentNum, extracted.text(),
-                        extracted.attachments(), sessionNum, extracted.operatorId(), extracted.context());
+                        attachments, sessionNum, extracted.operatorId(), extracted.context());
                 String runId = StrUtil.blankToDefault(vo.getRunId(), fallbackRun);
                 String resolvedThread = StrUtil.blankToDefault(extracted.threadId(), vo.getSessionNum());
                 out.add(base("RUN_STARTED").put("threadId", resolvedThread).put("runId", runId));
@@ -143,6 +290,30 @@ public class AgUiInvokeService {
         String lastEventId = extracted.lastEventId();
         if (StrUtil.isNotBlank(lastEventId) && lastEventId.contains(":")) {
             return lastEventId.substring(0, lastEventId.indexOf(':'));
+        }
+        return null;
+    }
+
+    private JsonNode parse(String raw) {
+        if (StrUtil.isBlank(raw)) {
+            return objectMapper.createObjectNode();
+        }
+        try {
+            return objectMapper.readTree(raw);
+        } catch (Exception ex) {
+            return objectMapper.createObjectNode();
+        }
+    }
+
+    private static String text(JsonNode node, String field) {
+        return node == null || !node.hasNonNull(field) ? null : node.get(field).asText();
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String value : values) {
+            if (StrUtil.isNotBlank(value)) {
+                return value;
+            }
         }
         return null;
     }
