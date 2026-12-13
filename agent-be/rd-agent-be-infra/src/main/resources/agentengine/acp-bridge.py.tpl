@@ -659,6 +659,8 @@ def handle_client(conn, engine, token, state):
                             "uri": uri,
                             "mimeType": attachment.get("mimeType")})
 
+        # 本轮重读收尾阈值：BE 调整环境变量后不必等桥重启
+        apply_subagent_tail_config(read_json(ENGINE_FILE, {}))
         # 本轮时间语义：空闲判死可选（0=关闭），最大时长兜底；心跳只用于保活，不算任务活动
         idle_timeout = max(0, int(request.get("timeoutSeconds") or 0))
         max_duration = max(60, int(request.get("maxDurationSeconds") or 86400))
@@ -872,6 +874,17 @@ def start_engine_with_retry(engine, state, form_enabled):
     raise RuntimeError("引擎启动失败，已重试 %d 次: %s" % (STARTUP_MAX_ATTEMPTS, last_error))
 
 
+def apply_subagent_tail_config(config):
+    """引擎配置 → 子 Agent 收尾阈值；每轮重读，BE 改配置后桥无需重启即可生效。"""
+    global SUBAGENT_TAIL_IDLE_SECONDS, SUBAGENT_TAIL_MAX_SECONDS, SUBAGENT_TAIL_SETTLE_SECONDS
+    if config.get("subagentTailIdleSeconds") is not None:
+        SUBAGENT_TAIL_IDLE_SECONDS = max(5, int(config.get("subagentTailIdleSeconds")))
+    if config.get("subagentTailMaxSeconds") is not None:
+        SUBAGENT_TAIL_MAX_SECONDS = max(30, int(config.get("subagentTailMaxSeconds")))
+    if config.get("subagentTailSettleSeconds") is not None:
+        SUBAGENT_TAIL_SETTLE_SECONDS = max(0, int(config.get("subagentTailSettleSeconds")))
+
+
 def main():
     config = read_json(ENGINE_FILE, {})
     env = dict(os.environ)
@@ -896,13 +909,7 @@ def main():
     engine = Engine(config.get("command"), config.get("args") or [], env)
     engine.startup_timeout = max(15, int(config.get("startupTimeoutSeconds") or 60))
     engine.turn_heartbeat = max(5, int(config.get("heartbeatIntervalSeconds") or 10))
-    global SUBAGENT_TAIL_IDLE_SECONDS, SUBAGENT_TAIL_MAX_SECONDS, SUBAGENT_TAIL_SETTLE_SECONDS
-    if config.get("subagentTailIdleSeconds") is not None:
-        SUBAGENT_TAIL_IDLE_SECONDS = max(5, int(config.get("subagentTailIdleSeconds")))
-    if config.get("subagentTailMaxSeconds") is not None:
-        SUBAGENT_TAIL_MAX_SECONDS = max(30, int(config.get("subagentTailMaxSeconds")))
-    if config.get("subagentTailSettleSeconds") is not None:
-        SUBAGENT_TAIL_SETTLE_SECONDS = max(0, int(config.get("subagentTailSettleSeconds")))
+    apply_subagent_tail_config(config)
     log("子会话收尾配置 idle=%ss max=%ss settle=%ss" % (
         SUBAGENT_TAIL_IDLE_SECONDS, SUBAGENT_TAIL_MAX_SECONDS, SUBAGENT_TAIL_SETTLE_SECONDS))
     start_engine_with_retry(engine, state, form_enabled)

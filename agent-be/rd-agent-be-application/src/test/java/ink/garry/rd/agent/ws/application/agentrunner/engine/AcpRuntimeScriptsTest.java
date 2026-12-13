@@ -88,6 +88,8 @@ class AcpRuntimeScriptsTest {
         assertThat(script).contains("engine.child_seen");
         assertThat(script).contains("engine.subagent_tool_seen");
         assertThat(script).contains("global SUBAGENT_TAIL_IDLE_SECONDS");
+        assertThat(script).contains("def apply_subagent_tail_config(config):");
+        assertThat(script).contains("apply_subagent_tail_config(read_json(ENGINE_FILE, {}))");
         assertThat(script).contains("subagentTailIdleSeconds");
         assertThat(script).contains("subagentTailMaxSeconds");
         assertThat(script).contains("subagentTailSettleSeconds");
