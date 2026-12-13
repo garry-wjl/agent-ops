@@ -75,6 +75,23 @@ class AcpRuntimeScriptsTest {
     }
 
     @Test
+    @DisplayName("引擎先 SIGTERM 再强杀；SQLite 损坏自动隔离数据目录并重建会话")
+    void bridgeScript_recoversCorruptStore() throws Exception {
+        Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");
+        Assumptions.assumeTrue(Files.exists(tpl), "脚本模板不在预期路径，跳过");
+        String script = Files.readString(tpl, StandardCharsets.UTF_8);
+
+        assertThat(script).contains("ENGINE_STOP_GRACE_SECONDS");
+        assertThat(script).contains("signal.SIGTERM");
+        assertThat(script).contains("PRAGMA quick_check");
+        assertThat(script).contains("CORRUPT_DB_MARKERS");
+        assertThat(script).contains("def quarantine_if_corrupt(engine):");
+        assertThat(script).contains(".corrupt-");
+        assertThat(script).contains("def _restart_engine_once");
+        assertThat(script).contains("quarantine_if_corrupt(engine)");
+    }
+
+    @Test
     @DisplayName("出现后台子会话时桥延迟 END，等子工具完成且空闲后再收尾")
     void bridgeScript_waitsBackgroundSubagents() throws Exception {
         Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");
