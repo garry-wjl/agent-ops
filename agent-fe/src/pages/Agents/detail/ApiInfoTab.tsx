@@ -598,16 +598,18 @@ const AGUI_RESPONSE_GROUPS: FieldGroup[] = [
         description: '工具调用与结果',
       },
       {
-        name: 'SUBAGENT_STARTED / SUBAGENT_FINISHED',
+        name: 'SUBAGENT_STARTED / SUBAGENT_FINISHED / SUBAGENT_ERROR',
         type: 'subagent',
         required: false,
-        description: '子 Agent 生命周期（task/subagent 等工具或显式 subagentRunId）',
+        description:
+          '子 Agent 生命周期（task/subagent 等工具或 child-session 归属）；异步后台运行时状态见 STATE /subagents，完成前不会伪造 SUBAGENT_FINISHED',
       },
       {
         name: 'CUSTOM',
         type: 'extension',
         required: false,
-        description: '平台扩展：agentops.sandbox_status / agentops.user_input_required / agentops.hint 等',
+        description:
+          '平台扩展：agentops.sandbox_status / agentops.user_input_required / agentops.hint / agentops.subagent_detached 等',
       },
     ],
   },

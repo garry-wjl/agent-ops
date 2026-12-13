@@ -38,6 +38,13 @@ public class AgUiEventMapper {
     private final Map<String, String> toolToSubagent = new HashMap<>();
     private final Set<String> emittedToolCalls = new LinkedHashSet<>();
     private final Map<String, StringBuilder> textBuffers = new HashMap<>();
+    /** child session → subagent 归属（toolCallId 或 childSessionId） */
+    private final Map<String, String> childToSubagent = new HashMap<>();
+    /** 已发起但尚未绑定 child session 的 subagent 工具调用 */
+    private final Map<String, String> pendingSubagentTools = new java.util.LinkedHashMap<>();
+    private final Map<String, String> subagentNames = new HashMap<>();
+    private final Map<String, String> subagentSessions = new HashMap<>();
+    private final Set<String> runningSubagents = new LinkedHashSet<>();
 
     private String threadId;
     private String runId;
@@ -155,6 +162,7 @@ public class AgUiEventMapper {
         List<ObjectNode> out = new ArrayList<>();
         closeAll(out);
         ensureRunStarted(out);
+        detachRunningSubagents(out);
         finished = true;
         out.add(base("RUN_ERROR")
                 .put("message", "run ended unexpectedly")
@@ -193,7 +201,9 @@ public class AgUiEventMapper {
         JsonNode message = data.path("message");
         String messageId = messageId(data, message);
         boolean last = data.path("isLast").asBoolean(false);
-        String subagentRunId = ensureExplicitSubagent(data, out);
+        String child = childSessionId(data);
+        String subagentRunId = child != null
+                ? bindChildSubagent(child, out) : ensureExplicitSubagent(data, out);
         for (JsonNode block : message.path("content")) {
             String type = text(block, "type");
             if ("text".equals(type)) {
@@ -221,7 +231,10 @@ public class AgUiEventMapper {
         if (last) {
             closeText(out);
             closeReasoning(out);
-            finishExplicitSubagent(subagentRunId, out);
+            // 子 Agent 没有独立的完成事件，isLast 只关闭父消息，不做子 Agent 完成
+            if (child == null) {
+                finishExplicitSubagent(subagentRunId, out);
+            }
         }
     }
 
@@ -237,15 +250,20 @@ public class AgUiEventMapper {
         if (subagentRunId == null && SUBAGENT_TOOLS.contains(toolName.toLowerCase())) {
             subagentRunId = toolCallId;
             toolToSubagent.put(toolCallId, subagentRunId);
+            String name = subagentName(block, toolName);
+            pendingSubagentTools.put(toolCallId, name);
+            subagentNames.put(toolCallId, name);
+            runningSubagents.add(toolCallId);
             ObjectNode started = base("SUBAGENT_STARTED")
                     .put("subagentRunId", subagentRunId)
-                    .put("name", subagentName(block, toolName))
+                    .put("name", name)
                     .put("parentToolCallId", toolCallId);
             if (StrUtil.isNotBlank(messageId)) {
                 started.put("parentMessageId", messageId);
             }
             out.add(started);
             subagentRuns.add(subagentRunId);
+            updateSubagentState(subagentRunId, name, "running", null, out);
         }
         ObjectNode start = base("TOOL_CALL_START")
                 .put("toolCallId", toolCallId)
@@ -264,7 +282,9 @@ public class AgUiEventMapper {
     private void toolResult(JsonNode data, List<ObjectNode> out) {
         JsonNode message = data.path("message");
         String messageId = messageId(data, message);
-        String explicitSubagent = ensureExplicitSubagent(data, out);
+        String child = childSessionId(data);
+        String childSubagent = child == null ? null : bindChildSubagent(child, out);
+        String explicitSubagent = child == null ? ensureExplicitSubagent(data, out) : null;
         for (JsonNode block : message.path("content")) {
             String type = text(block, "type");
             if (!"tool_result".equals(type)) {
@@ -273,6 +293,10 @@ public class AgUiEventMapper {
             String toolCallId = text(block, "id");
             if (StrUtil.isBlank(toolCallId)) {
                 continue;
+            }
+            String subagentRunId = toolToSubagent.get(toolCallId);
+            if (subagentRunId == null) {
+                subagentRunId = childSubagent != null ? childSubagent : explicitSubagent;
             }
             ObjectNode result = base("TOOL_CALL_RESULT")
                     .put("toolCallId", toolCallId)
@@ -283,20 +307,154 @@ public class AgUiEventMapper {
             JsonNode content = block.has("output") ? block.get("output")
                     : block.has("content") ? block.get("content") : block;
             result.set("content", content);
-            String subagentRunId = toolToSubagent.get(toolCallId);
-            out.add(tag(result, subagentRunId == null ? explicitSubagent : subagentRunId));
-            if (subagentRunId != null) {
-                ObjectNode subagentFinished = base("SUBAGENT_FINISHED")
-                        .put("subagentRunId", subagentRunId);
-                subagentFinished.set("result", content);
-                out.add(subagentFinished);
-                toolToSubagent.remove(toolCallId);
-                subagentRuns.remove(subagentRunId);
+            out.add(tag(result, subagentRunId));
+            if (toolToSubagent.containsKey(toolCallId)) {
+                handleSubagentToolResult(toolCallId, content, out);
             }
         }
-        if (data.path("isLast").asBoolean(false)) {
+        if (data.path("isLast").asBoolean(false) && explicitSubagent != null) {
             finishExplicitSubagent(explicitSubagent, out);
         }
+    }
+
+    /**
+     * 子 Agent 工具返回：带 sessionID 视为后台运行（不伪造完成）；否则视为同步完成。
+     */
+    private void handleSubagentToolResult(String toolCallId, JsonNode content, List<ObjectNode> out) {
+        String outputText = resultText(content);
+        String sessionId = extractSessionId(outputText);
+        if (sessionId != null) {
+            childToSubagent.put(sessionId, toolCallId);
+            pendingSubagentTools.remove(toolCallId);
+            subagentSessions.put(toolCallId, sessionId);
+            updateSubagentState(toolCallId, subagentNames.get(toolCallId), "running", sessionId, out);
+            return;
+        }
+        ObjectNode finished = base("SUBAGENT_FINISHED").put("subagentRunId", toolCallId);
+        finished.set("result", content);
+        out.add(finished);
+        updateSubagentState(toolCallId, subagentNames.get(toolCallId), "completed",
+                subagentSessions.get(toolCallId), out);
+        runningSubagents.remove(toolCallId);
+        toolToSubagent.remove(toolCallId);
+    }
+
+    /**
+     * 绑定 child session 到 subagent：优先复用已发起的 subagent 工具调用，否则按 child 独立归属。
+     */
+    private String bindChildSubagent(String childSession, List<ObjectNode> out) {
+        String existing = childToSubagent.get(childSession);
+        if (existing != null) {
+            return existing;
+        }
+        String toolCallId = pendingSubagentTools.isEmpty()
+                ? null : pendingSubagentTools.keySet().iterator().next();
+        if (toolCallId != null) {
+            childToSubagent.put(childSession, toolCallId);
+            pendingSubagentTools.remove(toolCallId);
+            subagentSessions.put(toolCallId, childSession);
+            updateSubagentState(toolCallId, subagentNames.get(toolCallId), "running", childSession, out);
+            return toolCallId;
+        }
+        childToSubagent.put(childSession, childSession);
+        subagentNames.put(childSession, "subagent");
+        runningSubagents.add(childSession);
+        out.add(base("SUBAGENT_STARTED")
+                .put("subagentRunId", childSession)
+                .put("name", "subagent"));
+        updateSubagentState(childSession, "subagent", "running", childSession, out);
+        return childSession;
+    }
+
+    private String childSessionId(JsonNode data) {
+        String fromMessage = text(data.path("message").path("metadata"), META_SUBAGENT_SESSION);
+        if (StrUtil.isNotBlank(fromMessage)) {
+            return fromMessage;
+        }
+        return text(data.path("metadata"), META_SUBAGENT_SESSION);
+    }
+
+    private static final String META_SUBAGENT_SESSION = "agentops.subagent.sessionId";
+
+    private String resultText(JsonNode content) {
+        StringBuilder sb = new StringBuilder();
+        collectText(content, sb);
+        return sb.toString();
+    }
+
+    private void collectText(JsonNode node, StringBuilder sb) {
+        if (node == null || node.isNull()) {
+            return;
+        }
+        if (node.isTextual()) {
+            sb.append(node.asText());
+            return;
+        }
+        if (node.isArray()) {
+            for (JsonNode item : node) {
+                collectText(item, sb);
+            }
+            return;
+        }
+        if (node.isObject()) {
+            if (node.hasNonNull("text")) {
+                sb.append(node.get("text").asText());
+            } else if (node.has("content")) {
+                collectText(node.get("content"), sb);
+            }
+        }
+    }
+
+    private String extractSessionId(String text) {
+        if (StrUtil.isBlank(text)) {
+            return null;
+        }
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("(?i)sessionID\\s*[:=]\\s*([A-Za-z0-9_-]+)").matcher(text);
+        return matcher.find() ? matcher.group(1) : null;
+    }
+
+    /** 更新 /subagents 状态并以 STATE_DELTA 下发。 */
+    private void updateSubagentState(String id, String name, String status, String sessionId,
+                                     List<ObjectNode> out) {
+        ObjectNode subs = stateDoc.has("subagents") && stateDoc.get("subagents").isObject()
+                ? (ObjectNode) stateDoc.get("subagents") : stateDoc.putObject("subagents");
+        boolean existed = subs.has(id);
+        ObjectNode entry = mapper.createObjectNode().put("id", id).put("status", status);
+        String effectiveName = name;
+        String effectiveSession = sessionId;
+        if (existed) {
+            ObjectNode previous = (ObjectNode) subs.get(id);
+            if (effectiveName == null && previous.hasNonNull("name")) {
+                effectiveName = previous.get("name").asText();
+            }
+            if (effectiveSession == null && previous.hasNonNull("sessionId")) {
+                effectiveSession = previous.get("sessionId").asText();
+            }
+        }
+        if (effectiveName != null) {
+            entry.put("name", effectiveName);
+        }
+        if (effectiveSession != null) {
+            entry.put("sessionId", effectiveSession);
+        }
+        entry.put("updatedAt", System.currentTimeMillis());
+        emitStateDelta("/subagents/" + id, entry, existed, out);
+        subs.set(id, entry);
+    }
+
+    /** 本轮结束：仍在运行的子 Agent 标记 detached（不伪造 SUBAGENT_FINISHED）。 */
+    private void detachRunningSubagents(List<ObjectNode> out) {
+        for (String id : new ArrayList<>(runningSubagents)) {
+            String sessionId = subagentSessions.get(id);
+            updateSubagentState(id, subagentNames.get(id), "detached", sessionId, out);
+            ObjectNode value = mapper.createObjectNode().put("subagentRunId", id);
+            if (sessionId != null) {
+                value.put("sessionId", sessionId);
+            }
+            out.add(custom("agentops.subagent_detached", value));
+        }
+        runningSubagents.clear();
     }
 
     private void summary(JsonNode data, List<ObjectNode> out) {
@@ -381,6 +539,7 @@ public class AgUiEventMapper {
     private void finish(JsonNode data, List<ObjectNode> out) {
         closeAll(out);
         ensureRunStarted(out);
+        detachRunningSubagents(out);
         String status = text(data, "status");
         if ("FAILED".equals(status)) {
             String message = StrUtil.blankToDefault(text(data, "message"), "run failed");

@@ -64,6 +64,17 @@ class AcpRuntimeScriptsTest {
     }
 
     @Test
+    @DisplayName("桥透传子 Agent 的 _meta（child-session）供上层归属")
+    void bridgeScript_passesChildSessionMeta() throws Exception {
+        Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");
+        Assumptions.assumeTrue(Files.exists(tpl), "脚本模板不在预期路径，跳过");
+        String script = Files.readString(tpl, StandardCharsets.UTF_8);
+
+        assertThat(script).contains("update.get(\"_meta\")");
+        assertThat(script).contains("payload[\"_meta\"]");
+    }
+
+    @Test
     @DisplayName("引擎冷启动先于握手退出时，桥回收进程组并重试，只在存活时写就绪")
     void bridgeScript_retriesEngineStartup() throws Exception {
         Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");

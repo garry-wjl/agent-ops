@@ -260,7 +260,13 @@ class Engine:
         if kind in ("agent_message_chunk", "agent_thought_chunk"):
             text = content.get("text") or "" if content.get("type") == "text" else ""
             prefix = "M" if kind == "agent_message_chunk" else "T"
-            self.write_client("FRAME\t%s\t%s" % (prefix, json.dumps({"text": text}, ensure_ascii=False)))
+            payload = {"text": text}
+            # 子 Agent 事件带 _meta.opencode/child-session；原样透传，供上层归属
+            if update.get("messageId"):
+                payload["messageId"] = update.get("messageId")
+            if update.get("_meta"):
+                payload["_meta"] = update.get("_meta")
+            self.write_client("FRAME\t%s\t%s" % (prefix, json.dumps(payload, ensure_ascii=False)))
         elif kind in ("tool_call", "tool_call_update"):
             self.write_client("FRAME\tC\t" + json.dumps(update, ensure_ascii=False))
         elif kind in ("plan", "plan_update", "plan_removed"):

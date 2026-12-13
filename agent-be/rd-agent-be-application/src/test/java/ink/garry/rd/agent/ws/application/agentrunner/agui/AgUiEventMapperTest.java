@@ -92,17 +92,52 @@ class AgUiEventMapperTest {
                 + "{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"task\","
                 + "\"input\":{\"subagent_type\":\"explore\"}}]}}";
         List<ObjectNode> started = m.map(ev("", call));
-        assertEquals(List.of("SUBAGENT_STARTED", "TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"),
-                types(started));
+        assertEquals(List.of("SUBAGENT_STARTED", "STATE_DELTA", "TOOL_CALL_START",
+                "TOOL_CALL_ARGS", "TOOL_CALL_END"), types(started));
         assertEquals("c1", started.get(0).get("subagentRunId").asText());
         assertEquals("explore", started.get(0).get("name").asText());
-        assertEquals("c1", started.get(1).get("subagentRunId").asText());
+        assertEquals("c1", started.get(3).get("subagentRunId").asText());
 
         String result = "{\"type\":\"TOOL_RESULT\",\"message\":{\"id\":\"m2\",\"content\":["
                 + "{\"type\":\"tool_result\",\"id\":\"c1\",\"output\":[{\"type\":\"text\",\"text\":\"done\"}]}]}}";
         List<ObjectNode> finished = m.map(ev("", result));
-        assertEquals(List.of("TOOL_CALL_RESULT", "SUBAGENT_FINISHED"), types(finished));
+        assertEquals(List.of("TOOL_CALL_RESULT", "SUBAGENT_FINISHED", "STATE_DELTA"), types(finished));
         assertEquals("c1", finished.get(1).get("subagentRunId").asText());
+    }
+
+    @Test
+    void bindsChildSessionAndDetachesAtRunEnd() {
+        AgUiEventMapper m = new AgUiEventMapper(mapper, null, null);
+        m.map(ev("run_started", "{\"runId\":\"R1\",\"sessionNum\":\"S1\"}"));
+        String call = "{\"type\":\"REASONING\",\"message\":{\"id\":\"m1\",\"content\":["
+                + "{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"subagent\","
+                + "\"input\":{\"agent\":\"general\",\"description\":\"demo\"}}]}}";
+        m.map(ev("", call));
+
+        String background = "{\"type\":\"TOOL_RESULT\",\"message\":{\"id\":\"m2\",\"content\":["
+                + "{\"type\":\"tool_result\",\"id\":\"c1\",\"output\":[{\"type\":\"text\","
+                + "\"text\":\"The subagent is working in the background (sessionID: ses_child1)\"}]}]}}";
+        List<ObjectNode> bound = m.map(ev("", background));
+        assertEquals(List.of("TOOL_CALL_RESULT", "STATE_DELTA"), types(bound));
+        assertEquals("ses_child1",
+                bound.get(1).path("delta").get(0).path("value").path("sessionId").asText());
+
+        String childText = "{\"type\":\"REASONING\",\"message\":{\"id\":\"child-msg\","
+                + "\"metadata\":{\"agentops.subagent.sessionId\":\"ses_child1\"},"
+                + "\"content\":[{\"type\":\"text\",\"text\":\"SUBAGENT_RAW_OK\"}]},\"isLast\":true}";
+        List<ObjectNode> child = m.map(ev("", childText));
+        assertTrue(child.stream().noneMatch(e -> "SUBAGENT_STARTED".equals(e.get("type").asText())),
+                "已绑定的 child session 不应重复发 SUBAGENT_STARTED");
+        ObjectNode childContent = child.stream()
+                .filter(e -> "TEXT_MESSAGE_CONTENT".equals(e.get("type").asText()))
+                .findFirst().orElseThrow();
+        assertEquals("c1", childContent.get("subagentRunId").asText());
+        assertEquals("SUBAGENT_RAW_OK", childContent.get("delta").asText());
+
+        List<ObjectNode> end = m.map(ev("run_finished", "{\"status\":\"DONE\"}"));
+        assertTrue(end.stream().anyMatch(e -> "CUSTOM".equals(e.get("type").asText())
+                && "agentops.subagent_detached".equals(e.get("name").asText())));
+        assertTrue(end.stream().noneMatch(e -> "SUBAGENT_FINISHED".equals(e.get("type").asText())));
     }
 
     @Test
