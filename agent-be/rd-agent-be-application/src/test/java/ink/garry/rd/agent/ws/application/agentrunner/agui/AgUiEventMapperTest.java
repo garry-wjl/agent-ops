@@ -216,6 +216,27 @@ class AgUiEventMapperTest {
         assertEquals("v", events.get(1).path("snapshot").path("k").asText());
     }
 
+    @Test
+    void keepStreamOnInterruptForDebugConsole() {
+        AgUiEventMapper m = new AgUiEventMapper(mapper, "SES1", null, null, null, true);
+        m.map(ev("run_started", "{\"runId\":\"R1\",\"sessionNum\":\"SES1\"}"));
+
+        List<ObjectNode> halted = m.map(ev("user_input.required",
+                "{\"requestId\":\"req1\",\"replyId\":\"rep1\",\"runId\":\"R1\","
+                        + "\"sessionNum\":\"SES1\",\"form\":{\"title\":\"填写\"}}"));
+        assertEquals(List.of("CUSTOM", "STATE_SNAPSHOT", "MESSAGES_SNAPSHOT"), types(halted));
+        assertEquals("agentops.user_input_required", halted.get(0).get("name").asText());
+        assertTrue(m.isInterrupted());
+
+        List<ObjectNode> accepted = m.map(ev("user_input.accepted", "{\"requestId\":\"req1\"}"));
+        assertEquals(List.of("CUSTOM"), types(accepted));
+        assertEquals("agentops.user_input_accepted", accepted.get(0).get("name").asText());
+
+        List<ObjectNode> done = m.map(ev("run_finished", "{\"runId\":\"R1\",\"status\":\"DONE\"}"));
+        assertEquals(List.of("STATE_DELTA", "RUN_FINISHED"), types(done));
+        assertEquals("success", done.get(1).path("outcome").path("type").asText());
+    }
+
     private static String reasoning(String messageId, String text, boolean last) {
         return "{\"type\":\"REASONING\",\"message\":{\"id\":\"" + messageId + "\",\"content\":["
                 + "{\"type\":\"text\",\"text\":\"" + text + "\"}]},\"isLast\":" + last + "}";

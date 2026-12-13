@@ -1,6 +1,7 @@
 package ink.garry.rd.agent.ws.application.agentrunner.agui;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import ink.garry.rd.agent.ws.application.agent.AgentQueryService;
 import ink.garry.rd.agent.ws.application.agent.OpenAgentInvokeService;
 import ink.garry.rd.agent.ws.application.agentrunner.InvokeContentNormalizer;
@@ -22,6 +23,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -137,6 +139,53 @@ class AgUiInvokeServiceTest {
 
         assertThrows(RuntimeException.class, () -> service.events("AGT1", "WS1", input));
         verify(hitlService, never()).respond(any());
+    }
+
+    @Test
+    void consoleEventsUsesJwtOperatorAndKeepsStreamOverHitl() {
+        AgentDTO agent = AgentDTO.builder()
+                .configSnapshot(AgentDTO.ConfigSnapshot.builder()
+                        .enableStructuredOutput(false)
+                        .build())
+                .build();
+        when(agentQueryService.loadAgentForDebug(eq("AGT1"), eq("DRAFT"))).thenReturn(agent);
+        when(normalizer.normalize(eq("hi"), any()))
+                .thenReturn(NormalizedInvokeContent.builder().text("hi").build());
+        when(coordinator.invokeOrResume(anyBoolean(), any(), any(), eq("AGT1"), any(), any(),
+                anyString(), any(), anyString(), any())).thenReturn(Flux.just(
+                ev(null, "run_started", "{\"runId\":\"R1\",\"sessionNum\":\"SES1\"}"),
+                ev(null, "user_input.required",
+                        "{\"requestId\":\"req1\",\"replyId\":\"rep1\",\"runId\":\"R1\","
+                                + "\"sessionNum\":\"SES1\",\"form\":{\"title\":\"填写\"}}"),
+                ev(null, "user_input.accepted", "{\"requestId\":\"req1\"}"),
+                ev(null, "run_finished", "{\"runId\":\"R1\",\"status\":\"DONE\"}")));
+
+        AgUiRunInput input = new AgUiRunInput();
+        input.setThreadId("SES1");
+        input.setMessages(List.of(message("m1", "user", "hi")));
+        input.getForwardedProps().put("operatorId", "spoofed");
+
+        List<AgUiEventFrame> frames = service.consoleEvents("AGT1", "U1", "DRAFT", input)
+                .collectList().block();
+
+        ArgumentCaptor<String> operator = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> version = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> origin = ArgumentCaptor.forClass(String.class);
+        verify(coordinator).invokeOrResume(eq(false), any(), any(), eq("AGT1"), any(),
+                eq("SES1"), operator.capture(), version.capture(), origin.capture(), any());
+        assertEquals("U1", operator.getValue());
+        assertEquals("DRAFT", version.getValue());
+        assertEquals("DEBUG_CONSOLE", origin.getValue());
+        // 调试台会话直达，不落 agui:thread 映射
+        verify(threadService, never()).resolveSession(anyString(), any(), any(), any(), anyBoolean());
+
+        List<String> types = frames.stream().map(f -> f.event().get("type").asText()).toList();
+        assertEquals("RUN_STARTED", types.get(0));
+        assertEquals(1, types.stream().filter("RUN_FINISHED"::equals).count());
+        ObjectNode last = frames.get(frames.size() - 1).event();
+        assertEquals("RUN_FINISHED", last.get("type").asText());
+        assertEquals("success", last.path("outcome").path("type").asText());
+        assertTrue(types.contains("CUSTOM"));
     }
 
     private static AgUiRunInput.Message message(String id, String role, String content) {

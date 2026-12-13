@@ -22,6 +22,7 @@ import ink.garry.rd.agent.ws.client.agentrunner.UserInputRespondParam;
 import ink.garry.rd.agent.ws.client.attachment.AttachmentRefParam;
 import ink.garry.rd.agent.ws.client.common.BizCode;
 import ink.garry.rd.agent.ws.facade.exception.BusinessException;
+import ink.garry.rd.agent.ws.infra.common.util.WorkspaceContextHolder;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -65,43 +66,86 @@ public class AgUiInvokeService {
      * @return AG-UI 事件流
      */
     public Flux<AgUiEventFrame> events(String agentNum, String workspaceNum, AgUiRunInput input) {
+        return run(agentNum, workspaceNum, null, null, "API", false, false, input);
+    }
+
+    /**
+     * 调试台调用：JWT 内部鉴权，操作人取登录用户，会话直达（不建 thread 映射），
+     * HITL 中断保持同一 SSE 连接，表单回传走既有 {@code /debug-console/user-input/respond}。
+     *
+     * @param agentNum      被调试 Agent
+     * @param operatorId    当前登录用户
+     * @param targetVersion 调试目标版本（在线 / DRAFT / 历史版本），可空
+     * @param input         AG-UI RunAgentInput
+     * @return AG-UI 事件流
+     */
+    public Flux<AgUiEventFrame> consoleEvents(String agentNum, String operatorId,
+                                              String targetVersion, AgUiRunInput input) {
+        return run(agentNum, null, operatorId, targetVersion, "DEBUG_CONSOLE", true, true, input);
+    }
+
+    private Flux<AgUiEventFrame> run(String agentNum, String workspaceNum, String operatorOverride,
+                                     String targetVersion, String origin,
+                                     boolean keepStreamOnInterrupt, boolean directSession,
+                                     AgUiRunInput input) {
         AgUiInputExtractor.Extracted extracted = AgUiInputExtractor.extract(input, objectMapper);
+        if (StrUtil.isNotBlank(operatorOverride)) {
+            extracted = withOperator(extracted, operatorOverride);
+        }
         List<AttachmentRefParam> attachments = uploadInline(agentNum, workspaceNum, extracted);
 
         if (!extracted.resumeItems().isEmpty()) {
-            return resumeFromInterrupt(agentNum, input, extracted);
+            return resumeFromInterrupt(agentNum, input, extracted, keepStreamOnInterrupt);
         }
 
-        AgentDTO agent = agentQueryService.loadAgentForDebug(agentNum, null);
+        AgentDTO agent = agentQueryService.loadAgentForDebug(agentNum, targetVersion);
         if (StructuredReply.enabled(agent)) {
             if (extracted.resume()) {
                 throw new BusinessException(BizCode.INVALID_PARAM.getCode(),
                         "结构化输出接口不支持续传");
             }
-            String sessionNum = threadService.resolveSession(agentNum, extracted.threadId(),
-                    extracted.operatorId(), extracted.context(), true);
+            String sessionNum = directSession
+                    ? StrUtil.trimToNull(extracted.threadId())
+                    : threadService.resolveSession(agentNum, extracted.threadId(),
+                            extracted.operatorId(), extracted.context(), true);
             return structured(agentNum, extracted, attachments, sessionNum, stateNode(input.getState()));
         }
 
-        String sessionNum = threadService.resolveSession(agentNum, extracted.threadId(),
-                extracted.operatorId(), extracted.context(), !extracted.resume());
+        String sessionNum = directSession
+                ? StrUtil.trimToNull(extracted.threadId())
+                : threadService.resolveSession(agentNum, extracted.threadId(),
+                        extracted.operatorId(), extracted.context(), !extracted.resume());
         Flux<AgentRunStreamEvent> stream;
         if (extracted.resume()) {
             stream = agentRunCoordinator.invokeOrResume(true, extracted.lastEventId(), extracted.runId(),
                     agentNum, NormalizedInvokeContent.builder().text(null).build(), sessionNum,
-                    extracted.operatorId(), null, "API", extracted.context());
+                    extracted.operatorId(), targetVersion, origin, extracted.context());
         } else {
             NormalizedInvokeContent content = invokeContentNormalizer.normalize(
                     extracted.text(), attachments);
             stream = agentRunCoordinator.invokeOrResume(false, null, extracted.runId(), agentNum,
-                    content, sessionNum, extracted.operatorId(), null, "API", extracted.context());
+                    content, sessionNum, extracted.operatorId(), targetVersion, origin, extracted.context());
         }
-        return mapRun(input, extracted, sessionNum, runIdHint(extracted), stream, extracted.resume());
+        return mapRun(input, extracted, sessionNum, runIdHint(extracted), stream, extracted.resume(),
+                keepStreamOnInterrupt);
+    }
+
+    private static AgUiInputExtractor.Extracted withOperator(AgUiInputExtractor.Extracted extracted,
+                                                             String operatorId) {
+        return new AgUiInputExtractor.Extracted(extracted.threadId(), extracted.runId(),
+                extracted.text(), extracted.attachments(), extracted.inlineAttachments(),
+                extracted.context(), extracted.resumeItems(), extracted.resume(),
+                extracted.lastEventId(), operatorId);
     }
 
     private List<AttachmentRefParam> uploadInline(String agentNum, String workspaceNum,
                                                   AgUiInputExtractor.Extracted extracted) {
         List<AttachmentRefParam> out = new ArrayList<>(extracted.attachments());
+        if (out.isEmpty() && extracted.inlineAttachments().isEmpty()) {
+            return out;
+        }
+        String ws = StrUtil.blankToDefault(workspaceNum,
+                WorkspaceContextHolder.currentWorkspaceNum());
         for (AgUiInputExtractor.InlineAttachment inline : extracted.inlineAttachments()) {
             byte[] bytes;
             try {
@@ -115,14 +159,15 @@ public class AgUiInvokeService {
                 throw new BusinessException(BizCode.INVALID_PARAM.getCode(),
                         "内联附件 base64 非法: " + inline.name());
             }
-            out.add(attachmentCommandService.uploadInline(workspaceNum, agentNum,
+            out.add(attachmentCommandService.uploadInline(ws, agentNum,
                     inline.name(), inline.mimeType(), bytes, extracted.operatorId()));
         }
         return out;
     }
 
     private Flux<AgUiEventFrame> resumeFromInterrupt(String agentNum, AgUiRunInput input,
-                                                     AgUiInputExtractor.Extracted extracted) {
+                                                     AgUiInputExtractor.Extracted extracted,
+                                                     boolean keepStreamOnInterrupt) {
         List<AgUiInterruptStore.InterruptContext> contexts = new ArrayList<>();
         for (AgUiRunInput.ResumeItem item : extracted.resumeItems()) {
             if (item == null || StrUtil.isBlank(item.getInterruptId())) {
@@ -154,7 +199,8 @@ public class AgUiInvokeService {
                 context.getLastEventId(), context.getRunId(), agentNum,
                 NormalizedInvokeContent.builder().text(null).build(), context.getSessionNum(),
                 extracted.operatorId(), null, "API", extracted.context());
-        return mapRun(input, extracted, context.getSessionNum(), context.getRunId(), stream, true);
+        return mapRun(input, extracted, context.getSessionNum(), context.getRunId(), stream, true,
+                keepStreamOnInterrupt);
     }
 
     private void respondInterrupt(AgUiInterruptStore.InterruptContext context,
@@ -189,11 +235,12 @@ public class AgUiInvokeService {
 
     private Flux<AgUiEventFrame> mapRun(AgUiRunInput input, AgUiInputExtractor.Extracted extracted,
                                         String sessionNum, String runIdHint,
-                                        Flux<AgentRunStreamEvent> stream, boolean resumeMode) {
+                                        Flux<AgentRunStreamEvent> stream, boolean resumeMode,
+                                        boolean keepStreamOnInterrupt) {
         AgUiEventMapper mapper = new AgUiEventMapper(objectMapper, extracted.threadId(),
-                stateNode(input.getState()), runIdHint, input.getMessages());
+                stateNode(input.getState()), runIdHint, input.getMessages(), keepStreamOnInterrupt);
         Flux<AgUiEventFrame> body = stream
-                .takeUntil(event -> INTERRUPT_EVENT.equals(event.getEvent()))
+                .takeUntil(event -> !keepStreamOnInterrupt && INTERRUPT_EVENT.equals(event.getEvent()))
                 .concatMap(event -> {
                     if (INTERRUPT_EVENT.equals(event.getEvent())) {
                         saveInterrupt(extracted, sessionNum, runIdHint, event);

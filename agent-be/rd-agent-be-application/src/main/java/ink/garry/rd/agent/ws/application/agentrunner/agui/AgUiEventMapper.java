@@ -32,6 +32,11 @@ public class AgUiEventMapper {
     private final JsonNode inputState;
     private final String runIdHint;
     private final List<ObjectNode> snapshotMessages;
+    /**
+     * 调试台模式：HITL 中断只发 CUSTOM 事件，保持同一 SSE 连接等待表单回传后续跑，
+     * 不按 AG-UI 规范以 RUN_FINISHED(outcome=interrupt) 收口。
+     */
+    private final boolean keepStreamOnInterrupt;
 
     private final ObjectNode stateDoc;
     private final Set<String> subagentRuns = new LinkedHashSet<>();
@@ -76,11 +81,21 @@ public class AgUiEventMapper {
      */
     public AgUiEventMapper(ObjectMapper mapper, String clientThreadId, JsonNode inputState,
                            String runIdHint, List<AgUiRunInput.Message> inputMessages) {
+        this(mapper, clientThreadId, inputState, runIdHint, inputMessages, false);
+    }
+
+    /**
+     * @param keepStreamOnInterrupt true：HITL 中断保持连接（调试台内部调用）
+     */
+    public AgUiEventMapper(ObjectMapper mapper, String clientThreadId, JsonNode inputState,
+                           String runIdHint, List<AgUiRunInput.Message> inputMessages,
+                           boolean keepStreamOnInterrupt) {
         this.mapper = mapper;
         this.clientThreadId = clientThreadId;
         this.inputState = inputState;
         this.runIdHint = runIdHint;
         this.snapshotMessages = toMessageNodes(inputMessages);
+        this.keepStreamOnInterrupt = keepStreamOnInterrupt;
         this.stateDoc = inputState != null && inputState.isObject()
                 ? inputState.deepCopy() : mapper.createObjectNode();
     }
@@ -525,6 +540,11 @@ public class AgUiEventMapper {
         agentops.put("runId", StrUtil.blankToDefault(text(data, "runId"), runId));
         agentops.set("form", form);
 
+        interrupted = true;
+        if (keepStreamOnInterrupt) {
+            // 调试台：表单回传走既有 user-input/respond，同一 SSE 连接继续推送续跑帧
+            return;
+        }
         ObjectNode finishedEvent = base("RUN_FINISHED")
                 .put("threadId", StrUtil.blankToDefault(threadId, ""))
                 .put("runId", StrUtil.blankToDefault(runId, ""));
@@ -532,7 +552,6 @@ public class AgUiEventMapper {
         outcome.put("type", "interrupt");
         outcome.putArray("interrupts").add(interrupt);
         out.add(finishedEvent);
-        interrupted = true;
         finished = true;
     }
 
