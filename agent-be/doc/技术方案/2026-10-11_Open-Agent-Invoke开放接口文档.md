@@ -262,3 +262,29 @@ data: {"runId":"RUNxxx","status":"DONE"}
 | 心跳 | `.../adapter/common/SseKeepAlive.java` |
 | 产品文档 Tab | `agent-fe/src/pages/Agents/detail/ApiInfoTab.tsx` |
 | 集成测试 | `AgentRunResumeIntegrationTest` |
+
+---
+
+## 9. AG-UI 协议端点
+
+> 完整契约（请求/事件/HITL/多模态/示例）见
+> [`2026-12-13_AGUI开放接口.md`](./2026-12-13_AGUI开放接口.md)。
+
+- **端点**：`POST /api/v1/open/agents/command/agui/invoke`（SSE）
+- **鉴权**：与本文件一致（`Authorization: Bearer <开放秘钥>`）；目标 Agent 由秘钥归属决定，**无需传 `agentNum`**
+- **请求**：AG-UI `RunAgentInput`（`threadId` / `runId` / `messages` / `tools` / `context` / `state` / `resume` / `forwardedProps`）
+- **响应**：AG-UI 标准事件（`RUN_*`、`TEXT_MESSAGE_*`、`REASONING_*`、`TOOL_CALL_*`、
+  `STATE_SNAPSHOT/STATE_DELTA`、`MESSAGES_SNAPSHOT`、`SUBAGENT_*`、`CUSTOM`）
+
+能力对应：
+
+| 能力 | AG-UI 入口 |
+|---|---|
+| 会话复用 | `threadId` ↔ 平台会话（Redis 映射 7 天） |
+| 断线续传 | SSE `id` + `forwardedProps.lastEventId` |
+| HITL | `RUN_FINISHED { outcome:{type:"interrupt"} }` + `resume[]` |
+| 多模态 | `forwardedProps.attachments` / `forwardedProps.multimodal`（base64，服务端上传 OSS） |
+| 取消 | 仍走 `POST /command/cancel` |
+| 结构化输出 | 单条 JSON 文本 + `RUN_FINISHED.result` |
+
+代码索引：`OpenAgUiController` / `AgUiInvokeService` / `AgUiEventMapper` / `AgUiInputExtractor`。
