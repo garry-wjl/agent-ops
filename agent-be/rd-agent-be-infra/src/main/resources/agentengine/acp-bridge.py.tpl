@@ -17,6 +17,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -46,6 +47,12 @@ SUBAGENT_TAIL_MAX_SECONDS = 600
 SUBAGENT_TOOL_NAMES = ("subagent", "task", "delegate", "spawn_agent")
 # prompt 返回后短暂观察窗：子会话事件可能晚于 spawn 工具结果
 SUBAGENT_TAIL_SETTLE_SECONDS = 3
+# 引擎停止宽限：先 SIGTERM 让 SQLite 刷盘/回滚，超时才 SIGKILL（强杀可能把库写坏）
+ENGINE_STOP_GRACE_SECONDS = 8
+# 引擎 XDG 数据目录下的 SQLite 存储子目录；损坏时整体隔离，下次重试重建会话
+ENGINE_STORE_SUBDIR = "opencode"
+SQLITE_HEADER = b"SQLite format 3\x00"
+CORRUPT_DB_MARKERS = ("malformed", "not a database", "disk image")
 # 冷启动期间引擎可能先于 ACP 握手退出（慢盘/冷缓存，例如 opencode 的 serve 就绪超时），
 # 有限重试并用独立进程组回收残留 serve，避免把"假就绪"交给上层。
 STARTUP_MAX_ATTEMPTS = 3
@@ -127,9 +134,21 @@ class Engine:
         """重启引擎进程并重建会话，用于回收异常结束的轮次。
 
         引擎侧若残留 active prompt，后续 session/prompt 会被直接拒绝，只能重启进程清掉。
+        SQLite 存储损坏时隔离数据目录后重试一次，避免会话永久不可用。
 
         @return 引擎会话是否为新建
         """
+        try:
+            return self._restart_once(form_enabled)
+        except Exception:
+            self.stop()
+            if quarantine_if_corrupt(self):
+                log("引擎数据目录损坏，已隔离，重建会话后重试")
+                clear_session()
+                return self._restart_once(form_enabled)
+            raise
+
+    def _restart_once(self, form_enabled):
         self.stop()
         self.start()
         initialize(self, form_enabled)
@@ -139,24 +158,44 @@ class Engine:
         self.pending_owner = None
         return session_new
 
-    def stop(self):
+    def stop(self, force=False):
         # 先作废当前代号：主动重启时旧读线程不得再把退出信号写给正在进行的 turn
         self.generation += 1
         process = self.process
+        self.process = None
         if process is None or process.poll() is not None:
             return
-        # 子进程自成一个进程组：连引擎拉起的 serve 一起回收，重试时不留孤儿占端口
         try:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-        except Exception:
-            try:
-                process.kill()
-            except Exception:
-                pass
-        try:
-            process.wait(timeout=5)
+            if process.stdin:
+                process.stdin.close()
         except Exception:
             pass
+        if not force:
+            # 先 SIGTERM：给引擎回滚/刷盘机会，避免强杀导致持久化 SQLite 损坏
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    process.terminate()
+                except Exception:
+                    pass
+            try:
+                process.wait(timeout=ENGINE_STOP_GRACE_SECONDS)
+            except Exception:
+                pass
+        if process.poll() is None:
+            # 超时未退再强杀；子进程自成一个进程组，连 serve 一起回收
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+            try:
+                process.wait(timeout=5)
+            except Exception:
+                pass
 
     # ---------- 协议 ----------
 
@@ -386,6 +425,83 @@ def clear_session():
             pass
 
 
+def _engine_store_dir(engine):
+    """引擎 XDG 数据目录下的 OpenCode 存储目录；未配置/不存在返回空串。"""
+    data_home = (engine.env.get("XDG_DATA_HOME") or "").strip()
+    if not data_home:
+        return ""
+    return os.path.join(data_home, ENGINE_STORE_SUBDIR)
+
+
+def _sqlite_files(root):
+    """按 SQLite 文件头识别存储目录下的数据库（不依赖扩展名），跳过 WAL/SHM。"""
+    hits = []
+    for base, _, files in os.walk(root):
+        for name in files:
+            if name.endswith(("-wal", "-shm")):
+                continue
+            path = os.path.join(base, name)
+            try:
+                if os.path.getsize(path) < len(SQLITE_HEADER):
+                    continue
+                with open(path, "rb") as handle:
+                    if handle.read(len(SQLITE_HEADER)) != SQLITE_HEADER:
+                        continue
+            except OSError:
+                continue
+            hits.append(path)
+    return hits
+
+
+def _sqlite_corrupt(path):
+    """只读 quick_check；仅把明确的库损坏判为损坏（locked 等瞬时错误不隔离）。"""
+    try:
+        connection = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+        try:
+            row = connection.execute("PRAGMA quick_check").fetchone()
+        finally:
+            connection.close()
+        return not row or str(row[0]).lower() != "ok"
+    except sqlite3.DatabaseError as exc:
+        message = str(exc).lower()
+        return any(marker in message for marker in CORRUPT_DB_MARKERS)
+    except Exception:
+        return False
+
+
+def quarantine_if_corrupt(engine):
+    """引擎数据目录损坏时整体隔离（保留现场），让调用方重建会话。
+
+    @return 是否执行了隔离
+    """
+    store = _engine_store_dir(engine)
+    if not store or not os.path.isdir(store):
+        return False
+    databases = _sqlite_files(store)
+    if not any(_sqlite_corrupt(path) for path in databases):
+        return False
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    target = store + ".corrupt-" + stamp
+    try:
+        os.rename(store, target)
+        log("已隔离损坏的引擎数据目录: %s -> %s" % (store, target))
+        return True
+    except OSError as exc:
+        log("隔离引擎数据目录失败，尝试移走损坏库: %s" % exc)
+    moved = False
+    for path in databases:
+        if not _sqlite_corrupt(path):
+            continue
+        try:
+            os.rename(path, "%s.corrupt-%s" % (path, stamp))
+            moved = True
+        except OSError as exc:
+            log("移走损坏库失败 %s: %s" % (path, exc))
+    if moved:
+        log("已移走损坏的 SQLite 库（%s）" % stamp)
+    return moved
+
+
 def is_session_lost(error):
     """引擎明确表示会话不存在（典型：OSS 工作区带着上一沙箱的会话指针）。"""
     message = str((error or {}).get("message") or error).lower()
@@ -490,7 +606,20 @@ def restart_engine(engine, state, static_env, fingerprint, mcp_fp, force_new_ext
 
     force_new_extra=True 时无条件重建会话：Skill 目录只在引擎进程启动时扫描，
     旧会话属于已退出进程，续接它既看不到新技能也没有意义。
+    引擎数据目录损坏时隔离后重试一次。
     """
+    try:
+        return _restart_engine_once(engine, state, static_env, fingerprint, mcp_fp, force_new_extra)
+    except Exception:
+        engine.stop()
+        if quarantine_if_corrupt(engine):
+            log("引擎数据目录损坏，已隔离，重建会话后重试")
+            clear_session()
+            return _restart_engine_once(engine, state, static_env, fingerprint, mcp_fp, force_new_extra)
+        raise
+
+
+def _restart_engine_once(engine, state, static_env, fingerprint, mcp_fp, force_new_extra=False):
     if engine.process is not None and engine.process.poll() is None:
         engine.stop()
     merged = dict(os.environ)
@@ -871,6 +1000,9 @@ def start_engine_with_retry(engine, state, form_enabled):
             last_error = exc
             log("引擎启动失败（第 %d/%d 次）: %s" % (attempt, STARTUP_MAX_ATTEMPTS, exc))
             engine.stop()
+            if quarantine_if_corrupt(engine):
+                log("检测到引擎数据目录损坏，已隔离；下一次重试将重建会话")
+                clear_session()
     raise RuntimeError("引擎启动失败，已重试 %d 次: %s" % (STARTUP_MAX_ATTEMPTS, last_error))
 
 
