@@ -36,6 +36,7 @@ public class AgUiEventMapper {
     private final ObjectNode stateDoc;
     private final Set<String> subagentRuns = new LinkedHashSet<>();
     private final Map<String, String> toolToSubagent = new HashMap<>();
+    private final Set<String> emittedToolCalls = new LinkedHashSet<>();
     private final Map<String, StringBuilder> textBuffers = new HashMap<>();
 
     private String threadId;
@@ -227,6 +228,10 @@ public class AgUiEventMapper {
     private void toolUse(String messageId, JsonNode block, String explicitSubagent, List<ObjectNode> out) {
         String toolCallId = StrUtil.blankToDefault(text(block, "id"),
                 "call-" + (++generatedId));
+        if (!emittedToolCalls.add(toolCallId)) {
+            // 引擎会重放完整消息，同一 toolCallId 只下发一次
+            return;
+        }
         String toolName = StrUtil.blankToDefault(text(block, "name"), "unknown");
         String subagentRunId = explicitSubagent;
         if (subagentRunId == null && SUBAGENT_TOOLS.contains(toolName.toLowerCase())) {

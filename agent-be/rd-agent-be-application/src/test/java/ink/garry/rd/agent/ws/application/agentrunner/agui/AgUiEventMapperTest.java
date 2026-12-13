@@ -73,6 +73,18 @@ class AgUiEventMapperTest {
     }
 
     @Test
+    void dropsReplayedToolCall() {
+        AgUiEventMapper m = new AgUiEventMapper(mapper, null, null);
+        m.map(ev("run_started", "{\"runId\":\"R1\",\"sessionNum\":\"S1\"}"));
+        String call = "{\"type\":\"REASONING\",\"message\":{\"id\":\"m1\",\"content\":["
+                + "{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"search\",\"input\":{}}]}}";
+        List<ObjectNode> first = m.map(ev("", call));
+        assertEquals(List.of("TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"), types(first));
+        List<ObjectNode> replay = m.map(ev("", call));
+        assertTrue(replay.isEmpty());
+    }
+
+    @Test
     void mapsSubagentToolLifecycle() {
         AgUiEventMapper m = new AgUiEventMapper(mapper, null, null);
         m.map(ev("run_started", "{\"runId\":\"R1\",\"sessionNum\":\"S1\"}"));
