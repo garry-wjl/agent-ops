@@ -75,6 +75,23 @@ class AcpRuntimeScriptsTest {
     }
 
     @Test
+    @DisplayName("出现后台子会话时桥延迟 END，等子工具完成且空闲后再收尾")
+    void bridgeScript_waitsBackgroundSubagents() throws Exception {
+        Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");
+        Assumptions.assumeTrue(Files.exists(tpl), "脚本模板不在预期路径，跳过");
+        String script = Files.readString(tpl, StandardCharsets.UTF_8);
+
+        assertThat(script).contains("SUBAGENT_TAIL_IDLE_SECONDS");
+        assertThat(script).contains("SUBAGENT_TAIL_MAX_SECONDS");
+        assertThat(script).contains("SUBAGENT_TAIL_SETTLE_SECONDS");
+        assertThat(script).contains("SUBAGENT_TOOL_NAMES");
+        assertThat(script).contains("engine.child_seen");
+        assertThat(script).contains("engine.subagent_tool_seen");
+        assertThat(script).contains("\"cancelled\"");
+        assertThat(script).contains("子会话收尾开始");
+    }
+
+    @Test
     @DisplayName("引擎冷启动先于握手退出时，桥回收进程组并重试，只在存活时写就绪")
     void bridgeScript_retriesEngineStartup() throws Exception {
         Path tpl = ENGINE_DIR.resolve("acp-bridge.py.tpl");

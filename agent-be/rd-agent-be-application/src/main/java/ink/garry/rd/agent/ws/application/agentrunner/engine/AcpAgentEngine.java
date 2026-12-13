@@ -231,6 +231,11 @@ public class AcpAgentEngine {
                                 emitter.next(AgentInvokeFrame.activity());
                                 return;
                             }
+                            if (line.startsWith("INFO\t")) {
+                                log.info("[acp] bridge info sessionNum={} {}", sessionNum,
+                                        line.substring("INFO\t".length()));
+                                return;
+                            }
                             if (firstFrame.compareAndSet(false, true)) {
                                 phase(sessionNum, runId, "acp_first_frame", t0);
                             }

@@ -43,6 +43,8 @@ public class AgUiEventMapper {
     private final Map<String, String> toolToSubagent = new HashMap<>();
     private final Set<String> emittedToolCalls = new LinkedHashSet<>();
     private final Map<String, StringBuilder> textBuffers = new HashMap<>();
+    /** 已按增量转发的 messageId；isLast 聚合快照会整段重放，跳过避免重复 */
+    private final Set<String> chunkedMessageIds = new LinkedHashSet<>();
     /** child session → subagent 归属（toolCallId 或 childSessionId） */
     private final Map<String, String> childToSubagent = new HashMap<>();
     /** 已发起但尚未绑定 child session 的 subagent 工具调用 */
@@ -219,26 +221,33 @@ public class AgUiEventMapper {
         String child = childSessionId(data);
         String subagentRunId = child != null
                 ? bindChildSubagent(child, out) : ensureExplicitSubagent(data, out);
-        for (JsonNode block : message.path("content")) {
-            String type = text(block, "type");
-            if ("text".equals(type)) {
-                String delta = text(block, "text");
-                if (shouldEmitText(messageId, delta)) {
-                    ensureText(messageId, out);
-                    out.add(tag(base("TEXT_MESSAGE_CONTENT")
-                            .put("messageId", messageId)
-                            .put("delta", delta), subagentRunId));
+        // 引擎在收尾时用 isLast 重放整条消息；已按增量转发的直接跳过内容
+        boolean replaySnapshot = last && chunkedMessageIds.contains(messageId);
+        if (!replaySnapshot) {
+            for (JsonNode block : message.path("content")) {
+                String type = text(block, "type");
+                if ("text".equals(type)) {
+                    String delta = text(block, "text");
+                    if (shouldEmitText(messageId, delta)) {
+                        ensureText(messageId, out);
+                        out.add(tag(base("TEXT_MESSAGE_CONTENT")
+                                .put("messageId", messageId)
+                                .put("delta", delta), subagentRunId));
+                    }
+                } else if ("thinking".equals(type)) {
+                    ensureReasoning(messageId, out);
+                    String delta = block.hasNonNull("thinking")
+                            ? text(block, "thinking") : text(block, "text");
+                    out.add(tag(base("REASONING_MESSAGE_CONTENT")
+                            .put("messageId", reasoningId(messageId))
+                            .put("delta", delta == null ? "" : delta), subagentRunId));
+                } else if ("tool_use".equals(type)) {
+                    toolUse(messageId, block, subagentRunId, out);
                 }
-            } else if ("thinking".equals(type)) {
-                ensureReasoning(messageId, out);
-                String delta = block.hasNonNull("thinking")
-                        ? text(block, "thinking") : text(block, "text");
-                out.add(tag(base("REASONING_MESSAGE_CONTENT")
-                        .put("messageId", reasoningId(messageId))
-                        .put("delta", delta == null ? "" : delta), subagentRunId));
-            } else if ("tool_use".equals(type)) {
-                toolUse(messageId, block, subagentRunId, out);
             }
+        }
+        if (!last) {
+            chunkedMessageIds.add(messageId);
         }
         if (data.has("usage")) {
             usage = data.get("usage");

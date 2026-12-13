@@ -38,6 +38,14 @@ ENV_TURN_FILE = ".agentops-env.turn"
 ENV_TURN_SH_FILE = ".agentops-env.turn.sh"
 LOG_FILE = ".agentops-acp.log"
 PROTOCOL_VERSION = 1
+# 子 Agent 收尾：本轮出现过后台子会话/子 Agent 工具时，prompt 返回后继续转发父/子事件，
+# 直到连续空闲或达到上限；避免父轮次先结束、调试台拿不到子 Agent 结果。
+SUBAGENT_TAIL_IDLE_SECONDS = 30
+SUBAGENT_TAIL_MAX_SECONDS = 600
+# 触发后台收尾的子 Agent 工具名（title / rawInput.subagent_type 命中即可）
+SUBAGENT_TOOL_NAMES = ("subagent", "task", "delegate", "spawn_agent")
+# prompt 返回后短暂观察窗：子会话事件可能晚于 spawn 工具结果
+SUBAGENT_TAIL_SETTLE_SECONDS = 3
 # 冷启动期间引擎可能先于 ACP 握手退出（慢盘/冷缓存，例如 opencode 的 serve 就绪超时），
 # 有限重试并用独立进程组回收残留 serve，避免把"假就绪"交给上层。
 STARTUP_MAX_ATTEMPTS = 3
@@ -81,6 +89,10 @@ class Engine:
         self.prompt_pending = False
         # 挂起 prompt 的归属（prompt_id），避免旧轮次的收尾逻辑误杀新轮次
         self.pending_owner = None
+        # 本轮是否出现过子会话事件（_meta.opencode/child-session）
+        self.child_seen = False
+        # 本轮是否调用过子 Agent 工具（子会话事件可能晚于 prompt 返回）
+        self.subagent_tool_seen = False
         # 轮次序号 + 生命周期锁：旧轮次收尾不得重启已被新轮次接管的引擎
         self.turn_seq = 0
         self.lifecycle = threading.Lock()
@@ -254,9 +266,14 @@ class Engine:
         if not self.forwarding:
             return
         self.last_activity = time.time()
-        update = (message.get("params") or {}).get("update") or {}
+        params = message.get("params") or {}
+        update = params.get("update") or {}
         kind = update.get("sessionUpdate")
         content = update.get("content") or {}
+        meta = update.get("_meta") or params.get("_meta") or {}
+        child = isinstance(meta, dict) and bool(meta.get("opencode/child-session"))
+        if child:
+            self.child_seen = True
         if kind in ("agent_message_chunk", "agent_thought_chunk"):
             text = content.get("text") or "" if content.get("type") == "text" else ""
             prefix = "M" if kind == "agent_message_chunk" else "T"
@@ -268,6 +285,13 @@ class Engine:
                 payload["_meta"] = update.get("_meta")
             self.write_client("FRAME\t%s\t%s" % (prefix, json.dumps(payload, ensure_ascii=False)))
         elif kind in ("tool_call", "tool_call_update"):
+            if not child:
+                title = str(update.get("title") or "").lower()
+                raw_input = update.get("rawInput")
+                spawn_hint = (isinstance(raw_input, dict)
+                              and bool(raw_input.get("subagent_type")))
+                if title in SUBAGENT_TOOL_NAMES or spawn_hint:
+                    self.subagent_tool_seen = True
             self.write_client("FRAME\tC\t" + json.dumps(update, ensure_ascii=False))
         elif kind in ("plan", "plan_update", "plan_removed"):
             self.write_client("FRAME\tP\t" + json.dumps(update, ensure_ascii=False))
@@ -657,6 +681,8 @@ def handle_client(conn, engine, token, state):
                 engine.prompt_pending = True
                 engine.pending_owner = None
                 engine.forwarded = 0
+                engine.child_seen = False
+                engine.subagent_tool_seen = False
                 my_generation = engine.generation
                 prompt_id = engine.send("session/prompt",
                                         {"sessionId": engine.session_id, "prompt": content})
@@ -727,6 +753,36 @@ def handle_client(conn, engine, token, state):
                     ensure_ascii=False))
                 return
             result = (response or {}).get("result") or {}
+            if not engine.child_seen and engine.subagent_tool_seen:
+                # 子会话事件可能略晚于 spawn 工具返回：先观察几秒
+                settle_deadline = time.time() + SUBAGENT_TAIL_SETTLE_SECONDS
+                while time.time() < settle_deadline and not engine.child_seen:
+                    time.sleep(0.2)
+            if engine.child_seen or engine.subagent_tool_seen:
+                # 后台子 Agent 仍在跑：prompt 已返回不代表本轮结束，继续转发父/子事件，
+                # 直到连续空闲或达到收尾上限。
+                log("子会话收尾开始 child_seen=%s tool_seen=%s idle=%ss max=%ss"
+                    % (engine.child_seen, engine.subagent_tool_seen,
+                       SUBAGENT_TAIL_IDLE_SECONDS, SUBAGENT_TAIL_MAX_SECONDS))
+                tail_started = time.time()
+                while True:
+                    time.sleep(0.2)
+                    if engine.client is None or engine.process.poll() is not None:
+                        break
+                    now = time.time()
+                    if now - tail_started >= SUBAGENT_TAIL_MAX_SECONDS:
+                        log("子会话收尾达到上限，强制结束")
+                        break
+                    if now - engine.last_activity >= SUBAGENT_TAIL_IDLE_SECONDS:
+                        break
+                log("子会话收尾结束 cost=%.1fs" % (time.time() - tail_started))
+                engine.write_client("INFO\t" + json.dumps({
+                    "subagentTail": {
+                        "costSeconds": round(time.time() - tail_started, 1),
+                        "childSeen": engine.child_seen,
+                        "toolSeen": engine.subagent_tool_seen,
+                    }
+                }, ensure_ascii=False))
             engine.forwarding = False
             engine.write_client("END\t" + json.dumps(
                 {"stopReason": result.get("stopReason", "end_turn"), "usage": result.get("usage") or {}},

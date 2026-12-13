@@ -31,8 +31,12 @@ class AgUiEventMapperTest {
         assertEquals("m1", first.get(0).get("messageId").asText());
         assertEquals("he", first.get(1).get("delta").asText());
 
-        List<ObjectNode> second = m.map(ev("", reasoning("m1", "llo", true)));
-        assertEquals(List.of("TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END"), types(second));
+        List<ObjectNode> second = m.map(ev("", reasoning("m1", "llo", false)));
+        assertEquals(List.of("TEXT_MESSAGE_CONTENT"), types(second));
+
+        // 引擎收尾用 isLast 重放整条消息：只收口，不重复追加
+        List<ObjectNode> replay = m.map(ev("", reasoning("m1", "hello", true)));
+        assertEquals(List.of("TEXT_MESSAGE_END"), types(replay));
 
         List<ObjectNode> done = m.map(ev("run_finished", "{\"runId\":\"R1\",\"status\":\"DONE\"}"));
         assertEquals(List.of("STATE_DELTA", "RUN_FINISHED"), types(done));
@@ -235,6 +239,19 @@ class AgUiEventMapperTest {
         List<ObjectNode> done = m.map(ev("run_finished", "{\"runId\":\"R1\",\"status\":\"DONE\"}"));
         assertEquals(List.of("STATE_DELTA", "RUN_FINISHED"), types(done));
         assertEquals("success", done.get(1).path("outcome").path("type").asText());
+    }
+
+    @Test
+    void skipsAggregateReplayOfStreamedMessage() {
+        AgUiEventMapper m = new AgUiEventMapper(mapper, null, null);
+        m.map(ev("run_started", "{\"runId\":\"R1\",\"sessionNum\":\"S1\"}"));
+        m.map(ev("", reasoning("m1", "he", false)));
+        m.map(ev("", reasoning("m1", "llo", false)));
+        String snapshot = "{\"type\":\"REASONING\",\"message\":{\"id\":\"m1\",\"content\":["
+                + "{\"type\":\"text\",\"text\":\"he\"},{\"type\":\"text\",\"text\":\"llo\"}]},"
+                + "\"isLast\":true}";
+        List<ObjectNode> replay = m.map(ev("", snapshot));
+        assertEquals(List.of("TEXT_MESSAGE_END"), types(replay));
     }
 
     private static String reasoning(String messageId, String text, boolean last) {
