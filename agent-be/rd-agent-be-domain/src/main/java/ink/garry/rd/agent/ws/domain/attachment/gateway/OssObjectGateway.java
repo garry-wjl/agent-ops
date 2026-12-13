@@ -16,6 +16,16 @@ public interface OssObjectGateway {
     OssPresignResult presignUpload(String fileName);
 
     /**
+     * 服务端直传字节（AG-UI 内联附件等场景）。
+     *
+     * @param fileName    原始文件名
+     * @param contentType MIME 类型，可空（按后缀推导）
+     * @param bytes       文件字节
+     * @return OSS 对象 ID（fileId）
+     */
+    String uploadBytes(String fileName, String contentType, byte[] bytes);
+
+    /**
      * 生成短期下载 URL。
      *
      * @param fileId OSS 对象 ID

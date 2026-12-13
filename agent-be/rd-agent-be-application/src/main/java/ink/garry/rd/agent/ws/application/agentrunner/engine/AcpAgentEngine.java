@@ -231,6 +231,11 @@ public class AcpAgentEngine {
                                 emitter.next(AgentInvokeFrame.activity());
                                 return;
                             }
+                            if (line.startsWith("INFO\t")) {
+                                log.info("[acp] bridge info sessionNum={} {}", sessionNum,
+                                        line.substring("INFO\t".length()));
+                                return;
+                            }
                             if (firstFrame.compareAndSet(false, true)) {
                                 phase(sessionNum, runId, "acp_first_frame", t0);
                             }
@@ -790,6 +795,12 @@ public class AcpAgentEngine {
             config.put("idleTimeoutSeconds", properties.getBridgeIdleTimeout().toSeconds());
             config.put("startupTimeoutSeconds", properties.getBridgeStartTimeout().toSeconds());
             config.put("heartbeatIntervalSeconds", properties.getTurnHeartbeatInterval().toSeconds());
+            config.put("subagentTailIdleSeconds",
+                    Math.max(5, properties.getSubagentTailIdleTimeout().toSeconds()));
+            config.put("subagentTailMaxSeconds",
+                    Math.max(30, properties.getSubagentTailMaxDuration().toSeconds()));
+            config.put("subagentTailSettleSeconds",
+                    Math.max(0, properties.getSubagentTailSettle().toSeconds()));
             config.put("userFormInput", Boolean.TRUE.equals(snapshot.getEnableUserFormInput()));
             return objectMapper.writeValueAsString(config);
         } catch (Exception ex) {

@@ -4,6 +4,7 @@ import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
 import ink.garry.rd.agent.ws.application.agentrunner.NormalizedInvokeContent;
 import ink.garry.rd.agent.ws.application.attachment.AttachmentProperties;
+import ink.garry.rd.agent.ws.client.attachment.AttachmentRefParam;
 import ink.garry.rd.agent.ws.client.common.BizCode;
 import ink.garry.rd.agent.ws.client.common.oss.OssPresignResultVO;
 import ink.garry.rd.agent.ws.domain.attachment.ChatAttachment;
@@ -94,6 +95,41 @@ public class AttachmentCommandService {
             validateMimeAndSize(mime, size);
             register(workspaceNum, agentNum, ref.getFileId(), name, mime, size, operatorId);
         }
+    }
+
+    /**
+     * 服务端内联附件上传（AG-UI 多模态扩展）：直传字节到 OSS 并登记。
+     *
+     * @param workspaceNum 工作空间
+     * @param agentNum     归属 Agent
+     * @param fileName     原始文件名
+     * @param contentType  MIME（可空，按后缀推导）
+     * @param bytes        文件字节
+     * @param operatorId   操作人
+     * @return 可直接用于 invoke 的附件引用
+     */
+    public AttachmentRefParam uploadInline(String workspaceNum, String agentNum, String fileName,
+                                           String contentType, byte[] bytes, String operatorId) {
+        if (bytes == null || bytes.length == 0) {
+            throw new BusinessException(BizCode.ATTACHMENT_INVALID.getCode(), "附件内容为空");
+        }
+        String name = StrUtil.blankToDefault(fileName, "inline-" + cn.hutool.core.util.IdUtil.fastSimpleUUID());
+        String mime = StrUtil.blankToDefault(contentType, guessMime(name));
+        validateMimeAndSize(mime, (long) bytes.length);
+        String fileId = ossObjectGateway.uploadBytes(name, mime, bytes);
+        register(workspaceNum, agentNum, fileId, name, mime, (long) bytes.length, operatorId);
+        AttachmentRefParam ref = new AttachmentRefParam();
+        ref.setFileId(fileId);
+        ref.setName(name);
+        ref.setMimeType(mime);
+        ref.setSize((long) bytes.length);
+        ref.setKind(mime.toLowerCase().startsWith("image/") ? "image" : "file");
+        return ref;
+    }
+
+    private static String guessMime(String fileName) {
+        String guessed = java.net.URLConnection.guessContentTypeFromName(fileName);
+        return StrUtil.blankToDefault(guessed, "application/octet-stream");
     }
 
     private void register(String workspaceNum,

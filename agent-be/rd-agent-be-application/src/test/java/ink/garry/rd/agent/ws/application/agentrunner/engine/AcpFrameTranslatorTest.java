@@ -66,4 +66,32 @@ class AcpFrameTranslatorTest {
         assertEquals(1, completed.size());
         assertEquals(EventType.TOOL_RESULT, completed.get(0).getAgentEvent().getType());
     }
+
+    @Test
+    void childSessionEventsCarrySubagentMetadataAndSkipParentAggregate() {
+        AcpFrameTranslator translator = new AcpFrameTranslator("demo");
+        List<AgentInvokeFrame> frames = translator.onLine(
+                "FRAME\tM\t{\"text\":\"child\",\"messageId\":\"m-child\","
+                        + "\"_meta\":{\"opencode/child-session\":{\"id\":\"ses_child\",\"parentID\":\"ses_parent\"}}}");
+        assertEquals(1, frames.size());
+        var message = frames.get(0).getAgentEvent().getMessage();
+        assertEquals("m-child", message.getId());
+        assertEquals("ses_child", message.getMetadata().get("agentops.subagent.sessionId"));
+        assertEquals("ses_parent", message.getMetadata().get("agentops.subagent.parentSessionId"));
+        assertEquals("", translator.text(), "子 Agent 文本不应并入父 Agent 聚合结果");
+    }
+
+    @Test
+    void toolCompletionFallsBackToContentArrayOutput() {
+        AcpFrameTranslator translator = new AcpFrameTranslator("demo");
+        List<AgentInvokeFrame> completed = translator.onLine(
+                "FRAME\tC\t{\"toolCallId\":\"t1\",\"title\":\"subagent\",\"status\":\"completed\","
+                        + "\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\","
+                        + "\"text\":\"sessionID: ses_child1\"}}]}");
+        assertEquals(1, completed.size());
+        var msg = completed.get(0).getAgentEvent().getMessage();
+        var result = (io.agentscope.core.message.ToolResultBlock) msg.getContent().get(0);
+        var output = (io.agentscope.core.message.TextBlock) result.getOutput().get(0);
+        assertEquals("sessionID: ses_child1", output.getText());
+    }
 }

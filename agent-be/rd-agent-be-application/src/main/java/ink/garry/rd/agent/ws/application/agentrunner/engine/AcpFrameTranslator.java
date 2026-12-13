@@ -39,6 +39,10 @@ public class AcpFrameTranslator {
     public static final String META_INCREMENTAL = "agentops.incremental";
     /** 引擎标记：仅用于归因，不参与渲染判定 */
     public static final String META_ENGINE = "agentops.engine";
+    /** 子 Agent 归属：child session 编号（来自 ACP {@code _meta.opencode/child-session}） */
+    public static final String META_SUBAGENT_SESSION = "agentops.subagent.sessionId";
+    /** 子 Agent 归属：父 session 编号 */
+    public static final String META_SUBAGENT_PARENT = "agentops.subagent.parentSessionId";
     private static final String ENGINE_ACP = "acp";
 
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -170,20 +174,25 @@ public class AcpFrameTranslator {
         if (delta.isEmpty()) {
             return List.of();
         }
+        Map<String, Object> subMeta = subagentMetadata(payload);
+        boolean child = !subMeta.isEmpty();
         ContentBlock block = thought
                 ? ThinkingBlock.builder().thinking(delta).build()
                 : TextBlock.builder().text(delta).build();
-        blocks.add(block);
-        if (thought) {
-            thinking.append(delta);
-        } else {
-            text.append(delta);
+        if (!child) {
+            // 子 Agent 文本不并入父 Agent 的聚合结果，只作为独立事件归属下发
+            blocks.add(block);
+            if (thought) {
+                thinking.append(delta);
+            } else {
+                text.append(delta);
+            }
         }
         Msg.Builder live = Msg.builder()
-                .id(messageId)
+                .id(child ? childMessageId(payload, subMeta) : messageId)
                 .role(MsgRole.ASSISTANT)
                 .content(List.of(block))
-                .metadata(metadata());
+                .metadata(metadata(subMeta));
         if (agentName != null && !agentName.isBlank()) {
             live.name(agentName);
         }
@@ -202,12 +211,17 @@ public class AcpFrameTranslator {
         if (callId.isBlank()) {
             return List.of();
         }
+        Map<String, Object> subMeta = subagentMetadata(payload);
+        boolean child = !subMeta.isEmpty();
         String status = String.valueOf(update.getOrDefault("status", ""));
         if ("completed".equals(status) || "failed".equals(status)) {
             if (!toolResultSeen.add(callId)) {
                 return List.of();
             }
             String output = readString(payload, "rawOutput");
+            if (output.isEmpty()) {
+                output = contentText(update);
+            }
             String title = readString(payload, "title");
             ToolResultBlock result = ToolResultBlock.builder()
                     .id(callId)
@@ -216,10 +230,10 @@ public class AcpFrameTranslator {
                     .state("failed".equals(status) ? ToolResultState.ERROR : ToolResultState.SUCCESS)
                     .build();
             Msg msg = Msg.builder()
-                    .id(messageId)
+                    .id(child ? childMessageId(payload, subMeta) : messageId)
                     .role(MsgRole.TOOL)
                     .content(List.<ContentBlock>of(result))
-                    .metadata(metadata())
+                    .metadata(metadata(subMeta))
                     .build();
             return List.of(AgentInvokeFrame.agent(new Event(EventType.TOOL_RESULT, msg, true)));
         }
@@ -236,12 +250,14 @@ public class AcpFrameTranslator {
                 .name(toolTitle)
                 .input(rawInput instanceof Map<?, ?> map ? (Map<String, Object>) map : Map.of())
                 .build();
-        blocks.add(block);
+        if (!child) {
+            blocks.add(block);
+        }
         Msg.Builder live = Msg.builder()
-                .id(messageId)
+                .id(child ? childMessageId(payload, subMeta) : messageId)
                 .role(MsgRole.ASSISTANT)
                 .content(List.<ContentBlock>of(block))
-                .metadata(metadata());
+                .metadata(metadata(subMeta));
         if (agentName != null && !agentName.isBlank()) {
             live.name(agentName);
         }
@@ -327,6 +343,62 @@ public class AcpFrameTranslator {
         } catch (Exception ex) {
             return "";
         }
+    }
+
+    /** 从 ACP update 的 {@code _meta.opencode/child-session} 提取子 Agent 归属。 */
+    private Map<String, Object> subagentMetadata(String payload) {
+        Map<String, Object> out = new HashMap<>();
+        try {
+            Map<?, ?> map = objectMapper.readValue(payload, Map.class);
+            Object raw = map.get("_meta");
+            if (raw instanceof Map<?, ?> meta) {
+                Object child = meta.get("opencode/child-session");
+                if (child instanceof Map<?, ?> session) {
+                    if (session.get("id") != null) {
+                        out.put(META_SUBAGENT_SESSION, String.valueOf(session.get("id")));
+                    }
+                    if (session.get("parentID") != null) {
+                        out.put(META_SUBAGENT_PARENT, String.valueOf(session.get("parentID")));
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // 无 _meta 或格式异常：按父会话事件处理
+        }
+        return out;
+    }
+
+    /** 子 Agent 事件使用独立 messageId，避免与父 Agent 文本合并。 */
+    private String childMessageId(String payload, Map<String, Object> subMeta) {
+        String childMessage = readString(payload, "messageId");
+        if (!childMessage.isBlank()) {
+            return childMessage;
+        }
+        return messageId + ":child:" + subMeta.get(META_SUBAGENT_SESSION);
+    }
+
+    /** 兼容 ACP tool_call_update 的 content[] 结果结构。 */
+    private static String contentText(Map<?, ?> update) {
+        Object content = update.get("content");
+        if (!(content instanceof List<?> list)) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (Object item : list) {
+            if (item instanceof Map<?, ?> map && map.get("content") instanceof Map<?, ?> inner
+                    && inner.get("text") != null) {
+                sb.append(inner.get("text"));
+            }
+        }
+        return sb.toString();
+    }
+
+    private static Map<String, Object> metadata(Map<String, Object> extra) {
+        Map<String, Object> meta = new HashMap<>(metadata());
+        if (extra != null && !extra.isEmpty()) {
+            meta.putAll(extra);
+        }
+        return meta;
     }
 
     private static Map<String, Object> metadata() {

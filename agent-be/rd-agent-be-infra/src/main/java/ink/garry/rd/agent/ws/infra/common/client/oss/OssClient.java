@@ -7,6 +7,7 @@ import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import com.aliyun.sdk.service.oss2.models.GetObjectRequest;
 import com.aliyun.sdk.service.oss2.models.PresignResult;
 import com.aliyun.sdk.service.oss2.models.PutObjectRequest;
+import com.aliyun.sdk.service.oss2.transport.BinaryData;
 import ink.garry.rd.agent.ws.facade.exception.BusinessException;
 import ink.garry.rd.agent.ws.infra.common.client.oss.dto.OssPresignResultDTO;
 import lombok.extern.slf4j.Slf4j;
@@ -141,8 +142,41 @@ public class OssClient {
      * @param fileName 文件名
      * @return 预签名上传结果
      */
-    public OssPresignResultDTO uploadPresign(String fileName) {
+    /**
+     * 服务端直传字节（AG-UI 内联附件等场景）。
+     *
+     * @param fileName    原始文件名
+     * @param contentType MIME 类型，可空
+     * @param bytes       文件字节
+     * @return OSS 对象 ID（fileId）
+     */
+    public String uploadBytes(String fileName, String contentType, byte[] bytes) {
+        var credentialsProvider = new StaticCredentialsProvider(accessKey, secretKey);
+        try (OSSClient client = OSSClient.newBuilder()
+                .region(region)
+                .endpoint(endpoint)
+                .usePathStyle(Boolean.TRUE.equals(usePathStyle))
+                .credentialsProvider(credentialsProvider)
+                .build()) {
+            String filePath = "/file" + IdUtil.fastSimpleUUID() + "/";
+            String fileId = baseDir + filePath + fileName;
+            PutObjectRequest request = PutObjectRequest.newBuilder()
+                    .bucket(bucketName)
+                    .key(fileId)
+                    .contentType(contentType == null || contentType.isBlank()
+                            ? resolveContentType(fileName) : contentType)
+                    .body(BinaryData.fromBytes(bytes))
+                    .build();
+            client.putObject(request);
+            return fileId;
+        } catch (Exception e) {
+            log.error("oss uploadBytes error: {}", e.getMessage(), e);
+            throw new OssFileException("oss_upload_bytes", 0,
+                    "oss_upload_bytes failed: " + e.getMessage(), null);
+        }
+    }
 
+    public OssPresignResultDTO uploadPresign(String fileName) {
         var credentialsProvider = new StaticCredentialsProvider(accessKey, secretKey);
 
         try (OSSClient client = OSSClient.newBuilder()

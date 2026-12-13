@@ -553,6 +553,137 @@ const A2UI_RESPONSE_GROUPS: FieldGroup[] = [
   },
 ];
 
+const AGUI_RESPONSE_GROUPS: FieldGroup[] = [
+  {
+    title: 'SSE 帧',
+    description:
+      '每行 data 为一个 AG-UI 事件 JSON；id 为 {runId}:{seq}，可配合 forwardedProps.lastEventId 续传；每 10s 一条 :heartbeat 注释。鉴权/校验失败在进入 SSE 前返回 Result JSON。',
+    fields: [
+      { name: 'data', type: 'JSON', required: true, description: 'AG-UI 事件，字段见下表' },
+      { name: 'id', type: 'string', required: false, description: '游标 {runId}:{seq}' },
+      { name: ':heartbeat', type: 'comment', required: false, description: 'SSE 保活注释，忽略' },
+    ],
+  },
+  {
+    title: '事件类型',
+    fields: [
+      {
+        name: 'RUN_STARTED / RUN_FINISHED / RUN_ERROR',
+        type: 'lifecycle',
+        required: true,
+        description: '生命周期；每轮必以 RUN_STARTED 开始，以 RUN_FINISHED 或 RUN_ERROR 结束',
+      },
+      {
+        name: 'MESSAGES_SNAPSHOT / STATE_SNAPSHOT / STATE_DELTA',
+        type: 'state',
+        required: false,
+        description: '消息快照、状态快照与 JSON Patch 增量（/sandbox、/run、/usage）',
+      },
+      {
+        name: 'TEXT_MESSAGE_START/CONTENT/END',
+        type: 'text',
+        required: false,
+        description: '流式文本；CONTENT.delta 拼接为完整回复',
+      },
+      {
+        name: 'REASONING_START / REASONING_MESSAGE_* / REASONING_END',
+        type: 'reasoning',
+        required: false,
+        description: '思考过程（可见摘要）',
+      },
+      {
+        name: 'TOOL_CALL_START/ARGS/END / TOOL_CALL_RESULT',
+        type: 'tool',
+        required: false,
+        description: '工具调用与结果',
+      },
+      {
+        name: 'SUBAGENT_STARTED / SUBAGENT_FINISHED / SUBAGENT_ERROR',
+        type: 'subagent',
+        required: false,
+        description:
+          '子 Agent 生命周期（task/subagent 等工具或 child-session 归属）；异步后台运行时状态见 STATE /subagents，完成前不会伪造 SUBAGENT_FINISHED',
+      },
+      {
+        name: 'CUSTOM',
+        type: 'extension',
+        required: false,
+        description:
+          '平台扩展：agentops.sandbox_status / agentops.user_input_required / agentops.hint / agentops.subagent_detached 等',
+      },
+    ],
+  },
+  {
+    title: '关键字段',
+    fields: [
+      { name: 'threadId / runId', type: 'string', required: true, description: 'RUN_* 事件必带' },
+      { name: 'messageId / delta', type: 'string', required: false, description: 'TEXT/REASONING 事件' },
+      {
+        name: 'toolCallId / toolCallName / content',
+        type: 'string / any',
+        required: false,
+        description: 'TOOL_CALL_* / TOOL_CALL_RESULT',
+      },
+      {
+        name: 'delta[]',
+        type: 'JSON Patch',
+        required: false,
+        description: 'STATE_DELTA：[{op,path,value}]',
+      },
+      {
+        name: 'outcome / metadata.usage',
+        type: 'object',
+        required: false,
+        description: 'RUN_FINISHED：outcome.type=success|interrupt；metadata.usage 为本轮 Token',
+      },
+      { name: 'message / code', type: 'string', required: false, description: 'RUN_ERROR 错误信息与错误码' },
+      { name: 'name / value', type: 'string / any', required: false, description: 'CUSTOM 扩展' },
+    ],
+  },
+  {
+    title: 'HITL 中断（interrupt / resume）',
+    fields: [
+      {
+        name: 'outcome.interrupts[].id',
+        type: 'string',
+        required: true,
+        description: '中断 ID（即平台 requestId），resume 时回传',
+      },
+      {
+        name: 'outcome.interrupts[].reason',
+        type: 'string',
+        required: true,
+        description: 'input_required / tool_call',
+      },
+      {
+        name: 'outcome.interrupts[].message',
+        type: 'string',
+        required: false,
+        description: '人类可读提示',
+      },
+      {
+        name: 'outcome.interrupts[].responseSchema',
+        type: 'JSON Schema',
+        required: false,
+        description: '表单期望结构，用于校验 resume.payload',
+      },
+      {
+        name: 'outcome.interrupts[].metadata.agentops',
+        type: 'object',
+        required: false,
+        description: '平台信息：requestId/replyId/sessionNum/runId/form',
+      },
+      {
+        name: 'resume[]',
+        type: 'object[]',
+        required: false,
+        description:
+          'HITL 恢复：[{interruptId,status:resolved|cancelled,payload}]；须使用同一 threadId；resolved 的 payload 即表单值',
+      },
+    ],
+  },
+];
+
 function buildSpecs(agentNum: string): ApiSpec[] {
   const base = buildBaseUrl();
 
@@ -1068,6 +1199,146 @@ curl -X POST '${base}/api/v1/open/agents/command/user-input/respond' \\
     }
   }
 }`,
+    },
+    {
+      method: 'POST',
+      path: '/api/v1/open/agents/command/agui/invoke',
+      title: 'AG-UI Invoke（AG-UI 协议 SSE）',
+      description:
+        '按 AG-UI 规范流式调用 Agent。请求体为 AG-UI RunAgentInput；目标 Agent 由秘钥归属决定，无需传 agentNum（秘钥须绑定当前 Agent）。事件为 AG-UI 标准类型（RUN_*/TEXT_MESSAGE_*/REASONING_*/TOOL_CALL_*/STATE_*/MESSAGES_SNAPSHOT/CUSTOM/SUBAGENT_*）。多模态图片或文件通过扩展字段 forwardedProps.attachments / multimodal 传 base64（服务端上传 OSS）；HITL 以 RUN_FINISHED outcome=interrupt 结束，客户端用同一 threadId + resume[] 恢复；SSE 断开不会中止本轮推理。',
+      requestContentType: 'application/json',
+      responseContentType: 'text/event-stream',
+      headers: [...AUTH_HEADERS, JSON_CONTENT_HEADER, SSE_ACCEPT_HEADER],
+      requestParams: [
+        {
+          name: 'threadId',
+          location: 'body',
+          type: 'string',
+          required: false,
+          description: 'AG-UI 线程 ID；可空（平台新建并回传）。同一 threadId 复用会话（7 天映射）。',
+        },
+        {
+          name: 'runId',
+          location: 'body',
+          type: 'string',
+          required: false,
+          description: '本轮 run ID；可空，平台生成。',
+        },
+        {
+          name: 'messages',
+          location: 'body',
+          type: 'object[]',
+          required: true,
+          description:
+            "AG-UI 消息数组；取最后一条 role=user 作为输入。content 支持字符串或 [{type:'text',text}]，以及 {type:'binary'|'image',mimeType,data:<base64>}。",
+        },
+        {
+          name: 'context',
+          location: 'body',
+          type: 'object[]',
+          required: false,
+          description: 'AG-UI context[{description,value}]；description 作为提示词变量名。',
+        },
+        {
+          name: 'state',
+          location: 'body',
+          type: 'object',
+          required: false,
+          description: '前端状态；在 RUN_STARTED 后以 STATE_SNAPSHOT 回传。',
+        },
+        {
+          name: 'resume',
+          location: 'body',
+          type: 'object[]',
+          required: false,
+          description:
+            "HITL 中断恢复：[{interruptId,status:'resolved'|'cancelled',payload}]；须使用同一 threadId，resolved 的 payload 即表单值。",
+        },
+        {
+          name: 'forwardedProps.attachments',
+          location: 'body',
+          type: 'object[]',
+          required: false,
+          description:
+            '附件：已上传 {fileId,name,mimeType}，或内联 {name,mimeType,data/dataBase64}（服务端上传 OSS）。',
+        },
+        {
+          name: 'forwardedProps.multimodal',
+          location: 'body',
+          type: 'object[]',
+          required: false,
+          description: '内联多模态：[{name,mimeType,dataBase64}]。',
+        },
+        {
+          name: 'forwardedProps.context',
+          location: 'body',
+          type: 'object',
+          required: false,
+          description: '上下文扩展；优先级高于 context[]。',
+        },
+        {
+          name: 'forwardedProps.operatorId',
+          location: 'body',
+          type: 'string',
+          required: false,
+          description: '操作人标识；空记 system。',
+        },
+        {
+          name: 'forwardedProps.resume / lastEventId',
+          location: 'body',
+          type: 'boolean / string',
+          required: false,
+          description: 'SSE 游标续传（非 HITL）：resume=true + lastEventId（取上一段 SSE 的 id）。',
+        },
+      ],
+      responseSummary:
+        'SSE：data 为 AG-UI 事件 JSON；id 为 {runId}:{seq}，可配合 forwardedProps.lastEventId 续传；每 10s 一条 :heartbeat。典型顺序：RUN_STARTED → MESSAGES_SNAPSHOT/STATE_SNAPSHOT → TEXT/REASONING/TOOL_CALL → STATE_DELTA（/sandbox、/run、/usage）→ RUN_FINISHED；失败为 RUN_ERROR；HITL 为 RUN_FINISHED outcome=interrupt，需 resume[] 恢复。',
+      responseGroups: AGUI_RESPONSE_GROUPS,
+      curl: `curl -N -X POST '${base}/api/v1/open/agents/command/agui/invoke' \\
+  -H 'Authorization: Bearer ak-xxxxxxxx' \\
+  -H 'Content-Type: application/json' \\
+  -H 'Accept: text/event-stream' \\
+  -d '{
+    "threadId": "demo-thread",
+    "runId": null,
+    "messages": [
+      { "id": "m1", "role": "user", "content": "你好" }
+    ],
+    "context": [ { "description": "orderId", "value": "ORD-123" } ],
+    "state": { "page": "demo" },
+    "forwardedProps": {
+      "operatorId": "user-1",
+      "attachments": [
+        { "name": "note.txt", "mimeType": "text/plain", "data": "<base64>" }
+      ]
+    }
+  }'
+
+# HITL 恢复（中断后）：
+# {"threadId":"demo-thread","resume":[{"interruptId":"req-1","status":"resolved","payload":{"city":"深圳"}}]}`,
+      responseExample: `id:RUN...:1
+data:{"type":"RUN_STARTED","threadId":"demo-thread","runId":"RUN..."}
+
+id:RUN...:1
+data:{"type":"MESSAGES_SNAPSHOT","messages":[{"id":"m1","role":"user","content":"你好"}]}
+
+id:RUN...:2
+data:{"type":"TEXT_MESSAGE_START","messageId":"msg-1","role":"assistant"}
+
+id:RUN...:3
+data:{"type":"TEXT_MESSAGE_CONTENT","messageId":"msg-1","delta":"你好！"}
+
+id:RUN...:4
+data:{"type":"TEXT_MESSAGE_END","messageId":"msg-1"}
+
+id:RUN...:9
+data:{"type":"STATE_DELTA","delta":[{"op":"add","path":"/run","value":{"runId":"RUN...","status":"DONE"}}]}
+
+id:RUN...:9
+data:{"type":"RUN_FINISHED","threadId":"demo-thread","runId":"RUN...","outcome":{"type":"success"},"metadata":{"usage":{"inputTokens":100,"outputTokens":5,"totalTokens":105}}}
+
+# HITL 中断（示意）：
+data:{"type":"RUN_FINISHED","threadId":"demo-thread","runId":"RUN...","outcome":{"type":"interrupt","interrupts":[{"id":"req-1","reason":"input_required","message":"补充信息","responseSchema":{"type":"object","properties":{"city":{"type":"string"}}}}]}}`,
     },
     {
       method: 'POST',

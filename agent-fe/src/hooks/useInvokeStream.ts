@@ -22,10 +22,11 @@
  *
  * 出字速率：跟随 SSE 到达速率，rAF 合并到下一帧 setState。
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { invokeStream } from '@/utils/sse';
+import { useCallback, useEffect, useRef, useState } from "react";
+import { invokeStream } from "@/utils/sse";
+import { agUiToPlatformEvents, buildAgUiInvokeBody } from "@/utils/agui";
 // 直接引 api 模块：走 services  barrel 会连带拉起 stores/workspace，纯函数单测环境无 localStorage
-import { debugConsoleApi } from '@/services/debugConsole/api';
+import { debugConsoleApi } from "@/services/debugConsole/api";
 import type {
   AgentContentBlock,
   AgentScopeEvent,
@@ -34,14 +35,14 @@ import type {
   DebugInvokeRequest,
   PendingUserInput,
   SsePlatformEvent,
-} from '@/types';
+} from "@/types";
 import {
   insertUserFormSegment,
   isSuspendedAgentResult,
   parseUserInputRequiredPayload,
   userInputRejectedMessage,
   type UserFormSegment,
-} from './userInputSse';
+} from "./userInputSse";
 
 export interface UseInvokeStreamState {
   loading: boolean;
@@ -96,23 +97,31 @@ const initial: UseInvokeStreamState = {
  * 把 ToolResultBlock.output（List<ContentBlock>）压平成 step UI 能展示的形态。
  * 优先抽 text；若只有结构化块则原样返回让 prettyJson 处理。
  */
-export function flattenToolOutput(output: AgentContentBlock[] | undefined): unknown {
+export function flattenToolOutput(
+  output: AgentContentBlock[] | undefined,
+): unknown {
   if (!output || output.length === 0) return undefined;
   const texts = output
-    .filter((b): b is Extract<AgentContentBlock, { type: 'text' }> => b.type === 'text')
+    .filter(
+      (b): b is Extract<AgentContentBlock, { type: "text" }> =>
+        b.type === "text",
+    )
     .map((b) => b.text);
-  if (texts.length === output.length) return texts.join('\n');
+  if (texts.length === output.length) return texts.join("\n");
   return output;
 }
 
 /**
  * 规范化 message.usage；缺字段时补 totalTokens = input + output。
  */
-export function normalizeChatUsage(raw: ChatUsage | undefined | null): ChatUsage | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
+export function normalizeChatUsage(
+  raw: ChatUsage | undefined | null,
+): ChatUsage | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
   const inputTokens = Number(raw.inputTokens);
   const outputTokens = Number(raw.outputTokens);
-  if (!Number.isFinite(inputTokens) && !Number.isFinite(outputTokens)) return undefined;
+  if (!Number.isFinite(inputTokens) && !Number.isFinite(outputTokens))
+    return undefined;
   const inTok = Number.isFinite(inputTokens) ? inputTokens : 0;
   const outTok = Number.isFinite(outputTokens) ? outputTokens : 0;
   const cached =
@@ -143,36 +152,36 @@ export function appendBlock(
 ): AssistantSegment[] {
   const last = segs[segs.length - 1];
 
-  if (block.type === 'thinking') {
-    const delta = block.thinking ?? '';
+  if (block.type === "thinking") {
+    const delta = block.thinking ?? "";
     if (!delta) return segs;
-    if (last?.kind === 'thinking') {
+    if (last?.kind === "thinking") {
       return [...segs.slice(0, -1), { ...last, text: last.text + delta }];
     }
-    return [...segs, { kind: 'thinking', text: delta }];
+    return [...segs, { kind: "thinking", text: delta }];
   }
 
-  if (block.type === 'text') {
-    const delta = block.text ?? '';
+  if (block.type === "text") {
+    const delta = block.text ?? "";
     if (!delta) return segs;
-    if (last?.kind === 'text') {
+    if (last?.kind === "text") {
       return [...segs.slice(0, -1), { ...last, text: last.text + delta }];
     }
-    return [...segs, { kind: 'text', text: delta }];
+    return [...segs, { kind: "text", text: delta }];
   }
 
-  if (block.type === 'tool_use') {
-    const isFragment = block.name === '__fragment__';
-    const sameTool = last?.kind === 'tool_use' && last.toolCallId === block.id;
+  if (block.type === "tool_use") {
+    const isFragment = block.name === "__fragment__";
+    const sameTool = last?.kind === "tool_use" && last.toolCallId === block.id;
 
-    if (sameTool && last.kind === 'tool_use') {
+    if (sameTool && last.kind === "tool_use") {
       // fragment 拼接：content 增量加到 argsBuffer；非空 input 才覆盖（避免被空对象 {} 清掉）
       const hasInput = block.input && Object.keys(block.input).length > 0;
       return [
         ...segs.slice(0, -1),
         {
           ...last,
-          argsBuffer: last.argsBuffer + (block.content ?? ''),
+          argsBuffer: last.argsBuffer + (block.content ?? ""),
           input: hasInput ? block.input : last.input,
           // 后续帧若拿到真名，覆盖 '(unknown)'
           toolName: !isFragment && block.name ? block.name : last.toolName,
@@ -183,12 +192,12 @@ export function appendBlock(
     return [
       ...segs,
       {
-        kind: 'tool_use',
+        kind: "tool_use",
         toolCallId: block.id,
-        toolName: isFragment ? '(unknown)' : block.name,
-        argsBuffer: block.content ?? '',
+        toolName: isFragment ? "(unknown)" : block.name,
+        argsBuffer: block.content ?? "",
         input: block.input,
-        status: 'pending',
+        status: "pending",
         startedAt: new Date().toISOString(),
       },
     ];
@@ -202,24 +211,24 @@ export function appendBlock(
  */
 export function applyToolResult(
   segs: AssistantSegment[],
-  block: Extract<AgentContentBlock, { type: 'tool_result' }>,
+  block: Extract<AgentContentBlock, { type: "tool_result" }>,
   latencyMs?: number,
 ): AssistantSegment[] {
   // 反向找最近一个匹配 id 的 tool_use；同 id 通常只有一个，但找最近的更稳
   let idx = -1;
   for (let i = segs.length - 1; i >= 0; i--) {
     const s = segs[i];
-    if (s.kind === 'tool_use' && s.toolCallId === block.id) {
+    if (s.kind === "tool_use" && s.toolCallId === block.id) {
       idx = i;
       break;
     }
   }
   if (idx < 0) return segs;
-  const target = segs[idx] as Extract<AssistantSegment, { kind: 'tool_use' }>;
+  const target = segs[idx] as Extract<AssistantSegment, { kind: "tool_use" }>;
   const updated: AssistantSegment = {
     ...target,
     output: flattenToolOutput(block.output),
-    status: 'success',
+    status: "success",
     latencyMs,
   };
   return [...segs.slice(0, idx), updated, ...segs.slice(idx + 1)];
@@ -341,7 +350,11 @@ export function useInvokeStream() {
     awaitingExternalInputRef.current = false;
     userFormAnchorRef.current = null;
     pendingFormRef.current = undefined;
-    flushFinal({ loading: false, resuming: false, pendingUserInput: undefined });
+    flushFinal({
+      loading: false,
+      resuming: false,
+      pendingUserInput: undefined,
+    });
     abortRef.current?.abort();
     abortRef.current = null;
   }, [flushFinal]);
@@ -374,7 +387,11 @@ export function useInvokeStream() {
     pendingFormRef.current = undefined;
     abortRef.current?.abort();
     abortRef.current = null;
-    flushFinal({ loading: false, resuming: false, pendingUserInput: undefined });
+    flushFinal({
+      loading: false,
+      resuming: false,
+      pendingUserInput: undefined,
+    });
   }, [flushFinal]);
 
   /**
@@ -389,7 +406,7 @@ export function useInvokeStream() {
       await debugConsoleApi.cancelRun(runId);
     } catch (err) {
       if (import.meta.env.DEV) {
-        console.warn('[useInvokeStream] 取消本轮失败', err);
+        console.warn("[useInvokeStream] 取消本轮失败", err);
       }
     }
   }, [abort]);
@@ -420,11 +437,14 @@ export function useInvokeStream() {
       const blocks = evt.message.content ?? [];
       if (blocks.length === 0) return;
 
-      const tracking = trackReasoningChunkSnapshot(evt, chunkedReasoningMsgIdsRef.current);
+      const tracking = trackReasoningChunkSnapshot(
+        evt,
+        chunkedReasoningMsgIdsRef.current,
+      );
       chunkedReasoningMsgIdsRef.current = tracking.nextIds;
       if (tracking.skip) {
         if (import.meta.env.DEV) {
-          console.debug('[useInvokeStream] 跳过冗余 REASONING isLast 帧', {
+          console.debug("[useInvokeStream] 跳过冗余 REASONING isLast 帧", {
             msgId: evt.message.id,
           });
         }
@@ -435,7 +455,10 @@ export function useInvokeStream() {
       const before = nextSegs;
       for (const block of blocks) {
         // 记录 tool_use 首次出现的时间（用于后续 tool_result 算 latencyMs）
-        if (block.type === 'tool_use' && !stepStartTimesRef.current.has(block.id)) {
+        if (
+          block.type === "tool_use" &&
+          !stepStartTimesRef.current.has(block.id)
+        ) {
           stepStartTimesRef.current.set(block.id, Date.now());
         }
         nextSegs = appendBlock(nextSegs, block);
@@ -448,7 +471,7 @@ export function useInvokeStream() {
 
       if (import.meta.env.DEV) {
         console.debug(
-          '[useInvokeStream] REASONING blocks:',
+          "[useInvokeStream] REASONING blocks:",
           blocks.map((b) => b.type),
           { segmentCount: nextSegs.length },
         );
@@ -463,7 +486,7 @@ export function useInvokeStream() {
       const usage = normalizeChatUsage(evt.message?.usage);
       if (!usage) {
         if (import.meta.env.DEV) {
-          console.debug('[useInvokeStream] AGENT_RESULT 无 usage', evt);
+          console.debug("[useInvokeStream] AGENT_RESULT 无 usage", evt);
         }
         return;
       }
@@ -486,7 +509,7 @@ export function useInvokeStream() {
       let nextSegs = pendingSegmentsRef.current;
       const before = nextSegs;
       for (const block of blocks) {
-        if (block.type !== 'tool_result') continue;
+        if (block.type !== "tool_result") continue;
         const startedAt = stepStartTimesRef.current.get(block.id);
         const latencyMs = startedAt ? Date.now() - startedAt : undefined;
         stepStartTimesRef.current.delete(block.id);
@@ -497,7 +520,10 @@ export function useInvokeStream() {
         pendingSegmentsRef.current = nextSegs;
         ensureTick();
       } else if (import.meta.env.DEV) {
-        console.debug('[useInvokeStream] TOOL_RESULT 未匹配到 pending tool_use', evt);
+        console.debug(
+          "[useInvokeStream] TOOL_RESULT 未匹配到 pending tool_use",
+          evt,
+        );
       }
     },
     [ensureTick],
@@ -535,16 +561,17 @@ export function useInvokeStream() {
         }));
       }
 
-      const body: DebugInvokeRequest = isResume
-        ? {
-            agentNum: req.agentNum,
-            session_num: sessionNumRef.current ?? req.session_num,
-            resume: true,
-            run_id: runIdRef.current,
-            last_event_id: lastEventIdRef.current,
-            target_version: req.target_version,
-          }
-        : req;
+      const body = buildAgUiInvokeBody(
+        req,
+        isResume
+          ? {
+              resume: true,
+              sessionNum: sessionNumRef.current ?? req.session_num,
+              runId: runIdRef.current,
+              lastEventId: lastEventIdRef.current,
+            }
+          : undefined,
+      );
 
       const tryAutoResume = () => {
         if (userAbortRef.current || finishedRef.current) return false;
@@ -558,165 +585,177 @@ export function useInvokeStream() {
 
       await invokeStream(
         {
-          url: '/api/v1/debug-console/invoke',
+          url: "/api/v1/debug-console/agui/invoke",
           body,
           signal: controller.signal,
           headers: lastEventIdRef.current
-            ? { 'Last-Event-ID': lastEventIdRef.current }
+            ? { "Last-Event-ID": lastEventIdRef.current }
             : undefined,
         },
         {
-          onEvent: (parsed: SsePlatformEvent) => {
-            if (finishedRef.current) return;
-            if (parsed.id) {
-              lastEventIdRef.current = parsed.id;
-              pendingMetaRef.current = {
-                ...pendingMetaRef.current,
-                lastEventId: parsed.id,
-              };
-            }
-            if (parsed.event === 'error') {
-              finishedRef.current = true;
-              flushFinal({
-                loading: false,
-                resuming: false,
-                error: parsed.data?.message ?? '调用失败',
-              });
-              abortRef.current?.abort();
-              abortRef.current = null;
-              return;
-            }
-            if (parsed.event === 'run_started') {
-              const rid = parsed.data?.runId;
-              const sn = parsed.data?.sessionNum;
-              if (rid) runIdRef.current = rid;
-              if (sn) sessionNumRef.current = sn;
-              setState((prev) => ({
-                ...prev,
-                runId: rid ?? prev.runId,
-                sessionNum: sn ?? prev.sessionNum,
-                resuming: false,
-              }));
-              return;
-            }
-            if (parsed.event === 'run_finished') {
-              // 终态由 AGENT_RESULT 或本事件收口
-              finishStream();
-              flushFinal({ resuming: false });
-              return;
-            }
-            if (parsed.event === 'user_input.required') {
-              const pending = parseUserInputRequiredPayload(parsed.data);
-              if (pending) {
-                awaitingExternalInputRef.current = true;
-                userFormAnchorRef.current = pendingSegmentsRef.current.length;
-                pendingFormRef.current = pending;
+          onEvent: (frame: SsePlatformEvent) => {
+            const dispatch = (parsed: SsePlatformEvent) => {
+              if (finishedRef.current) return;
+              if (parsed.id) {
+                lastEventIdRef.current = parsed.id;
+                pendingMetaRef.current = {
+                  ...pendingMetaRef.current,
+                  lastEventId: parsed.id,
+                };
+              }
+              if (parsed.event === "error") {
+                finishedRef.current = true;
+                flushFinal({
+                  loading: false,
+                  resuming: false,
+                  error: parsed.data?.message ?? "调用失败",
+                });
+                abortRef.current?.abort();
+                abortRef.current = null;
+                return;
+              }
+              if (parsed.event === "run_started") {
+                const rid = parsed.data?.runId;
+                const sn = parsed.data?.sessionNum;
+                if (rid) runIdRef.current = rid;
+                if (sn) sessionNumRef.current = sn;
                 setState((prev) => ({
                   ...prev,
-                  pendingUserInput: pending,
+                  runId: rid ?? prev.runId,
+                  sessionNum: sn ?? prev.sessionNum,
+                  resuming: false,
+                }));
+                return;
+              }
+              if (parsed.event === "run_finished") {
+                // 终态由 AGENT_RESULT 或本事件收口
+                finishStream();
+                flushFinal({ resuming: false });
+                return;
+              }
+              if (parsed.event === "user_input.required") {
+                const pending = parseUserInputRequiredPayload(parsed.data);
+                if (pending) {
+                  awaitingExternalInputRef.current = true;
+                  userFormAnchorRef.current = pendingSegmentsRef.current.length;
+                  pendingFormRef.current = pending;
+                  setState((prev) => ({
+                    ...prev,
+                    pendingUserInput: pending,
+                    userInputRejectedMessage: undefined,
+                    lastEventId: parsed.id ?? prev.lastEventId,
+                  }));
+                } else if (import.meta.env.DEV) {
+                  console.warn(
+                    "[useInvokeStream] user_input.required 解析失败",
+                    parsed.data,
+                  );
+                }
+                return;
+              }
+              if (parsed.event === "user_input.accepted") {
+                awaitingExternalInputRef.current = false;
+                userFormAnchorRef.current = null;
+                pendingFormRef.current = undefined;
+                setState((prev) => ({
+                  ...prev,
+                  pendingUserInput: undefined,
                   userInputRejectedMessage: undefined,
                   lastEventId: parsed.id ?? prev.lastEventId,
                 }));
-              } else if (import.meta.env.DEV) {
-                console.warn('[useInvokeStream] user_input.required 解析失败', parsed.data);
+                return;
               }
-              return;
-            }
-            if (parsed.event === 'user_input.accepted') {
-              awaitingExternalInputRef.current = false;
-              userFormAnchorRef.current = null;
-              pendingFormRef.current = undefined;
-              setState((prev) => ({
-                ...prev,
-                pendingUserInput: undefined,
-                userInputRejectedMessage: undefined,
-                lastEventId: parsed.id ?? prev.lastEventId,
-              }));
-              return;
-            }
-            if (parsed.event === 'user_input.rejected') {
-              awaitingExternalInputRef.current = false;
-              userFormAnchorRef.current = null;
-              pendingFormRef.current = undefined;
-              const msg = userInputRejectedMessage(parsed.data);
-              setState((prev) => ({
-                ...prev,
-                pendingUserInput: undefined,
-                userInputRejectedMessage: msg,
-                lastEventId: parsed.id ?? prev.lastEventId,
-              }));
-              return;
-            }
-            if (parsed.event === 'agent.plan') {
-              const steps: PlanStep[] = Array.isArray(parsed.data?.steps)
-                ? parsed.data.steps.map((step) => ({
-                    title: step?.title ?? '',
-                    status: step?.status ?? 'pending',
-                  }))
-                : [];
-              setState((prev) => ({
-                ...prev,
-                planSteps: steps,
-                lastEventId: parsed.id ?? prev.lastEventId,
-              }));
-              return;
-            }
-            if (parsed.event === 'agent.usage') {
-              setState((prev) => ({
-                ...prev,
-                contextUsage: {
-                  used: parsed.data?.used,
-                  size: parsed.data?.size,
-                  cost: parsed.data?.cost,
-                },
-                lastEventId: parsed.id ?? prev.lastEventId,
-              }));
-              return;
-            }
-            if (parsed.event === 'Sandbox.Status') {
-              const phase = parsed.data?.phase;
-              const message = parsed.data?.message;
-              setState((prev) => ({
-                ...prev,
-                sandboxPhase: phase,
-                sandboxStatusMessage: message,
-                lastEventId: parsed.id ?? prev.lastEventId,
-                ...(phase === 'FAILED' && message
-                  ? { error: prev.error ?? `沙箱准备失败：${message}` }
-                  : {}),
-              }));
-              return;
-            }
-            const evt = parsed.data as AgentScopeEvent;
-            if (!evt || typeof evt !== 'object' || !('type' in evt)) return;
-            switch (evt.type) {
-              case 'REASONING':
-                handleReasoning(evt);
-                break;
-              case 'TOOL_RESULT':
-                handleToolResult(evt);
-                break;
-              case 'AGENT_RESULT':
-                handleAgentResult(evt);
-                // 挂起态或已在等待外部输入：后面还有控制帧 / 续跑帧，切勿 abort 同连接
-                if (
-                  !isSuspendedAgentResult(evt) &&
-                  !awaitingExternalInputRef.current
-                ) {
-                  finishStream();
-                }
-                break;
-              case 'HINT':
-              case 'SUMMARY':
-                if (import.meta.env.DEV) {
-                  console.debug(`[useInvokeStream] ${evt.type} 暂不展示`, evt);
-                }
-                break;
-              default: {
-                if (import.meta.env.DEV) {
-                  console.warn('[useInvokeStream] 未知 EventType', evt);
+              if (parsed.event === "user_input.rejected") {
+                awaitingExternalInputRef.current = false;
+                userFormAnchorRef.current = null;
+                pendingFormRef.current = undefined;
+                const msg = userInputRejectedMessage(parsed.data);
+                setState((prev) => ({
+                  ...prev,
+                  pendingUserInput: undefined,
+                  userInputRejectedMessage: msg,
+                  lastEventId: parsed.id ?? prev.lastEventId,
+                }));
+                return;
+              }
+              if (parsed.event === "agent.plan") {
+                const steps: PlanStep[] = Array.isArray(parsed.data?.steps)
+                  ? parsed.data.steps.map((step) => ({
+                      title: step?.title ?? "",
+                      status: step?.status ?? "pending",
+                    }))
+                  : [];
+                setState((prev) => ({
+                  ...prev,
+                  planSteps: steps,
+                  lastEventId: parsed.id ?? prev.lastEventId,
+                }));
+                return;
+              }
+              if (parsed.event === "agent.usage") {
+                setState((prev) => ({
+                  ...prev,
+                  contextUsage: {
+                    used: parsed.data?.used,
+                    size: parsed.data?.size,
+                    cost: parsed.data?.cost,
+                  },
+                  lastEventId: parsed.id ?? prev.lastEventId,
+                }));
+                return;
+              }
+              if (parsed.event === "Sandbox.Status") {
+                const phase = parsed.data?.phase;
+                const message = parsed.data?.message;
+                setState((prev) => ({
+                  ...prev,
+                  sandboxPhase: phase,
+                  sandboxStatusMessage: message,
+                  lastEventId: parsed.id ?? prev.lastEventId,
+                  ...(phase === "FAILED" && message
+                    ? { error: prev.error ?? `沙箱准备失败：${message}` }
+                    : {}),
+                }));
+                return;
+              }
+              const evt = parsed.data as AgentScopeEvent;
+              if (!evt || typeof evt !== "object" || !("type" in evt)) return;
+              switch (evt.type) {
+                case "REASONING":
+                  handleReasoning(evt);
+                  break;
+                case "TOOL_RESULT":
+                  handleToolResult(evt);
+                  break;
+                case "AGENT_RESULT":
+                  handleAgentResult(evt);
+                  // 挂起态或已在等待外部输入：后面还有控制帧 / 续跑帧，切勿 abort 同连接
+                  if (
+                    !isSuspendedAgentResult(evt) &&
+                    !awaitingExternalInputRef.current
+                  ) {
+                    finishStream();
+                  }
+                  break;
+                case "HINT":
+                case "SUMMARY":
+                  if (import.meta.env.DEV) {
+                    console.debug(
+                      `[useInvokeStream] ${evt.type} 暂不展示`,
+                      evt,
+                    );
+                  }
+                  break;
+                default: {
+                  if (import.meta.env.DEV) {
+                    console.warn("[useInvokeStream] 未知 EventType", evt);
+                  }
                 }
               }
+            };
+            for (const parsed of agUiToPlatformEvents(frame.data, frame.id)) {
+              if (finishedRef.current) return;
+              dispatch(parsed);
             }
           },
           onDone: () => {
@@ -753,12 +792,13 @@ export function useInvokeStream() {
    * 这样续跑 SSE 追加在段尾时，表单仍停在挂起位置。
    */
   const commitUserForm = useCallback(
-    (status: UserFormSegment['status'], values?: Record<string, unknown>) => {
+    (status: UserFormSegment["status"], values?: Record<string, unknown>) => {
       const form = pendingFormRef.current;
       if (!form) return false;
-      const anchor = userFormAnchorRef.current ?? pendingSegmentsRef.current.length;
+      const anchor =
+        userFormAnchorRef.current ?? pendingSegmentsRef.current.length;
       const next = insertUserFormSegment(pendingSegmentsRef.current, anchor, {
-        kind: 'user_form',
+        kind: "user_form",
         status,
         form,
         values,
@@ -772,11 +812,19 @@ export function useInvokeStream() {
 
   const rollbackUserForm = useCallback((requestId: string) => {
     const next = pendingSegmentsRef.current.filter(
-      (s) => !(s.kind === 'user_form' && s.form.requestId === requestId),
+      (s) => !(s.kind === "user_form" && s.form.requestId === requestId),
     );
     pendingSegmentsRef.current = next;
     setState((prev) => ({ ...prev, segments: next }));
   }, []);
 
-  return { ...state, start, abort, cancel, reset, commitUserForm, rollbackUserForm };
+  return {
+    ...state,
+    start,
+    abort,
+    cancel,
+    reset,
+    commitUserForm,
+    rollbackUserForm,
+  };
 }
