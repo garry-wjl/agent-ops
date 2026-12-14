@@ -293,6 +293,48 @@ class OpenCodeAgentEngineCommandTest {
     }
 
     @Test
+    void parseUsage_readsAcpCachedReadTokens() {
+        var usage = OpenCodeAgentEngine.parseUsage(
+                "{\"inputTokens\":1200,\"outputTokens\":340,\"totalTokens\":1540,\"cachedReadTokens\":900}");
+
+        assertEquals(1200, usage.getInputTokens());
+        assertEquals(340, usage.getOutputTokens());
+        assertEquals(900, usage.getCachedTokens());
+    }
+
+    @Test
+    void parseUsage_readsSnakeCaseAndOpenAiCacheDetails() {
+        var snake = OpenCodeAgentEngine.parseUsage(
+                "{\"input_tokens\":10,\"output_tokens\":2,\"cached_read_tokens\":6}");
+        assertEquals(10, snake.getInputTokens());
+        assertEquals(6, snake.getCachedTokens());
+
+        var openAi = OpenCodeAgentEngine.parseUsage(
+                "{\"prompt_tokens\":10,\"completion_tokens\":2,"
+                        + "\"prompt_tokens_details\":{\"cached_tokens\":7}}");
+        assertEquals(10, openAi.getInputTokens());
+        assertEquals(7, openAi.getCachedTokens());
+    }
+
+    @Test
+    void parseUsage_prefersExplicitCachedTokensWhenZero() {
+        var usage = OpenCodeAgentEngine.parseUsage(
+                "{\"inputTokens\":10,\"outputTokens\":2,\"cachedTokens\":0,\"cachedReadTokens\":8}");
+
+        assertEquals(0, usage.getCachedTokens(), "显式 cachedTokens=0 不应被别名覆盖");
+    }
+
+    @Test
+    void parseUsage_derivesInputFromTotalWhenOnlyTotalGiven() {
+        var usage = OpenCodeAgentEngine.parseUsage(
+                "{\"totalTokens\":100,\"outputTokens\":20,\"cachedReadTokens\":50}");
+
+        assertEquals(80, usage.getInputTokens());
+        assertEquals(20, usage.getOutputTokens());
+        assertEquals(50, usage.getCachedTokens());
+    }
+
+    @Test
     void turnScript_extractsUsageFromNestedInfoAndSessionSnapshot() {
         String script = OpenCodeAgentEngine.turnScript();
 
