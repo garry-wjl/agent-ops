@@ -799,12 +799,21 @@ public class OpenCodeAgentEngine {
         }
         try {
             JsonNode node = new ObjectMapper().readTree(raw);
-            int input = node.path("inputTokens").asInt(node.path("input").asInt(0));
-            int output = node.path("outputTokens").asInt(node.path("output").asInt(0));
-            // OpenCode 原生结构是 cache.read / cache.write，平台结构是 cachedTokens / cache_read
-            int cached = node.path("cachedTokens").asInt(
-                    node.path("cache").path("read").asInt(node.path("cache_read").asInt(0)));
+            int input = firstInt(node, 0, "inputTokens", "input_tokens", "input", "prompt_tokens");
+            int output = firstInt(node, 0, "outputTokens", "output_tokens", "output", "completion_tokens");
+            // 缓存命中：平台结构 cachedTokens / OpenCode 原生 cache.read / ACP 草稿 cachedReadTokens
+            int cached = firstInt(node, -1, "cachedTokens", "cached_tokens",
+                    "cachedReadTokens", "cached_read_tokens", "cache_read_input_tokens",
+                    "cache.read", "cache_read", "prompt_tokens_details.cached_tokens");
+            int total = firstInt(node, 0, "totalTokens", "total_tokens", "total");
+            if (cached < 0) {
+                cached = 0;
+            }
             double time = node.path("time").asDouble(0);
+            // 只有总量时反推输入，保证缓存命中率仍可计算
+            if (input <= 0 && total > 0) {
+                input = Math.max(0, total - output);
+            }
             if (input <= 0 && output <= 0) {
                 return null;
             }
@@ -817,6 +826,31 @@ public class OpenCodeAgentEngine {
         } catch (Exception ex) {
             return null;
         }
+    }
+
+    /**
+     * 按字段路径顺序取第一个存在的整数；字段名为 JSON 路径，可含点号。
+     *
+     * @param node     用量对象
+     * @param fallback 全部缺失时的兜底值
+     * @param paths    候选字段路径
+     * @return 首个数值字段；都不存在时返回兜底值
+     */
+    private static int firstInt(JsonNode node, int fallback, String... paths) {
+        for (String path : paths) {
+            JsonNode cur = node;
+            for (String seg : path.split("\\.")) {
+                if (cur == null || cur.isMissingNode()) {
+                    cur = null;
+                    break;
+                }
+                cur = cur.path(seg);
+            }
+            if (cur != null && cur.isNumber()) {
+                return cur.asInt();
+            }
+        }
+        return fallback;
     }
 
     /** 一轮 OpenCode 流式状态：稳定 messageId，对齐默认引擎 Event 协议。 */
