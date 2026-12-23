@@ -59,6 +59,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RBucket;
@@ -221,12 +222,14 @@ public class OpenCodeAgentEngine {
         prefetching.set("1", Duration.ofMinutes(Math.max(1L, sandboxProperties.getTtlMinutes())));
         TimingCtx timing = new TimingCtx(sessionNum, "prefetch");
         timing.phase("prefetch_start");
+        reactor.core.Disposable keepAlive = null;
         try {
             ModelCredential credential = modelCredentialResolver.resolve(agent.getConfigSnapshot().getModelId());
             Map<String, String> env = new LinkedHashMap<>();
             env.put("OPENCODE_THINKING", "off");
             mergeRuntimeEnv(sessionNum, agent.getConfigSnapshot(), env);
             String instanceId = ensureSandbox(sessionNum, agent.getConfigSnapshot(), env, credential, timing);
+            keepAlive = sandboxKeepAlive.start(SANDBOX_KEY + sessionNum, instanceId);
             String root = sandboxProperties.resolveWorkspaceRoot();
             // 空 prompt 占位；真正预热由 maybeWarmProvider 独立 session 完成
             prepareWorkspace(instanceId, sessionNum, root, workspaceNum, agent.getConfigSnapshot(),
@@ -236,6 +239,9 @@ public class OpenCodeAgentEngine {
             timing.phase("prefetch_error msg=" + ex.getMessage());
             log.warn("[opencode] prefetch warmup failed sessionNum={}: {}", sessionNum, ex.getMessage());
         } finally {
+            if (keepAlive != null) {
+                keepAlive.dispose();
+            }
             prefetching.delete();
         }
     }
@@ -310,18 +316,12 @@ public class OpenCodeAgentEngine {
         RBucket<String> invoking = redissonClient.getBucket(INVOKING_KEY + sessionNum);
         invoking.set("1", Duration.ofMinutes(sandboxProperties.getTtlMinutes()));
         timing.phase("invoke_start");
-        TurnStream turn;
-        String instanceId = null;
+        TurnStream turn = null;
         reactor.core.Disposable keepAlive = null;
         try {
             awaitPrefetchWarmup(sessionNum, timing);
-            instanceId = ensureSandbox(sessionNum, snapshot, env, credential, timing);
-            // 长任务期间容器必须持续续期，否则 10 分钟窗口到期后流被截断
-            keepAlive = sandboxKeepAlive.start(SANDBOX_KEY + sessionNum, instanceId);
             String root = sandboxProperties.resolveWorkspaceRoot();
             String prompt = buildPrompt(snapshot, content, thinkingOn, promptVars);
-            prepareWorkspace(instanceId, sessionNum, root, workspaceNum, snapshot, credential, prompt, schema,
-                    env, timing);
             Map<String, String> turnEnv = new LinkedHashMap<>(env);
             turnEnv.put("OC_MODEL_ID", credential.modelId());
             turnEnv.put("OC_THINKING", thinkingOn ? "on" : "off");
@@ -332,16 +332,48 @@ public class OpenCodeAgentEngine {
                 turnEnv.put("AGENTOPS_RUN_ID", runId);
             }
             putBridgeEnv(turnEnv);
-            // 每轮 env 落盘：本地 FC MCP 每次 tools/call 读取，保证 FunctionCall 拿到本轮会话号/桥参数/
-            // 请求头映射与沙箱静态 env；不重启 serve，避免长会话因 env 变化中断
-            writeTurnEnvFile(instanceId, sessionNum, root, turnEnv, timing);
             String agentName = agent.getName() != null ? agent.getName()
                     : (snapshot.getName() != null ? snapshot.getName() : null);
-            turn = readEventStream(instanceId, sessionNum, runId, turnEnv, root, agentName, thinkingOn,
-                    userInputOn, emitter, timing);
-            timing.phase("turn_done chars=" + (turn.text() == null ? 0 : turn.text().length()));
-            // 首问成功即标记实例+模型已热，供同实例后续会话跳过 dummy
-            poolWarmupService.markInstanceWarmed(instanceId, credential);
+            String staleInstanceId = null;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                String attemptInstanceId = null;
+                AtomicBoolean outputEmitted = new AtomicBoolean(false);
+                try {
+                    String instanceId = attempt == 0
+                            ? ensureSandbox(sessionNum, snapshot, env, credential, timing)
+                            : rebindSandbox(sessionNum, snapshot, env, credential, timing, staleInstanceId);
+                    attemptInstanceId = instanceId;
+                    if (keepAlive != null) {
+                        keepAlive.dispose();
+                    }
+                    // 长任务期间容器必须持续续期，否则 10 分钟窗口到期后流被截断
+                    keepAlive = sandboxKeepAlive.start(SANDBOX_KEY + sessionNum, instanceId);
+                    prepareWorkspace(instanceId, sessionNum, root, workspaceNum, snapshot, credential,
+                            prompt, schema, env, timing);
+                    // 每轮 env 落盘：本地 FC MCP 每次 tools/call 读取，保证 FunctionCall 拿到本轮会话号/桥参数/
+                    // 请求头映射与沙箱静态 env；不重启 serve，避免长会话因 env 变化中断
+                    writeTurnEnvFile(instanceId, sessionNum, root, turnEnv, timing);
+                    turn = readEventStream(instanceId, sessionNum, runId, turnEnv, root, agentName,
+                            thinkingOn, userInputOn, emitter, timing, outputEmitted);
+                    timing.phase("turn_done chars=" + (turn.text() == null ? 0 : turn.text().length()));
+                    // 首问成功即标记实例+模型已热，供同实例后续会话跳过 dummy
+                    poolWarmupService.markInstanceWarmed(instanceId, credential);
+                    break;
+                } catch (Exception ex) {
+                    if (attempt == 0 && !outputEmitted.get() && isSandboxDead(attemptInstanceId)) {
+                        staleInstanceId = attemptInstanceId;
+                        log.warn("[opencode] sandbox dead before output, retry once "
+                                        + "sessionNum={} oldId={}: {}",
+                                sessionNum, attemptInstanceId, ex.getMessage());
+                        continue;
+                    }
+                    throw ex;
+                }
+            }
+            if (turn == null) {
+                throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                        "OpenCode 执行失败: 沙箱重建重试耗尽");
+            }
         } catch (BusinessException ex) {
             throw ex;
         } catch (Exception ex) {
@@ -366,7 +398,8 @@ public class OpenCodeAgentEngine {
     private TurnStream readEventStream(String instanceId, String sessionNum, String runId,
                                        Map<String, String> env, String root, String agentName,
                                        boolean thinkingOn, boolean userInputOn,
-                                       FluxSink<AgentInvokeFrame> emitter, TimingCtx timing)
+                                       FluxSink<AgentInvokeFrame> emitter, TimingCtx timing,
+                                       AtomicBoolean outputEmitted)
             throws Exception {
         String quoted = shellQuote(root);
         StringBuilder pending = new StringBuilder();
@@ -402,17 +435,28 @@ public class OpenCodeAgentEngine {
                             emitter.next(AgentInvokeFrame.activity());
                             continue;
                         }
+                        if (outputEmitted != null && !line.isEmpty()
+                                && !line.startsWith("M\t") && !line.startsWith("U\t")
+                                && !line.startsWith("S\t") && !line.startsWith("F\t")) {
+                            outputEmitted.set(true);
+                        }
                         applyStreamLine(line, state, failure, hitl, emitter, timing);
                     }
                 });
         if (!failure.isEmpty()) {
             // 对齐默认引擎：执行失败时已完成的调用也要把 usage 带给客户端，便于结算已发生 token
+            if (outputEmitted != null) {
+                outputEmitted.set(true);
+            }
             emitStepSnapshot(state, emitter, true);
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
                     "OpenCode 执行失败: " + failure);
         }
         if (!finished[0]) {
             if (state.answer.isEmpty() && !state.emittedTextChunk) {
+                if (outputEmitted != null) {
+                    outputEmitted.set(true);
+                }
                 emitStepSnapshot(state, emitter, true);
                 throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "OpenCode 执行超时");
             }
@@ -952,6 +996,48 @@ public class OpenCodeAgentEngine {
             }
             log.warn("[opencode] create with template={} failed: {}", chosenTemplate, ex.getMessage());
             throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "会话工作目录不可用");
+        }
+    }
+
+    /**
+     * 强制换绑会话沙箱：旧实例失效时清理旧实例与绑定并重新创建；
+     * 若并发请求已换绑到其他存活实例则直接复用。
+     */
+    private String rebindSandbox(String sessionNum, AgentDTO.ConfigSnapshot snapshot,
+                                 Map<String, String> env, ModelCredential credential,
+                                 TimingCtx timing, String staleInstanceId) {
+        RBucket<String> bucket = redissonClient.getBucket(SANDBOX_KEY + sessionNum);
+        String existing = bucket.get();
+        if (existing != null && !existing.equals(staleInstanceId)
+                && sandboxContainerGateway.isAlive(existing)) {
+            timing.phase("sandbox_reused id=" + existing);
+            return existing;
+        }
+        if (existing != null && existing.equals(staleInstanceId)) {
+            try {
+                sandboxContainerGateway.kill(existing);
+            } catch (Exception ex) {
+                log.warn("[opencode] kill stale sandbox failed id={}: {}", existing, ex.getMessage());
+            }
+            try {
+                bucket.delete();
+            } catch (Exception ex) {
+                log.warn("[opencode] delete stale sandbox binding failed: {}", ex.getMessage());
+            }
+        }
+        timing.phase("sandbox_rebind staleId=" + staleInstanceId);
+        return ensureSandbox(sessionNum, snapshot, env, credential, timing);
+    }
+
+    private boolean isSandboxDead(String instanceId) {
+        if (StrUtil.isBlank(instanceId)) {
+            return false;
+        }
+        try {
+            return !sandboxContainerGateway.isAlive(instanceId);
+        } catch (Exception ex) {
+            log.warn("[opencode] probe sandbox alive failed id={}: {}", instanceId, ex.getMessage());
+            return false;
         }
     }
 

@@ -75,7 +75,25 @@ public class SessionSandboxLifecycleService {
         if (st == null || st.phase != SessionSandboxPhase.READY) {
             return null;
         }
-        return st.instanceId;
+        String cached = st.instanceId;
+        String bound = sandboxPoolService.boundInstanceId(sessionNum);
+        if (StrUtil.isBlank(bound)) {
+            synchronized (st) {
+                if (Objects.equals(st.instanceId, cached) && st.phase == SessionSandboxPhase.READY) {
+                    st.phase = SessionSandboxPhase.IDLE;
+                    st.instanceId = null;
+                    st.message = null;
+                    st.readyFuture = null;
+                }
+            }
+            return null;
+        }
+        if (!Objects.equals(cached, bound)) {
+            synchronized (st) {
+                st.instanceId = bound;
+            }
+        }
+        return bound;
     }
 
     /**
@@ -112,9 +130,14 @@ public class SessionSandboxLifecycleService {
         }
         SessionState st = states.computeIfAbsent(sessionNum, SessionState::new);
         if (st.phase == SessionSandboxPhase.READY && StrUtil.isNotBlank(st.instanceId)) {
-            // 已就绪：直接复用池内探活/续期，不发 PREPARING
-            return sandboxPoolService.ensureAliveOrRebind(
-                    sessionNum, preferredInstanceId, sandboxNum, agentNum, operatorId);
+            // 已就绪：直接复用池内探活/续期，不发 PREPARING；重建后回写新实例
+            String preferred = StrUtil.blankToDefault(preferredInstanceId, st.instanceId);
+            String live = sandboxPoolService.ensureAliveOrRebind(
+                    sessionNum, preferred, sandboxNum, agentNum, operatorId);
+            if (!Objects.equals(live, st.instanceId)) {
+                markReady(sessionNum, live, false);
+            }
+            return live;
         }
         // 未就绪：通知 UI 后走 ensure（可能与预热 in-flight 合并）
         markPreparing(sessionNum, true);

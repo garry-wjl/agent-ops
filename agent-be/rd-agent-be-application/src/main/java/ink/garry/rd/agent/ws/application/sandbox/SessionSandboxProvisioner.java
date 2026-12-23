@@ -59,18 +59,103 @@ public class SessionSandboxProvisioner {
                          Map<String, String> env, String template, Consumer<String> phase) {
         // 预热与首问可能并发领取：加锁避免同一会话起两个沙箱、两个桥
         org.redisson.api.RLock lock = redissonClient.getLock(keyPrefix + "prepare-lock:" + sessionNum);
+        acquireLockOrThrow(lock);
+        try {
+            return ensureLocked(keyPrefix, sessionNum, snapshot, env, template, phase);
+        } finally {
+            unlockQuietly(lock);
+        }
+    }
+
+    /**
+     * 强制换绑会话沙箱：旧实例已失效时调用。
+     * <p>
+     * 锁内先检查 Redis 绑定，若已被并发换绑到其他存活实例则直接复用；仍指向旧实例时清理旧实例并新建绑定。
+     *
+     * @param keyPrefix       绑定键前缀
+     * @param sessionNum      会话编号
+     * @param snapshot        配置快照
+     * @param env             创建时的环境变量
+     * @param template        沙箱模板名
+     * @param staleInstanceId 已失效的实例编号
+     * @param phase           打点回调，可空
+     * @return 新的可用实例编号
+     */
+    public String rebind(String keyPrefix, String sessionNum, AgentDTO.ConfigSnapshot snapshot,
+                         Map<String, String> env, String template, String staleInstanceId,
+                         Consumer<String> phase) {
+        org.redisson.api.RLock lock = redissonClient.getLock(keyPrefix + "prepare-lock:" + sessionNum);
+        acquireLockOrThrow(lock);
+        try {
+            RBucket<String> bucket = redissonClient.getBucket(keyPrefix + sessionNum);
+            String existing = bucket.get();
+            if (existing != null && !existing.equals(staleInstanceId)
+                    && sandboxContainerGateway.isAlive(existing)) {
+                report(phase, "sandbox_reused id=" + existing);
+                return existing;
+            }
+            if (existing != null && existing.equals(staleInstanceId)) {
+                safeKill(existing);
+                try {
+                    bucket.delete();
+                } catch (Exception ex) {
+                    log.warn("[sandbox] delete stale binding failed key={}: {}",
+                            keyPrefix + sessionNum, ex.getMessage());
+                }
+            }
+            report(phase, "sandbox_rebind staleId=" + staleInstanceId);
+            return createAndBind(bucket, snapshot, env, template, phase);
+        } finally {
+            unlockQuietly(lock);
+        }
+    }
+
+    /**
+     * 探测沙箱实例是否存活。
+     *
+     * @param instanceId 实例编号
+     * @return 是否存活
+     */
+    public boolean isAlive(String instanceId) {
+        if (StrUtil.isBlank(instanceId)) {
+            return false;
+        }
+        try {
+            return sandboxContainerGateway.isAlive(instanceId);
+        } catch (Exception ex) {
+            log.warn("[sandbox] probe alive failed instanceId={}: {}", instanceId, ex.getMessage());
+            return false;
+        }
+    }
+
+    private void acquireLockOrThrow(org.redisson.api.RLock lock) {
         boolean locked = false;
         try {
             locked = lock.tryLock(5, 60, java.util.concurrent.TimeUnit.SECONDS);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
         }
+        if (!locked) {
+            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(), "会话沙箱准备繁忙，请重试");
+        }
+    }
+
+    private void unlockQuietly(org.redisson.api.RLock lock) {
         try {
-            return ensureLocked(keyPrefix, sessionNum, snapshot, env, template, phase);
-        } finally {
-            if (locked && lock.isHeldByCurrentThread()) {
+            if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
+        } catch (Exception ex) {
+            log.warn("[sandbox] unlock prepare lock failed: {}", ex.getMessage());
+        }
+    }
+
+    private void safeKill(String instanceId) {
+        try {
+            sandboxContainerGateway.kill(instanceId);
+        } catch (Exception ex) {
+            log.warn("[sandbox] kill stale instance failed instanceId={}: {}",
+                    instanceId, ex.getMessage());
         }
     }
 
@@ -82,6 +167,11 @@ public class SessionSandboxProvisioner {
             report(phase, "sandbox_reused id=" + existing);
             return existing;
         }
+        return createAndBind(bucket, snapshot, env, template, phase);
+    }
+
+    private String createAndBind(RBucket<String> bucket, AgentDTO.ConfigSnapshot snapshot,
+                                 Map<String, String> env, String template, Consumer<String> phase) {
         TargetSpec target = resolveTargetSpec(snapshot);
         String chosenTemplate = target != null && StrUtil.isNotBlank(target.template())
                 ? target.template() : template;

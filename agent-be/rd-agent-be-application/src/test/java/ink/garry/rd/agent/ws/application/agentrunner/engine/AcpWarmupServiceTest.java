@@ -107,7 +107,8 @@ class AcpWarmupServiceTest {
                 .thenReturn(new ModelCredential("gpt-test", "https://api.example.com", "k"));
 
         service = new AcpWarmupService(properties, bridgeClient, scriptRepository,
-                sandboxProvisioner, engineProperties, sandboxProperties,
+                sandboxProvisioner, mock(ink.garry.rd.agent.ws.application.sandbox.SessionSandboxKeepAliveService.class),
+                engineProperties, sandboxProperties,
                 List.of(renderer), modelCredentialResolver);
     }
 

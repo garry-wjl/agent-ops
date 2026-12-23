@@ -40,7 +40,8 @@ public class DockerOpenSandboxExecBridge implements OpenSandboxExecBridge {
         } catch (Exception e) {
             log.warn("[docker-opensandbox-exec] resolveInstanceId failed sessionNum={}: {}",
                     sessionNum, e.getMessage());
-            return instanceId;
+            throw new IllegalStateException(
+                    "沙箱实例不可用或重建失败: " + e.getMessage(), e);
         }
     }
 

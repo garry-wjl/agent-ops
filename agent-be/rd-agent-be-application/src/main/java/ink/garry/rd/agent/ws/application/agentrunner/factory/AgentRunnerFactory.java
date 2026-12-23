@@ -256,10 +256,9 @@ public class AgentRunnerFactory {
             SandboxDetailDTO sandboxDetailDTO = null;
             if (sandboxBound) {
                 sandboxDetailDTO = sandboxQueryService.getDetail(agent.getConfigSnapshot().getSandboxRef());
-                // 懒绑定：不在 build 同步 ensureBound；优先用预热/已绑定实例，否则留给首次工具执行
-                String instanceId = StrUtil.blankToDefault(
-                        sessionSandboxLifecycleService.readyInstanceId(sessionNum),
-                        sandboxPoolService.boundInstanceId(sessionNum));
+                // 懒绑定：不在 build 同步 ensureBound；已有绑定则先探活，失效时按原资产重建
+                String instanceId = resolveLiveSandboxInstanceId(
+                        sessionNum, agent.getConfigSnapshot().getSandboxRef(), agent.getNum());
                 if (sandboxDetailDTO != null && sandboxDetailDTO.getSandbox() != null
                         && StrUtil.isNotBlank(instanceId)) {
                     sandboxDetailDTO.getSandbox().setSandboxInstanceId(instanceId);
@@ -482,9 +481,7 @@ public class AgentRunnerFactory {
         if (StrUtil.isBlank(sandboxRef)) {
             return null;
         }
-        String instanceId = StrUtil.blankToDefault(
-                sessionSandboxLifecycleService.readyInstanceId(sessionNum),
-                sandboxPoolService.boundInstanceId(sessionNum));
+        String instanceId = resolveLiveSandboxInstanceId(sessionNum, sandboxRef, agent.getNum());
         long ttl = 10L;
         try {
             SandboxDetailDTO detail = sandboxQueryService.getDetail(sandboxRef);
@@ -508,6 +505,30 @@ public class AgentRunnerFactory {
                 env,
                 ttl,
                 sandboxProperties.resolveWorkspaceRoot());
+    }
+
+    /**
+     * 解析会话当前可用实例：已有绑定/预热实例时先探活，失效则按原沙箱资产重建；
+     * 尚未绑定则返回 null，保持首次工具执行时懒绑定。
+     */
+    private String resolveLiveSandboxInstanceId(String sessionNum, String sandboxRef, String agentNum) {
+        if (StrUtil.isBlank(sessionNum) || StrUtil.isBlank(sandboxRef)) {
+            return null;
+        }
+        String candidate = StrUtil.blankToDefault(
+                sessionSandboxLifecycleService.readyInstanceId(sessionNum),
+                sandboxPoolService.boundInstanceId(sessionNum));
+        if (StrUtil.isBlank(candidate)) {
+            return null;
+        }
+        try {
+            return sessionSandboxLifecycleService.ensureAliveOrRebindForUse(
+                    sessionNum, candidate, sandboxRef, agentNum, "agent-build");
+        } catch (Exception e) {
+            log.warn("[sandbox] resolve live instance failed sessionNum={} sandboxRef={}: {}",
+                    sessionNum, sandboxRef, e.getMessage());
+            return null;
+        }
     }
 
     /**

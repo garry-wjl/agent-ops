@@ -51,11 +51,31 @@ class SessionSandboxKeepAliveServiceTest {
     }
 
     @Test
-    @DisplayName("容器续期失败时不再刷新绑定，避免掩盖死亡实例")
-    void renewOnce_skipsBindingWhenContainerRenewFails() {
+    @DisplayName("容器续期失败且已死亡时删除 Redis 绑定，避免后续命中死实例")
+    void renewOnce_deletesBindingWhenContainerDead() {
         SandboxContainerGateway gateway = mock(SandboxContainerGateway.class);
         RedissonClient redissonClient = mock(RedissonClient.class);
+        @SuppressWarnings("unchecked")
+        RBucket<Object> bucket = mock(RBucket.class);
+        when(redissonClient.<Object>getBucket("k")).thenReturn(bucket);
         doThrow(new IllegalStateException("dead")).when(gateway).renew("ins1", 10);
+        when(gateway.isAlive("ins1")).thenReturn(false);
+
+        SessionSandboxKeepAliveService service =
+                new SessionSandboxKeepAliveService(gateway, new SandboxProperties(), redissonClient);
+        service.renewOnce("k", "ins1");
+
+        verify(bucket).delete();
+        verify(bucket, never()).expire(org.mockito.ArgumentMatchers.any(Duration.class));
+    }
+
+    @Test
+    @DisplayName("容器续期失败但探活仍存活时保留绑定，避免瞬时错误误删")
+    void renewOnce_keepsBindingWhenContainerStillAlive() {
+        SandboxContainerGateway gateway = mock(SandboxContainerGateway.class);
+        RedissonClient redissonClient = mock(RedissonClient.class);
+        doThrow(new IllegalStateException("timeout")).when(gateway).renew("ins1", 10);
+        when(gateway.isAlive("ins1")).thenReturn(true);
 
         SessionSandboxKeepAliveService service =
                 new SessionSandboxKeepAliveService(gateway, new SandboxProperties(), redissonClient);
