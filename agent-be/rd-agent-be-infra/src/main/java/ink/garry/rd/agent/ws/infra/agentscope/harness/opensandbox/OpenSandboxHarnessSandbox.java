@@ -131,8 +131,8 @@ public class OpenSandboxHarnessSandbox extends AbstractBaseSandbox {
     protected ExecResult doExec(RuntimeContext runtimeContext, String command, int timeoutSeconds)
             throws Exception {
         String wrapped = wrapWithWorkspaceCd(command);
-        String instanceId = ensureRemoteWorkspacePrepared();
         try {
+            String instanceId = ensureRemoteWorkspacePrepared();
             OpenSandboxCommandResult raw =
                     execBridge.exec(
                             instanceId,

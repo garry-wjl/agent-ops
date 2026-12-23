@@ -185,13 +185,13 @@ public class SandboxPoolService {
             String agt = StrUtil.blankToDefault(agentNum, lookupAgentNum(sessionNum));
             return ensureBound(sbx, sessionNum, operatorId, agt);
         }
-        if (StrUtil.isBlank(sandboxNum)) {
-            throw new BusinessException(BizCode.NOT_FOUND.getCode(),
-                    "会话未绑定沙箱且无法重建 sessionNum=" + sessionNum);
-        }
         if (StrUtil.isNotBlank(preferredInstanceId)
                 && sandboxContainerGateway.isAlive(preferredInstanceId)) {
             return preferredInstanceId;
+        }
+        if (StrUtil.isBlank(sandboxNum)) {
+            throw new BusinessException(BizCode.NOT_FOUND.getCode(),
+                    "会话未绑定沙箱且无法重建 sessionNum=" + sessionNum);
         }
         String agt = StrUtil.blankToDefault(agentNum, lookupAgentNum(sessionNum));
         return ensureBound(sandboxNum, sessionNum, operatorId, agt);

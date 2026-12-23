@@ -59,6 +59,9 @@ public class SessionSandboxKeepAliveService {
             sandboxContainerGateway.renew(instanceId, Math.max(1, sandboxProperties.getRenewalMinutes()));
         } catch (Exception ex) {
             log.warn("[sandbox-keepalive] renew failed instanceId={}: {}", instanceId, ex.getMessage());
+            if (StrUtil.isNotBlank(bindKey)) {
+                invalidateBindingIfDead(bindKey, instanceId);
+            }
             return;
         }
         if (StrUtil.isBlank(bindKey)) {
@@ -69,6 +72,20 @@ public class SessionSandboxKeepAliveService {
             redissonClient.getBucket(bindKey).expire(bindTtl);
         } catch (Exception ex) {
             log.warn("[sandbox-keepalive] refresh bind ttl failed key={}: {}", bindKey, ex.getMessage());
+        }
+    }
+
+    private void invalidateBindingIfDead(String bindKey, String instanceId) {
+        try {
+            if (sandboxContainerGateway.isAlive(instanceId)) {
+                return;
+            }
+            redissonClient.getBucket(bindKey).delete();
+            log.warn("[sandbox-keepalive] dead instance binding invalidated key={} instanceId={}",
+                    bindKey, instanceId);
+        } catch (Exception ex) {
+            log.warn("[sandbox-keepalive] probe alive failed key={} instanceId={}: {}",
+                    bindKey, instanceId, ex.getMessage());
         }
     }
 }

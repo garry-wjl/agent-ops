@@ -1,6 +1,7 @@
 package ink.garry.rd.agent.ws.application.agentrunner.engine;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxKeepAliveService;
 import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxProvisioner;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
 import ink.garry.rd.agent.ws.domain.agent.valueobject.AcpEngineProfile;
@@ -35,6 +36,7 @@ public class AcpWarmupService {
     private final AcpBridgeClient bridgeClient;
     private final AcpScriptRepository scriptRepository;
     private final SessionSandboxProvisioner sandboxProvisioner;
+    private final SessionSandboxKeepAliveService sandboxKeepAlive;
     private final AgentEngineProperties agentEngineProperties;
     private final SandboxProperties sandboxProperties;
     private final List<EngineConfigRenderer> renderers;
@@ -66,10 +68,12 @@ public class AcpWarmupService {
         Map<String, String> engineEnv = AcpAgentEngine.engineStartEnv(sessionNum,
                 AcpAgentEngine.sessionDataDir(baseRoot, profile, sessionNum));
         Map<String, String> env = sandboxProvisioner.mergeWithSandboxEnv(snapshot, engineEnv);
+        reactor.core.Disposable keepAlive = null;
         try {
             long started = System.currentTimeMillis();
             String instanceId = sandboxProvisioner.ensure(AcpAgentEngine.SANDBOX_KEY_PREFIX, sessionNum,
                     snapshot, env, template, null);
+            keepAlive = sandboxKeepAlive.start(AcpAgentEngine.SANDBOX_KEY_PREFIX + sessionNum, instanceId);
             Map<String, String> files = new LinkedHashMap<>();
             files.put(AcpWorkspaceLayout.BRIDGE_SCRIPT, scriptRepository.bridgeScript());
             files.put(AcpWorkspaceLayout.TURN_SCRIPT, scriptRepository.turnScript());
@@ -89,6 +93,10 @@ public class AcpWarmupService {
                     sessionNum, profile, System.currentTimeMillis() - started);
         } catch (Exception ex) {
             log.warn("[acp] 预热失败 sessionNum={}: {}", sessionNum, ex.getMessage());
+        } finally {
+            if (keepAlive != null) {
+                keepAlive.dispose();
+            }
         }
     }
 

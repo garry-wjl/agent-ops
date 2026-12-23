@@ -281,6 +281,19 @@ class SandboxPoolServiceTest {
     }
 
     @Test
+    void ensureAliveOrRebind_preferredAliveWithBlankSandbox_returnsPreferred() {
+        when(sandboxContainerGateway.isAlive("os-live")).thenReturn(true);
+        when(runtimeRepository.findBoundBySessionNum("SES1")).thenReturn(Optional.empty());
+
+        String id = sandboxPoolService.ensureAliveOrRebind(
+                "SES1", "os-live", null, null, "u1");
+
+        assertEquals("os-live", id);
+        verify(sandboxContainerGateway, never())
+                .create(any(), anyInt(), anyInt(), nullable(String.class), nullable(Map.class));
+    }
+
+    @Test
     void ensureAliveOrRebind_dead_rebuilds() {
         Sandbox asset = onlineAsset(false, 1, 8);
         when(sandboxFactory.buildSandboxByNum("SBX1")).thenReturn(asset);

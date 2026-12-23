@@ -52,7 +52,8 @@ public class SandboxRunnerOpenSandboxExecBridge implements OpenSandboxExecBridge
         } catch (Exception e) {
             log.warn("[opensandbox-exec] resolveInstanceId failed sessionNum={}: {}",
                     sessionNum, e.getMessage());
-            return instanceId;
+            throw new IllegalStateException(
+                    "沙箱实例不可用或重建失败: " + e.getMessage(), e);
         }
     }
 
@@ -145,10 +146,14 @@ public class SandboxRunnerOpenSandboxExecBridge implements OpenSandboxExecBridge
         String all = msg + " " + cause;
         return all.contains("not found")
                 || all.contains("no such")
+                || all.contains("404")
+                || all.contains("410")
                 || all.contains("502")
                 || all.contains("connection refused")
+                || all.contains("connection reset")
                 || all.contains("unavailable")
-                || all.contains("dead");
+                || all.contains("dead")
+                || all.contains("gone");
     }
 
     private static OpenSandboxCommandResult toResult(Execution execution) {

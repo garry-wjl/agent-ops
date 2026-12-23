@@ -155,12 +155,6 @@ public class AcpAgentEngine {
 
                 String template = profileConfig.getTemplate() == null || profileConfig.getTemplate().isBlank()
                         ? sandboxProperties.getOpencodeTemplate() : profileConfig.getTemplate();
-                String instanceId = sandboxProvisioner.ensure(SANDBOX_KEY_PREFIX, sessionNum, snapshot,
-                        env, template, null);
-                instanceRef.set(instanceId);
-                // 长任务期间容器必须持续续期，否则 10 分钟窗口到期后流被截断
-                keepAlive = sandboxKeepAlive.start(SANDBOX_KEY_PREFIX + sessionNum, instanceId);
-                phase(sessionNum, runId, "acp_sandbox_ready", t0);
 
                 String prompt = appendExecWrapperHint(
                         OpenCodeAgentEngine.buildPrompt(snapshot, content,
@@ -169,98 +163,142 @@ public class AcpAgentEngine {
 
                 EngineConfigContext renderContext = new EngineConfigContext(
                         workspaceNum, sessionNum, snapshot, credential, prompt, schema);
-                Map<String, String> files = new LinkedHashMap<>(renderer.render(renderContext));
-                files.put(AcpWorkspaceLayout.BRIDGE_SCRIPT, scriptRepository.bridgeScript());
-                files.put(AcpWorkspaceLayout.TURN_SCRIPT, scriptRepository.turnScript());
-                files.put(AcpWorkspaceLayout.EXEC_WRAPPER, scriptRepository.execWrapperScript());
+                Map<String, String> baseFiles = new LinkedHashMap<>(renderer.render(renderContext));
+                baseFiles.put(AcpWorkspaceLayout.BRIDGE_SCRIPT, scriptRepository.bridgeScript());
+                baseFiles.put(AcpWorkspaceLayout.TURN_SCRIPT, scriptRepository.turnScript());
+                baseFiles.put(AcpWorkspaceLayout.EXEC_WRAPPER, scriptRepository.execWrapperScript());
                 Map<String, String> rendererEnv = renderer.env(renderContext);
                 if (!rendererEnv.isEmpty()) {
                     engineEnv.putAll(rendererEnv);
                     env.putAll(rendererEnv);
+                    envRef.putAll(env);
                     turnEnv.putAll(rendererEnv);
                 }
-                files.put(AcpWorkspaceLayout.ENGINE_FILE, engineConfig(profileConfig, snapshot, engineEnv));
+                baseFiles.put(AcpWorkspaceLayout.ENGINE_FILE, engineConfig(profileConfig, snapshot, engineEnv));
                 Map<String, String> turnEnvFile = turnEnvMap(turnEnv, credential);
-                files.put(AcpWorkspaceLayout.ENV_TURN_FILE, turnEnvJson(turnEnvFile));
+                baseFiles.put(AcpWorkspaceLayout.ENV_TURN_FILE, turnEnvJson(turnEnvFile));
                 String turnSh = HeaderEnvInjector.renderEnvFile(turnEnvFile);
-                files.put(AcpWorkspaceLayout.ENV_TURN_SH_FILE, turnSh);
+                baseFiles.put(AcpWorkspaceLayout.ENV_TURN_SH_FILE, turnSh);
                 log.info("[acp] turn env artifacts written sessionNum={} shBytes={}",
                         sessionNum, turnSh == null ? 0 : turnSh.length());
                 // 本地 FunctionCall MCP：脚本与工具清单必须一起落盘，否则引擎启动 MCP 会失败
                 String fcToolsJson = fcToolsJson(snapshot, inbound);
                 boolean includeFc = !fcToolsJson.isBlank();
-                files.put(MCP_FILE, mcpServers(snapshot, inbound, includeFc, profile));
+                baseFiles.put(MCP_FILE, mcpServers(snapshot, inbound, includeFc, profile));
                 if (includeFc) {
-                    files.put(OpenCodeAgentEngine.FC_TOOLS_FILE, fcToolsJson);
-                    files.put(OpenCodeAgentEngine.FC_MCP_SCRIPT, OpenCodeAgentEngine.fcMcpScript());
+                    baseFiles.put(OpenCodeAgentEngine.FC_TOOLS_FILE, fcToolsJson);
+                    baseFiles.put(OpenCodeAgentEngine.FC_MCP_SCRIPT, OpenCodeAgentEngine.fcMcpScript());
                 }
-                // 图片附件：优先沙箱内落盘 + file:// resource_link，失败回退 Base64
-                AttachmentPayload attachments = attachmentPayload(content, instanceId, sessionNum, env);
-                files.put(IMAGES_FILE, attachments.imagesJson());
-                files.put(ATTACHMENTS_FILE, attachments.attachmentsJson());
-                // Skill 文件树指纹：引擎只在进程启动时扫描技能目录并缓存，桥据此决定是否重启引擎
-                files.put(AcpWorkspaceLayout.SKILLS_STAMP_FILE,
-                        skillStamp(files, renderer.skillPrefixes()));
 
-                bridgeClient.pushWorkspace(instanceId, sessionNum, env, root, files);
-                turnArtifactsPushed.set(true);
-                bridgeClient.ensureBridge(instanceId, sessionNum,
-                        sandboxProperties.withLoongsuiteEnv(env), root);
-                phase(sessionNum, runId, "acp_bridge_ready", t0);
+                String staleInstanceId = null;
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    String attemptInstanceId = null;
+                    java.util.concurrent.atomic.AtomicBoolean visibleOutput =
+                            new java.util.concurrent.atomic.AtomicBoolean(false);
+                    try {
+                        String instanceId = attempt == 0
+                                ? sandboxProvisioner.ensure(SANDBOX_KEY_PREFIX, sessionNum, snapshot,
+                                        env, template, null)
+                                : sandboxProvisioner.rebind(SANDBOX_KEY_PREFIX, sessionNum, snapshot,
+                                        env, template, staleInstanceId, null);
+                        attemptInstanceId = instanceId;
+                        instanceRef.set(instanceId);
+                        if (keepAlive != null) {
+                            keepAlive.dispose();
+                        }
+                        // 长任务期间容器必须持续续期，否则 10 分钟窗口到期后流被截断
+                        keepAlive = sandboxKeepAlive.start(SANDBOX_KEY_PREFIX + sessionNum, instanceId);
+                        turnArtifactsPushed.set(false);
+                        phase(sessionNum, runId, "acp_sandbox_ready", t0);
 
-                // 引擎侧会话是新建的（沙箱重建/续接失败）时，回灌最近历史，避免 Agent 失忆
-                if (bridgeClient.sessionIsNew(instanceId, sessionNum, env, root)) {
-                    String rebuilt = withHistory(sessionNum, prompt);
-                    if (!rebuilt.equals(prompt)) {
-                        bridgeClient.pushWorkspace(instanceId, sessionNum, env, root,
-                                Map.of(AcpWorkspaceLayout.PROMPT_FILE, rebuilt));
-                        phase(sessionNum, runId, "acp_context_rebuilt", t0);
+                        // 图片附件：优先沙箱内落盘 + file:// resource_link，失败回退 Base64
+                        Map<String, String> files = new LinkedHashMap<>(baseFiles);
+                        AttachmentPayload attachments = attachmentPayload(
+                                content, instanceId, sessionNum, env);
+                        files.put(IMAGES_FILE, attachments.imagesJson());
+                        files.put(ATTACHMENTS_FILE, attachments.attachmentsJson());
+                        // Skill 文件树指纹：引擎只在进程启动时扫描技能目录并缓存，桥据此决定是否重启引擎
+                        files.put(AcpWorkspaceLayout.SKILLS_STAMP_FILE,
+                                skillStamp(files, renderer.skillPrefixes()));
+
+                        bridgeClient.pushWorkspace(instanceId, sessionNum, env, root, files);
+                        turnArtifactsPushed.set(true);
+                        bridgeClient.ensureBridge(instanceId, sessionNum,
+                                sandboxProperties.withLoongsuiteEnv(env), root);
+                        phase(sessionNum, runId, "acp_bridge_ready", t0);
+
+                        // 引擎侧会话是新建的（沙箱重建/续接失败）时，回灌最近历史，避免 Agent 失忆
+                        if (bridgeClient.sessionIsNew(instanceId, sessionNum, env, root)) {
+                            String rebuilt = withHistory(sessionNum, prompt);
+                            if (!rebuilt.equals(prompt)) {
+                                bridgeClient.pushWorkspace(instanceId, sessionNum, env, root,
+                                        Map.of(AcpWorkspaceLayout.PROMPT_FILE, rebuilt));
+                                phase(sessionNum, runId, "acp_context_rebuilt", t0);
+                            }
+                        }
+
+                        final String turnInstanceId = instanceId;
+                        AcpFrameTranslator translator =
+                                new AcpFrameTranslator(snapshot.getName(), runId, sessionNum);
+                        AtomicReference<Boolean> firstFrame = new AtomicReference<>(false);
+                        AtomicReference<String> bridgeError = new AtomicReference<>();
+                        bridgeClient.runTurn(turnInstanceId, sessionNum, env, root, line -> {
+                                    if (line.startsWith("ERR\t")) {
+                                        bridgeError.set(line.substring("ERR\t".length()));
+                                        return;
+                                    }
+                                    // 桥的保活心跳：本轮仍在推进，转成活动帧供活跃超时与 run TTL 使用
+                                    if (line.startsWith("PING\t")) {
+                                        emitter.next(AgentInvokeFrame.activity());
+                                        return;
+                                    }
+                                    if (line.startsWith("INFO\t")) {
+                                        log.info("[acp] bridge info sessionNum={} {}", sessionNum,
+                                                line.substring("INFO\t".length()));
+                                        return;
+                                    }
+                                    visibleOutput.set(true);
+                                    if (firstFrame.compareAndSet(false, true)) {
+                                        phase(sessionNum, runId, "acp_first_frame", t0);
+                                    }
+                                    if (line.startsWith("FRAME\tQ\t")) {
+                                        onUserInput(line, sessionNum, runId, turnInstanceId, env, root, emitter);
+                                        return;
+                                    }
+                                    for (AgentInvokeFrame frame : translator.onLine(line)) {
+                                        emitter.next(frame);
+                                    }
+                                });
+                        if (bridgeError.get() != null) {
+                            // 桥/引擎报错必须显式失败，不能静默产出空结果
+                            throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                                    "ACP 引擎执行失败: " + bridgeError.get());
+                        }
+                        for (AgentInvokeFrame frame : translator.onEnd()) {
+                            emitter.next(frame);
+                        }
+                        phase(sessionNum, runId, "acp_turn_done", t0);
+                        if (sink != null) {
+                            log.warn("[acp] 结构化输出未在 ACP 通道产出，sessionNum={}", sessionNum);
+                        }
+                        finished.set(true);
+                        emitter.complete();
+                        return;
+                    } catch (Exception ex) {
+                        if (attempt == 0 && !visibleOutput.get()
+                                && isSandboxDead(attemptInstanceId)) {
+                            staleInstanceId = attemptInstanceId;
+                            turnArtifactsPushed.set(false);
+                            log.warn("[acp] sandbox dead before visible output, retry once "
+                                            + "sessionNum={} oldId={}: {}",
+                                    sessionNum, attemptInstanceId, ex.getMessage());
+                            continue;
+                        }
+                        throw ex;
                     }
                 }
-
-                AcpFrameTranslator translator = new AcpFrameTranslator(snapshot.getName(), runId, sessionNum);
-                AtomicReference<Boolean> firstFrame = new AtomicReference<>(false);
-                AtomicReference<String> bridgeError = new AtomicReference<>();
-                bridgeClient.runTurn(instanceId, sessionNum, env, root, line -> {
-                            if (line.startsWith("ERR\t")) {
-                                bridgeError.set(line.substring("ERR\t".length()));
-                                return;
-                            }
-                            // 桥的保活心跳：本轮仍在推进，转成活动帧供活跃超时与 run TTL 使用
-                            if (line.startsWith("PING\t")) {
-                                emitter.next(AgentInvokeFrame.activity());
-                                return;
-                            }
-                            if (line.startsWith("INFO\t")) {
-                                log.info("[acp] bridge info sessionNum={} {}", sessionNum,
-                                        line.substring("INFO\t".length()));
-                                return;
-                            }
-                            if (firstFrame.compareAndSet(false, true)) {
-                                phase(sessionNum, runId, "acp_first_frame", t0);
-                            }
-                            if (line.startsWith("FRAME\tQ\t")) {
-                                onUserInput(line, sessionNum, runId, instanceId, env, root, emitter);
-                                return;
-                            }
-                            for (AgentInvokeFrame frame : translator.onLine(line)) {
-                                emitter.next(frame);
-                            }
-                        });
-                if (bridgeError.get() != null) {
-                    // 桥/引擎报错必须显式失败，不能静默产出空结果
-                    throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
-                            "ACP 引擎执行失败: " + bridgeError.get());
-                }
-                for (AgentInvokeFrame frame : translator.onEnd()) {
-                    emitter.next(frame);
-                }
-                phase(sessionNum, runId, "acp_turn_done", t0);
-                if (sink != null) {
-                    log.warn("[acp] 结构化输出未在 ACP 通道产出，sessionNum={}", sessionNum);
-                }
-                finished.set(true);
-                emitter.complete();
+                throw new BusinessException(BizCode.SYSTEM_BUSY.getCode(),
+                        "ACP 执行失败: 沙箱重建重试耗尽");
             } catch (BusinessException ex) {
                 // 桥未就绪 / runTurn 异常且桥 finally 未跑到时，平台清理含密钥 turn 文件
                 if (turnArtifactsPushed.get() && instanceRef.get() != null) {
@@ -432,6 +470,11 @@ public class AcpAgentEngine {
     private static void phase(String sessionNum, String runId, String name, long startedAt) {
         log.info("[acp][timing] sessionNum={} runId={} phase={} elapsedMs={}",
                 sessionNum, runId, name, System.currentTimeMillis() - startedAt);
+    }
+
+    private boolean isSandboxDead(String instanceId) {
+        return instanceId != null && !instanceId.isBlank()
+                && !sandboxProvisioner.isAlive(instanceId);
     }
 
     private void cancelQuietly(String instanceId, String sessionNum, Map<String, String> env, String root) {

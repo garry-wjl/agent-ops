@@ -43,6 +43,7 @@ class SessionSandboxLifecycleServiceTest {
     void ensureBoundSilent_doesNotEmitToSubscribers() {
         when(sandboxPoolService.ensureBound("SBX1", "SES-1", "op", "AGT1"))
                 .thenReturn("inst-1");
+        when(sandboxPoolService.boundInstanceId("SES-1")).thenReturn("inst-1");
 
         List<SandboxStatusEvent> received = new ArrayList<>();
         Disposable sub = lifecycle.subscribe("SES-1").subscribe(received::add);
@@ -56,6 +57,45 @@ class SessionSandboxLifecycleServiceTest {
         } finally {
             sub.dispose();
         }
+    }
+
+    @Test
+    void readyInstanceId_usesLatestBoundInstanceWhenPoolRebound() {
+        when(sandboxPoolService.ensureBound("SBX1", "SES-1", "op", "AGT1"))
+                .thenReturn("inst-old");
+        when(sandboxPoolService.boundInstanceId("SES-1")).thenReturn("inst-new");
+        lifecycle.ensureBoundSilent("SBX1", "SES-1", "op", "AGT1");
+
+        assertThat(lifecycle.readyInstanceId("SES-1")).isEqualTo("inst-new");
+        assertThat(lifecycle.debugStates().get("SES-1").instanceId).isEqualTo("inst-new");
+    }
+
+    @Test
+    void readyInstanceId_clearsStaleStateWhenPoolBindingGone() {
+        when(sandboxPoolService.ensureBound("SBX1", "SES-1", "op", "AGT1"))
+                .thenReturn("inst-gone");
+        when(sandboxPoolService.boundInstanceId("SES-1")).thenReturn(null);
+        lifecycle.ensureBoundSilent("SBX1", "SES-1", "op", "AGT1");
+
+        assertThat(lifecycle.readyInstanceId("SES-1")).isNull();
+        assertThat(lifecycle.phaseOf("SES-1")).isEqualTo(SessionSandboxPhase.IDLE);
+        assertThat(lifecycle.debugStates().get("SES-1").instanceId).isNull();
+    }
+
+    @Test
+    void ensureAliveOrRebindForUse_readyRebindUpdatesCachedInstance() {
+        when(sandboxPoolService.ensureBound("SBX1", "SES-1", "op", "AGT1"))
+                .thenReturn("inst-old");
+        lifecycle.ensureBoundSilent("SBX1", "SES-1", "op", "AGT1");
+        when(sandboxPoolService.ensureAliveOrRebind(
+                eq("SES-1"), eq("inst-old"), eq("SBX1"), eq("AGT1"), eq("agent-exec")))
+                .thenReturn("inst-new");
+
+        String id = lifecycle.ensureAliveOrRebindForUse(
+                "SES-1", "inst-old", "SBX1", "AGT1", "agent-exec");
+
+        assertThat(id).isEqualTo("inst-new");
+        assertThat(lifecycle.debugStates().get("SES-1").instanceId).isEqualTo("inst-new");
     }
 
     @Test
