@@ -162,6 +162,9 @@ public class AgentDTO {
         /** Harness 上下文压缩策略 */
         private ink.garry.rd.agent.ws.client.agent.CompactionSetting compaction;
 
+        /** OpenCode 上下文窗口与自动压缩配置；null 表示沿用 OpenCode 默认值 */
+        private ink.garry.rd.agent.ws.client.agent.OpenCodeContextSetting openCodeContext;
+
         /** 挂载的 Skill 业务编号列表（多选） */
         private List<String> skillNums;
 

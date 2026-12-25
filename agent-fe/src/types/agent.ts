@@ -61,6 +61,18 @@ export interface CompactionSetting {
   summaryPrompt?: string;
 }
 
+/** OpenCode 上下文窗口与自动压缩配置；空字段沿用 OpenCode 默认值 */
+export interface OpenCodeContextSetting {
+  /** 模型最大上下文窗口，对应 limit.context；默认 200000 */
+  contextTokens?: number;
+  /** 模型最大输入窗口，对应 limit.input；默认跟随 context */
+  inputTokens?: number;
+  /** 模型最大输出窗口，对应 limit.output；默认 32000 */
+  outputTokens?: number;
+  /** 自动压缩触发点（tokens）；默认由 OpenCode 按窗口 15% 保留空间计算 */
+  compactionTriggerTokens?: number;
+}
+
 /** 通用 ConfigSnapshot — 见 Agent 方案 §3.2.1 */
 export interface ConfigSnapshot {
   /** v3.0：Agent 元信息纳入版本快照；发布时同步到 agent 主表 */
@@ -99,6 +111,8 @@ export interface ConfigSnapshot {
   enableThinking?: boolean;
   /** Harness 上下文压缩策略 */
   compaction?: CompactionSetting;
+  /** OpenCode 上下文窗口与自动压缩配置 */
+  openCodeContext?: OpenCodeContextSetting;
   skillNums?: string[];
   /**
    * 2026-06-11 Agent 配置优化：工具引用列表（原 mcpNums 重命名，语义含 MCP / FunctionCall）。
@@ -430,6 +444,8 @@ export interface AgentCreateParam {
   enableThinking?: boolean;
   /** Harness 上下文压缩策略 */
   compaction?: CompactionSetting;
+  /** OpenCode 上下文窗口与自动压缩配置 */
+  openCodeContext?: OpenCodeContextSetting;
   skillNums?: string[];
   /** 挂载工具编码列表（原 mcpNums，语义含 MCP / FunctionCall，多选） */
   toolNums?: string[];

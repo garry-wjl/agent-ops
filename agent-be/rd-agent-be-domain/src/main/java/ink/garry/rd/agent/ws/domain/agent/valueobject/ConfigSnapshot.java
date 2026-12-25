@@ -116,6 +116,8 @@ public class ConfigSnapshot {
 
     /** Harness 上下文压缩策略 */
     private CompactionPolicy compaction;
+    /** OpenCode 上下文窗口与自动压缩配置；null 表示沿用 OpenCode 默认值 */
+    private OpenCodeContextConfig openCodeContext;
     /** 挂载的 Skill 业务编号列表（多选） */
     private List<String> skillNums;
     /** 挂载的工具业务编号列表（v4.0：原 mcpNums 重命名；含 MCP / FunctionCall，多选） */

@@ -7,6 +7,7 @@ import ink.garry.rd.agent.ws.client.agent.A2aResyncVO;
 import ink.garry.rd.agent.ws.client.agent.AgentCreateParam;
 import ink.garry.rd.agent.ws.client.agent.CompactionSetting;
 import ink.garry.rd.agent.ws.client.agent.HeaderEnvMappingParam;
+import ink.garry.rd.agent.ws.client.agent.OpenCodeContextSetting;
 import ink.garry.rd.agent.ws.client.agent.PublishParam;
 import ink.garry.rd.agent.ws.client.common.BizCode;
 import ink.garry.rd.agent.ws.client.skill.dto.SkillDetailDTO;
@@ -25,6 +26,7 @@ import ink.garry.rd.agent.ws.domain.agent.valueobject.ConfigSnapshot;
 import ink.garry.rd.agent.ws.domain.agent.valueobject.CreationMode;
 import ink.garry.rd.agent.ws.domain.agent.valueobject.HeaderEnvMapping;
 import ink.garry.rd.agent.ws.domain.agent.valueobject.MemoryConfig;
+import ink.garry.rd.agent.ws.domain.agent.valueobject.OpenCodeContextConfig;
 import ink.garry.rd.agent.ws.domain.agent.valueobject.SkillRef;
 import ink.garry.rd.agent.ws.domain.agent.valueobject.SyncEventType;
 import ink.garry.rd.agent.ws.domain.agent.valueobject.ToolRef;
@@ -618,6 +620,18 @@ public class AgentCommandService {
                 .build();
     }
 
+    private static OpenCodeContextConfig toOpenCodeContextConfig(OpenCodeContextSetting setting) {
+        if (setting == null) {
+            return null;
+        }
+        return OpenCodeContextConfig.builder()
+                .contextTokens(setting.getContextTokens())
+                .inputTokens(setting.getInputTokens())
+                .outputTokens(setting.getOutputTokens())
+                .compactionTriggerTokens(setting.getCompactionTriggerTokens())
+                .build();
+    }
+
     private ConfigSnapshot buildSnapshotFromParam(AgentCreateParam p, AgentType type) {
         ConfigSnapshot snapshot = ConfigSnapshot.builder()
                 .name(p.getName())
@@ -639,6 +653,7 @@ public class AgentCommandService {
                 .jsonSchema(p.getJsonSchema())
                 .enableThinking(p.getEnableThinking())
                 .compaction(toCompactionPolicy(p.getCompaction()))
+                .openCodeContext(toOpenCodeContextConfig(p.getOpenCodeContext()))
                 .skillNums(p.getSkillNums())
                 .toolNums(p.getToolNums())
                 .skillRefs(toSkillRefs(p.getSkillRefs()))
@@ -697,6 +712,11 @@ public class AgentCommandService {
         snapshot.setEnableUserFormInput(Boolean.TRUE.equals(snapshot.getEnableUserFormInput()));
         StructuredOutputRules.apply(snapshot);
         snapshot.setCompaction(CompactionPolicy.normalize(snapshot.getCompaction()));
+        try {
+            snapshot.setOpenCodeContext(OpenCodeContextConfig.normalize(snapshot.getOpenCodeContext()));
+        } catch (IllegalArgumentException ex) {
+            throw new BusinessException(BizCode.INVALID_PARAM.getCode(), ex.getMessage());
+        }
         validateModelEnabled(snapshot.getModelId(), workspaceNum);
         snapshot.setSkillRefs(resolveSkillRefs(snapshot.getSkillNums(), snapshot.getSkillRefs(), workspaceNum));
         snapshot.setToolRefs(resolveToolRefs(snapshot.getToolNums(), snapshot.getToolRefs()));
