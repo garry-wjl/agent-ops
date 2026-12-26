@@ -219,7 +219,7 @@ public class Session extends DomainEntity implements ink.garry.rd.agent.ws.facad
         }
         Message message = buildMessage(MessageRole.USER, content, inputType, null, traceId);
         message.setRunId(StrUtil.trimToNull(runId));
-        message.save(operatorId);
+        saveMessageWithRetry(message, operatorId);
         touchLastMessageAt(operatorId);
         return message;
     }
@@ -266,7 +266,7 @@ public class Session extends DomainEntity implements ink.garry.rd.agent.ws.facad
         message.setContentBlocksJson(contentBlocksJson);
         message.setRunId(StrUtil.trimToNull(runId));
         message.setTurnTokenUsage(turnTokenUsage);
-        message.save(operatorId);
+        saveMessageWithRetry(message, operatorId);
         touchLastMessageAt(operatorId);
         return message;
     }
@@ -302,6 +302,32 @@ public class Session extends DomainEntity implements ink.garry.rd.agent.ws.facad
 
     /** 与 client BizCode.FORBIDDEN(1003) 对齐；domain 不依赖 client。 */
     private static final int BIZ_FORBIDDEN = 1003;
+
+    /** 与 client BizCode.CONFLICT(1005) 对齐；消息落库唯一键冲突时换号重试。 */
+    private static final int BIZ_CONFLICT = 1005;
+
+    /** 消息落库最大尝试次数（含首次）；Redis 计数器丢失时由数据库唯一键兜底换号。 */
+    private static final int MAX_MESSAGE_SAVE_ATTEMPTS = 5;
+
+    /**
+     * 保存消息；仅在首次落库遇到消息编号唯一键冲突时重新发号并重试。
+     * 必须保证 id 仍为空，避免持久化成功但事件发布失败时误重试造成重复写入。
+     */
+    private void saveMessageWithRetry(Message message, String operatorId) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                message.save(operatorId);
+                return;
+            } catch (BusinessException e) {
+                if (!Integer.valueOf(BIZ_CONFLICT).equals(e.getCode())
+                        || message.getId() != null
+                        || attempt >= MAX_MESSAGE_SAVE_ATTEMPTS) {
+                    throw e;
+                }
+                message.setNum(sessionNumGateway.generateMessageNum());
+            }
+        }
+    }
 
     /** 校验操作人是否为会话归属人，不通过则抛业务异常。 */
     private void assertOwner(String operatorId) {
