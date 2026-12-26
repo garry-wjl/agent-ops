@@ -46,6 +46,12 @@ public final class RedisKeyConstant {
      */
     public static final String AUTH_CAPTCHA_PREFIX = "auth:captcha:";
 
+    /**
+     * 消息编号秒级序列 key 前缀；拼接 Redis 服务端秒时间戳后作为该秒的 INCR 计数器。
+     * <p>TTL 120 秒，仅保留当前与邻近秒桶，避免长期占用内存。</p>
+     */
+    public static final String MESSAGE_NUM_SEQ_PREFIX = "msg:seq:";
+
     private RedisKeyConstant() {
     }
 }

@@ -9,10 +9,10 @@ import org.springframework.stereotype.Component;
 @RequiredArgsConstructor
 public class SessionNumGatewayImpl implements SessionNumGateway {
     private static final String SESSION_PREFIX = "SES";
-    private static final String MESSAGE_PREFIX = "MSG";
     private static final String TRACE_PREFIX = "TRC";
 
     private final BizNumGenerator bizNumGenerator;
+    private final RedisMessageNumGenerator redisMessageNumGenerator;
 
     @Override
     public String generateSessionNum() {
@@ -21,7 +21,7 @@ public class SessionNumGatewayImpl implements SessionNumGateway {
 
     @Override
     public String generateMessageNum() {
-        return bizNumGenerator.generate(MESSAGE_PREFIX);
+        return redisMessageNumGenerator.nextMessageNum();
     }
 
     @Override
