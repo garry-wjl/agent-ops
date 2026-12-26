@@ -75,6 +75,11 @@ import SessionHistoryTab from './SessionHistoryTab';
 import { ModelMetaCard } from '../components/EditorShared';
 import { sandboxSpecLabel } from '../components/SandboxSpecSection';
 import { toolBindingKey, groupMountableChildren } from '../components/toolBinding';
+import {
+  defaultOpenCodeCompactionTrigger,
+  effectiveOpenCodeInputWindow,
+  isOpenCodeProfile,
+} from '../openCodeContext';
 
 const COLOR = {
   border: '#E2E8F0',
@@ -816,6 +821,9 @@ function ModelCfgTab({
   const cfg = detail.currentVersion?.configSnapshot;
   if (!cfg) return <Empty description="无在线版本" />;
   const model = models.find((m) => m.num === cfg.modelId);
+  const openCodeActive = isOpenCodeProfile(cfg.engine, cfg.engineProfile);
+  const openCodeWindow = effectiveOpenCodeInputWindow(cfg.openCodeContext);
+  const openCodeDefaultTrigger = defaultOpenCodeCompactionTrigger(openCodeWindow);
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {model ? (
@@ -833,6 +841,42 @@ function ModelCfgTab({
         label="温度"
         value={typeof cfg.temperature === 'number' ? String(cfg.temperature) : '-'}
       />
+      {openCodeActive ? (
+        <>
+          <Field
+            label="上下文窗口"
+            value={
+              cfg.openCodeContext?.contextTokens != null
+                ? `${cfg.openCodeContext.contextTokens} tokens`
+                : '默认 200000 tokens'
+            }
+          />
+          <Field
+            label="输入窗口"
+            value={
+              cfg.openCodeContext?.inputTokens != null
+                ? `${cfg.openCodeContext.inputTokens} tokens`
+                : '默认跟随上下文窗口'
+            }
+          />
+          <Field
+            label="输出上限"
+            value={
+              cfg.openCodeContext?.outputTokens != null
+                ? `${cfg.openCodeContext.outputTokens} tokens`
+                : '默认 32000 tokens'
+            }
+          />
+          <Field
+            label="自动压缩触发点"
+            value={
+              cfg.openCodeContext?.compactionTriggerTokens != null
+                ? `${cfg.openCodeContext.compactionTriggerTokens} tokens`
+                : `默认 ${openCodeDefaultTrigger} tokens（有效输入窗口 ${openCodeWindow}）`
+            }
+          />
+        </>
+      ) : null}
     </div>
   );
 }

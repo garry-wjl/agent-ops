@@ -52,6 +52,7 @@ import type {
   CompactionSetting,
   ConfigSnapshot,
   ModelSelectableVO,
+  OpenCodeContextSetting,
   ToolRefParam,
 } from '@/types';
 import ToolsContextSection, {
@@ -72,6 +73,13 @@ import PromptPickerModal from '../components/PromptPickerModal';
 import A2aCreateForm from '../components/A2aCreateForm';
 import { RequiredLabel, ModelMetaCard } from '../components/EditorShared';
 import { omitUnusedHarnessConfig } from './harnessFormFields';
+import {
+  defaultOpenCodeCompactionTrigger,
+  effectiveOpenCodeInputWindow,
+  isOpenCodeProfile,
+  openCodeContextPayload,
+  validateOpenCodeContext,
+} from '../openCodeContext';
 import StructuredOutputEditor from './StructuredOutputEditor';
 
 const { Text } = Typography;
@@ -107,6 +115,7 @@ interface AgentDraft {
   jsonSchema?: Record<string, unknown>;
   enableThinking?: boolean;
   compaction: CompactionSetting;
+  openCodeContext: OpenCodeContextSetting;
   ctx: ToolsContextValue;
 }
 
@@ -136,6 +145,7 @@ function emptyDraft(): AgentDraft {
     jsonSchema: { type: 'object', properties: {}, additionalProperties: false },
     enableThinking: true,
     compaction: defaultCompaction(),
+    openCodeContext: {},
     ctx: {
       skillNums: [],
       skillRefs: [],
@@ -282,6 +292,7 @@ export default function AgentEditorPage() {
             ...snap?.compaction,
             summaryPrompt: snap?.compaction?.summaryPrompt ?? '',
           },
+          openCodeContext: snap?.openCodeContext ?? {},
           ctx: {
             skillNums: snap?.skillNums ?? [],
             // 优先用已钉版的 skillRefs 回填；旧数据仅有 skillNums 时用空 versionNum 占位，
@@ -341,6 +352,11 @@ export default function AgentEditorPage() {
 
   const patch = (p: Partial<AgentDraft>) => setDraft((d) => ({ ...d, ...p }));
   const selectedModel = models.find((m) => m.num === draft.modelId);
+  const openCodeProfileActive = isOpenCodeProfile(draft.engine, draft.engineProfile);
+  const openCodeEffectiveWindow = effectiveOpenCodeInputWindow(draft.openCodeContext);
+  const openCodeDefaultTrigger = defaultOpenCodeCompactionTrigger(
+    openCodeEffectiveWindow,
+  );
 
   /** 整页校验：返回首个错误信息（null=通过）。 */
   const validate = (): string | null => {
@@ -348,6 +364,8 @@ export default function AgentEditorPage() {
     if (draft.name.trim().length > 64) return '名称不超过 64 字符';
     if (!draft.systemPrompt?.trim()) return '请输入系统提示词';
     if (!draft.modelId) return '请选择关联模型';
+    const openCodeError = validateOpenCodeContext(draft.openCodeContext);
+    if (openCodeError) return openCodeError;
     if (draft.enableStructuredOutput && draft.enableUserFormInput) {
       return '结构化输出与表单填写不能同时开启';
     }
@@ -390,6 +408,7 @@ export default function AgentEditorPage() {
       jsonSchema: draft.jsonSchema,
       enableThinking: draft.enableThinking ?? true,
       compaction: draft.compaction,
+      openCodeContext: openCodeContextPayload(draft.openCodeContext),
       skillNums: draft.ctx.skillNums,
       skillRefs: draft.ctx.skillRefs,
       toolNums: draft.ctx.toolNums,
@@ -417,6 +436,7 @@ export default function AgentEditorPage() {
       jsonSchema: draft.jsonSchema,
       enableThinking: draft.enableThinking ?? true,
       compaction: draft.compaction,
+      openCodeContext: openCodeContextPayload(draft.openCodeContext),
       skillNums: draft.ctx.skillNums,
       skillRefs: draft.ctx.skillRefs,
       toolNums: draft.ctx.toolNums,
@@ -721,6 +741,100 @@ export default function AgentEditorPage() {
               {selectedModel && (
                 <ModelMetaCard model={selectedModel} />
               )}
+
+              {openCodeProfileActive ? (
+                <>
+                  <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 8 }}>
+                    OpenCode 上下文配置
+                  </div>
+                  <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+                    <Form.Item label="上下文窗口（tokens）" style={{ width: 210 }}>
+                      <InputNumber
+                        min={1}
+                        step={1024}
+                        precision={0}
+                        style={{ width: '100%' }}
+                        placeholder="默认 200000"
+                        value={draft.openCodeContext.contextTokens}
+                        onChange={(v) =>
+                          patch({
+                            openCodeContext: {
+                              ...draft.openCodeContext,
+                              contextTokens: v ?? undefined,
+                            },
+                          })
+                        }
+                      />
+                    </Form.Item>
+                    <Form.Item label="输入窗口（tokens）" style={{ width: 210 }}>
+                      <InputNumber
+                        min={1}
+                        step={1024}
+                        precision={0}
+                        style={{ width: '100%' }}
+                        placeholder="默认同上下文窗口"
+                        value={draft.openCodeContext.inputTokens}
+                        onChange={(v) =>
+                          patch({
+                            openCodeContext: {
+                              ...draft.openCodeContext,
+                              inputTokens: v ?? undefined,
+                            },
+                          })
+                        }
+                      />
+                    </Form.Item>
+                    <Form.Item label="输出上限（tokens）" style={{ width: 210 }}>
+                      <InputNumber
+                        min={1}
+                        step={1024}
+                        precision={0}
+                        style={{ width: '100%' }}
+                        placeholder="默认 32000"
+                        value={draft.openCodeContext.outputTokens}
+                        onChange={(v) =>
+                          patch({
+                            openCodeContext: {
+                              ...draft.openCodeContext,
+                              outputTokens: v ?? undefined,
+                            },
+                          })
+                        }
+                      />
+                    </Form.Item>
+                    <Form.Item label="自动压缩触发点（tokens）" style={{ width: 240 }}>
+                      <InputNumber
+                        min={1}
+                        step={1024}
+                        precision={0}
+                        style={{ width: '100%' }}
+                        placeholder={`默认 ${openCodeDefaultTrigger}`}
+                        value={draft.openCodeContext.compactionTriggerTokens}
+                        onChange={(v) =>
+                          patch({
+                            openCodeContext: {
+                              ...draft.openCodeContext,
+                              compactionTriggerTokens: v ?? undefined,
+                            },
+                          })
+                        }
+                      />
+                    </Form.Item>
+                  </div>
+                  <div
+                    style={{
+                      marginTop: -8,
+                      marginBottom: 16,
+                      fontSize: 12,
+                      color: COLOR.textMuted,
+                    }}
+                  >
+                    留空沿用 OpenCode 默认值（上下文 200000 / 输入跟随上下文 / 输出
+                    32000）。当前有效输入窗口 {openCodeEffectiveWindow} tokens，默认自动压缩触发点约{' '}
+                    {openCodeDefaultTrigger} tokens。
+                  </div>
+                </>
+              ) : null}
 
               {/* Plan 模式：开启时运行时 enableTaskList */}
               <Form.Item

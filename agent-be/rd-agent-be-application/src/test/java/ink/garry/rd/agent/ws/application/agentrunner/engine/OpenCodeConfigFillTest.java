@@ -6,6 +6,7 @@ import ink.garry.rd.agent.ws.application.sandbox.SessionSandboxProvisioner;
 import ink.garry.rd.agent.ws.application.skill.SkillQueryService;
 import ink.garry.rd.agent.ws.application.tool.ToolQueryService;
 import ink.garry.rd.agent.ws.application.tool.factory.ToolRunnerFactory;
+import ink.garry.rd.agent.ws.client.agent.OpenCodeContextSetting;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
 import ink.garry.rd.agent.ws.client.tool.dto.ToolDTO;
 import ink.garry.rd.agent.ws.domain.sandbox.valueobject.AcpWorkspaceLayout;
@@ -235,9 +236,51 @@ class OpenCodeConfigFillTest {
         JsonNode model = objectMapper.readTree(json).path("providers").path("agentops")
                 .path("models").path("m1");
         assertFalse(model.has("temperature"));
+        assertFalse(model.has("limit"));
         JsonNode mcp = objectMapper.readTree(json).path("mcp");
         assertTrue(mcp.isObject());
         assertTrue(mcp.isEmpty());
+        assertFalse(objectMapper.readTree(json).has("compaction"));
+    }
+
+    @Test
+    void openCodeConfig_writesContextLimitAndCompactionTrigger() throws Exception {
+        AgentDTO.ConfigSnapshot snap = AgentDTO.ConfigSnapshot.builder()
+                .openCodeContext(openCodeContext(200_000, 128_000, 16_000, 100_000))
+                .build();
+        ModelCredential cred = new ModelCredential("m1", "https://api.example.com", "k");
+        JsonNode root = objectMapper.readTree(engine.openCodeConfig(snap, cred, Map.of(), false));
+        JsonNode limit = root.path("providers").path("agentops").path("models").path("m1").path("limit");
+
+        assertEquals(200_000, limit.path("context").asInt());
+        assertEquals(128_000, limit.path("input").asInt());
+        assertEquals(16_000, limit.path("output").asInt());
+        assertTrue(root.path("compaction").path("auto").asBoolean());
+        assertEquals(28_000, root.path("compaction").path("buffer").asInt());
+    }
+
+    @Test
+    void openCodeConfig_partialContextConfigOnlyWritesProvidedFields() throws Exception {
+        AgentDTO.ConfigSnapshot snap = AgentDTO.ConfigSnapshot.builder()
+                .openCodeContext(openCodeContext(300_000, null, null, 240_000))
+                .build();
+        ModelCredential cred = new ModelCredential("m1", "https://api.example.com", "k");
+        JsonNode root = objectMapper.readTree(engine.openCodeConfig(snap, cred, Map.of(), false));
+        JsonNode limit = root.path("providers").path("agentops").path("models").path("m1").path("limit");
+
+        assertEquals(300_000, limit.path("context").asInt());
+        assertFalse(limit.has("input"));
+        assertFalse(limit.has("output"));
+        assertEquals(60_000, root.path("compaction").path("buffer").asInt());
+    }
+
+    @Test
+    void openCodeConfig_invalidCompactionTriggerFails() {
+        AgentDTO.ConfigSnapshot snap = AgentDTO.ConfigSnapshot.builder()
+                .openCodeContext(openCodeContext(100_000, null, null, 100_000))
+                .build();
+        ModelCredential cred = new ModelCredential("m1", "https://api.example.com", "k");
+        assertThrows(BusinessException.class, () -> engine.openCodeConfig(snap, cred, Map.of(), false));
     }
 
     @Test
@@ -258,10 +301,18 @@ class OpenCodeConfigFillTest {
                         .skillNum("SK1").versionNum("V1").build()))
                 .temperature(0.9)
                 .build();
+        AgentDTO.ConfigSnapshot d = AgentDTO.ConfigSnapshot.builder()
+                .skillRefs(List.of(AgentDTO.ConfigSnapshot.SkillRef.builder()
+                        .skillNum("SK1").versionNum("V1").build()))
+                .temperature(0.2)
+                .openCodeContext(openCodeContext(400_000, null, null, null))
+                .build();
         assertNotEquals(OpenCodeAgentEngine.workspaceFingerprint(a, cred),
                 OpenCodeAgentEngine.workspaceFingerprint(b, cred));
         assertNotEquals(OpenCodeAgentEngine.workspaceFingerprint(a, cred),
                 OpenCodeAgentEngine.workspaceFingerprint(c, cred));
+        assertNotEquals(OpenCodeAgentEngine.workspaceFingerprint(a, cred),
+                OpenCodeAgentEngine.workspaceFingerprint(d, cred));
     }
 
     @Test
@@ -311,6 +362,16 @@ class OpenCodeConfigFillTest {
         assertFalse(mcp.path("codemode").asBoolean());
         assertEquals("python3", mcp.path("command").get(0).asText());
         assertEquals(OpenCodeAgentEngine.FC_MCP_SCRIPT, mcp.path("command").get(1).asText());
+    }
+
+    private static OpenCodeContextSetting openCodeContext(Integer contextTokens, Integer inputTokens,
+                                                          Integer outputTokens, Integer compactionTriggerTokens) {
+        OpenCodeContextSetting setting = new OpenCodeContextSetting();
+        setting.setContextTokens(contextTokens);
+        setting.setInputTokens(inputTokens);
+        setting.setOutputTokens(outputTokens);
+        setting.setCompactionTriggerTokens(compactionTriggerTokens);
+        return setting;
     }
 
     private static void setField(Object target, String name, Object value) throws Exception {

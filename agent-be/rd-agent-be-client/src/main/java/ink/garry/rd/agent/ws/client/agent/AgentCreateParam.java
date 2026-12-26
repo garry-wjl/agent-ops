@@ -72,6 +72,9 @@ public class AgentCreateParam {
     /** Harness 上下文压缩策略 */
     private CompactionSetting compaction;
 
+    /** OpenCode 上下文窗口与自动压缩配置；空字段沿用 OpenCode 默认值 */
+    private OpenCodeContextSetting openCodeContext;
+
     /** 配置模式 - 挂载 Skill 业务编号列表（多选） */
     private List<String> skillNums;
 

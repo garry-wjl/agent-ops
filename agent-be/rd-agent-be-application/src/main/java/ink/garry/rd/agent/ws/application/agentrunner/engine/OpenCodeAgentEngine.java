@@ -19,11 +19,13 @@ import ink.garry.rd.agent.ws.application.skill.SkillQueryService;
 import ink.garry.rd.agent.ws.client.sandbox.dto.SandboxDetailDTO;
 import ink.garry.rd.agent.ws.application.tool.ToolQueryService;
 import ink.garry.rd.agent.ws.application.tool.factory.ToolRunnerFactory;
+import ink.garry.rd.agent.ws.client.agent.OpenCodeContextSetting;
 import ink.garry.rd.agent.ws.client.agent.dto.AgentDTO;
 import ink.garry.rd.agent.ws.client.agentrunner.StructuredInvokeVO;
 import ink.garry.rd.agent.ws.client.agentrunner.UserInputRequiredEvent;
 import ink.garry.rd.agent.ws.client.common.BizCode;
 import ink.garry.rd.agent.ws.client.tool.dto.ToolDTO;
+import ink.garry.rd.agent.ws.domain.agent.valueobject.OpenCodeContextConfig;
 import ink.garry.rd.agent.ws.domain.sandbox.gateway.SandboxContainerGateway;
 import ink.garry.rd.agent.ws.domain.sandbox.valueobject.AcpWorkspaceLayout;
 import ink.garry.rd.agent.ws.facade.exception.BusinessException;
@@ -1776,6 +1778,7 @@ public class OpenCodeAgentEngine {
             raw.append('|').append(snapshot.getEnableUserFormInput());
             raw.append('|').append(snapshot.getEnableThinking());
             raw.append('|').append(snapshot.getTemperature());
+            raw.append('|').append(snapshot.getOpenCodeContext());
             raw.append('|').append(nullToEmpty(snapshot.getSystemPrompt()));
             raw.append('|').append(snapshot.getHeaderEnvInjectEnabled());
             raw.append('|').append(snapshot.getHeaderEnvMappings());
@@ -1814,6 +1817,7 @@ public class OpenCodeAgentEngine {
         if (snapshot != null && snapshot.getTemperature() != null) {
             model.put("temperature", snapshot.getTemperature());
         }
+        applyOpenCodeContextConfig(root, model, snapshot);
         models.set(credential.modelId(), model);
         provider.set("models", models);
         providers.set(PROVIDER_ID, provider);
@@ -1859,6 +1863,45 @@ public class OpenCodeAgentEngine {
         }
         root.set("mcp", mcp);
         return objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(root);
+    }
+
+    /**
+     * 写入 OpenCode 上下文窗口与自动压缩触发点；未配置字段不写，保留 OpenCode 默认值。
+     * <p>
+     * OpenCode 有效输入窗口为 min(limit.input, limit.context)，自动压缩上限为
+     * window - compaction.buffer，因此触发点换算为 buffer = window - trigger。
+     */
+    private void applyOpenCodeContextConfig(ObjectNode root, ObjectNode model, AgentDTO.ConfigSnapshot snapshot) {
+        OpenCodeContextSetting config = snapshot == null ? null : snapshot.getOpenCodeContext();
+        if (config == null) {
+            return;
+        }
+        ObjectNode limit = objectMapper.createObjectNode();
+        if (config.getContextTokens() != null) {
+            limit.put("context", config.getContextTokens());
+        }
+        if (config.getInputTokens() != null) {
+            limit.put("input", config.getInputTokens());
+        }
+        if (config.getOutputTokens() != null) {
+            limit.put("output", config.getOutputTokens());
+        }
+        if (!limit.isEmpty()) {
+            model.set("limit", limit);
+        }
+        if (config.getCompactionTriggerTokens() != null) {
+            int window = OpenCodeContextConfig.effectiveInputWindowTokens(
+                    config.getContextTokens(), config.getInputTokens());
+            int trigger = config.getCompactionTriggerTokens();
+            if (trigger <= 0 || trigger >= window) {
+                throw new BusinessException(BizCode.INVALID_PARAM.getCode(),
+                        "OpenCode 自动压缩触发点必须小于有效输入窗口 " + window + " tokens");
+            }
+            ObjectNode compaction = objectMapper.createObjectNode();
+            compaction.put("auto", true);
+            compaction.put("buffer", window - trigger);
+            root.set("compaction", compaction);
+        }
     }
 
     private void mergeRuntimeEnv(String sessionNum, AgentDTO.ConfigSnapshot snapshot, Map<String, String> env) {
